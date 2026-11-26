@@ -5,17 +5,10 @@
   <img src="https://img.shields.io/badge/Audio-FLAC_%7C_WAV_%7C_ALAC_%7C_Hi--Res-222228?style=flat-square" alt="Lossless Audio" />
   <img src="https://img.shields.io/badge/Shader-OpenGL_3.3_Diffuse_Fluid-4c2a85?style=flat-square" alt="GLSL Shader" />
   <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows" alt="Windows" />
-  <img src="https://img.shields.io/badge/Built_With-100%25_Vibe_Code-ff4d8d?style=flat-square" alt="100% Vibe Coded" />
   <img src="https://img.shields.io/badge/License-MIT-success?style=flat-square" alt="MIT License" />
 </p>
 
 **VOID** is a lightweight, frameless **Hi-Fi Lossless desktop music player** written in **100% pure Rust**. It combines gap-free lossless audio decoding, a 10-band Biquad DSP equalizer, word-by-word synced `.LRC` karaoke lyrics, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, freely movable/resizable UI compartments, and native Windows Taskbar + hardware media key integration — all packed into a single **~9.5 MB standalone `.exe`** with near-zero CPU usage when minimized.
-
-> [!IMPORTANT]
-> ### 🤖 100% Vibe-Coded Disclaimer
-> **This entire project is 100% vibe-coded.** Every single line of Rust, DSP biquad filter math, FFT spectrum analysis, OpenGL `#version 330 core` fragment shader, spring physics UI, and Win32 COM / SMTC integration was generated iteratively through natural-language prompting and visual feedback — zero manual hand-typing of code.
->
-> Expect bold architectural choices, custom immediate-mode UI rendering, and rapid experimental polish. Contributions, code reviews, issues, and forks are warmly welcome!
 
 ---
 
@@ -75,7 +68,7 @@
 ## 🚀 Download & Quick Start
 
 ### Option 1 — Prebuilt Standalone `.exe` (Windows x64)
-1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.0.0-win64.zip`**) from the [**Releases**](../../releases) page.
+1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.0.0-win64.zip`**) from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page.
 2. Run `void_hifi.exe` — no installer or external DLLs required.
 3. Choose your music folder (or open individual audio files) and enjoy!
 
@@ -142,6 +135,19 @@ src/
 
 ---
 
+## 💬 Feedback & Discussions
+
+Have feature ideas, audio/UI feedback, or want to share your custom layout setups?
+- Join [**GitHub Discussions**](https://github.com/noirphoria/void-hifi/discussions) to leave comments, suggestions, and general feedback.
+- Open an [**Issue**](https://github.com/noirphoria/void-hifi/issues) to report bugs.
+
+---
+
 ## 📄 License
 
 Released under the [MIT License](LICENSE).
+
+---
+
+> [!NOTE]
+> **Disclaimer — 100% Vibe-Coded Project:** This entire project (including the Rust audio engine, 10-band biquad DSP equalizer, FFT visualizer, OpenGL `#version 330 core` Diffuse fragment shader, `.LRC` parser, and Win32 taskbar/SMTC integration) was built 100% through vibe coding via iterative AI prompting and visual/audio refinement, with zero manual line-by-line typing. Contributions, code reviews, issues, and forks are warmly welcome!
