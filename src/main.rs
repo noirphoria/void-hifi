@@ -1,0 +1,51 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod config;
+mod i18n;
+mod lyrics;
+mod models;
+mod scanner;
+mod taskbar;
+mod ui;
+
+use app::VoidHiFiApp;
+use egui::ViewportBuilder;
+use std::path::PathBuf;
+
+fn parse_screenshot_dir() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--capture-screenshots" {
+            let dir = args
+                .next()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("docs/screenshots"));
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn main() -> eframe::Result<()> {
+    let screenshot_dir = parse_screenshot_dir();
+
+    let viewport = ViewportBuilder::default()
+        .with_title("VOID")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_inner_size([1120.0, 700.0])
+        .with_min_inner_size([310.0, 330.0]);
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "VOID",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(VoidHiFiApp::new_with_mode(cc, screenshot_dir)))),
+    )
+}

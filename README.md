@@ -1,0 +1,147 @@
+# ✦ VOID — Minimalist Hi-Fi Lossless Audio Player in Rust
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Language-100%25_Rust-white?style=flat-square&logo=rust&logoColor=black" alt="100% Rust" />
+  <img src="https://img.shields.io/badge/Audio-FLAC_%7C_WAV_%7C_ALAC_%7C_Hi--Res-222228?style=flat-square" alt="Lossless Audio" />
+  <img src="https://img.shields.io/badge/Shader-OpenGL_3.3_Diffuse_Fluid-4c2a85?style=flat-square" alt="GLSL Shader" />
+  <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/Built_With-100%25_Vibe_Code-ff4d8d?style=flat-square" alt="100% Vibe Coded" />
+  <img src="https://img.shields.io/badge/License-MIT-success?style=flat-square" alt="MIT License" />
+</p>
+
+**VOID** is a lightweight, frameless **Hi-Fi Lossless desktop music player** written in **100% pure Rust**. It combines gap-free lossless audio decoding, a 10-band Biquad DSP equalizer, word-by-word synced `.LRC` karaoke lyrics, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, freely movable/resizable UI compartments, and native Windows Taskbar + hardware media key integration — all packed into a single **~9.5 MB standalone `.exe`** with near-zero CPU usage when minimized.
+
+> [!IMPORTANT]
+> ### 🤖 100% Vibe-Coded Disclaimer
+> **This entire project is 100% vibe-coded.** Every single line of Rust, DSP biquad filter math, FFT spectrum analysis, OpenGL `#version 330 core` fragment shader, spring physics UI, and Win32 COM / SMTC integration was generated iteratively through natural-language prompting and visual feedback — zero manual hand-typing of code.
+>
+> Expect bold architectural choices, custom immediate-mode UI rendering, and rapid experimental polish. Contributions, code reviews, issues, and forks are warmly welcome!
+
+---
+
+## 📸 Screenshots
+
+### Minimalist Monochrome Library (Default Neutral Mode + Cover Art Column)
+![VOID Minimalist Monochrome Library](docs/screenshots/01_library_minimal.png)
+
+### Diffuse GLSL Liquid Shader + Word-Synced `.LRC` Karaoke + Solid Wave Visualizer
+![VOID Diffuse Fluid Shader & Synced Lyrics](docs/screenshots/02_diffuse_lyrics.png)
+
+### 10-Band Real-Time Biquad DSP Equalizer (`31 Hz – 16 kHz`)
+![VOID 10-Band DSP Equalizer](docs/screenshots/03_equalizer_dsp.png)
+
+### Resizable Split-Screen Artists & Albums Browser
+![VOID Artists & Albums Split Browser](docs/screenshots/04_artists_split.png)
+
+### Compact Square Pocket MP3 / DAP Mode (`332×412`)
+<p align="center">
+  <img src="docs/screenshots/05_mini_pocket_dap.png" width="332" alt="VOID Pocket DAP Mini Player" />
+</p>
+
+---
+
+## ✨ Key Features
+
+- **Pure-Rust Lossless Audio Engine (`Symphonia` + `cpal` / WASAPI)**
+  - Native decoding for `FLAC`, `WAV`, `ALAC`, `AIFF`, `APE`, `WV`, `OPUS`, `OGG`, `MP3`, and `AAC` / `M4A`.
+  - Instant track switching with off-thread metadata/artwork/lyrics loading (zero UI micro-freezes) and hot-swappable audio output devices.
+- **Neutral First Launch & Atomic Persistence**
+  - Starts completely clean, monochrome, and minimal on first run — all optional visual shaders, badges, EQ, and tactile click sounds default to **OFF / neutral** until you enable them.
+  - Settings, EQ curves, playlists, favorites, and custom compartment sizes save atomically to `%APPDATA%\VoidHiFiPlayer\settings_v2.json`.
+- **Freely Movable & Resizable Compartments**
+  - Drag any internal border to resize the **Sidebar width**, **Top Bar height**, **Player Deck height**, or **Artists / Albums split ratio** (double-click any border to reset).
+  - Dock the **Sidebar** on the **Left or Right**, and dock the **Player Deck** at the **Bottom or Top** (drag the compartment grip across the window, right-click any divider, or toggle in Settings).
+- **Per-Pixel OpenGL `Diffuse` Fluid Shader**
+  - Extracts key palette colors from the playing album's cover art and renders a full-resolution `#version 330 core` domain-warped FBM liquid plasma background with **Blur** and **Fluted Glass** modes, **Live Beats** bass reactivity, and **Gaussian Bloom**.
+- **Solid Continuous Wave Visualizer**
+  - Pre-allocated `2048`-point Hann-windowed FFT spectrum rendered directly onto the seek bar as a smooth continuous wave that fills with playback progress.
+- **10-Band Real-Time DSP Equalizer**
+  - Cascaded biquad peaking/shelving filters (`31 Hz` to `16 kHz`) with preamp gain (`-12 dB` to `+6 dB`), spring-animated faders, smooth frequency response curve, and built-in audiophile presets (*Flat*, *Bass+*, *Electronic*, *Rock*, *Vocal*, *Warm Night*, *Air / Treble*, *Harman V*, *Custom*).
+- **Word-Synced `.LRC` Lyrics & Embedded `.FLAC` Tags**
+  - Automatically discovers sidecar `.lrc` files or embedded `LYRICS` / `UNSYNCEDLYRICS` Vorbis/ID3 tags inside `.flac` and `.mp3` files.
+  - Supports enhanced word-by-word karaoke timestamps (`<mm:ss.xx>`), automatic splitting of concatenated single-line `.lrc` files, click-any-line to seek, and `±0.1s` live sync offset.
+- **Smart Multi-Artist Library & 3 View Modes**
+  - Switch seamlessly inside the track list between **List** (with optional cover thumbnails on the left), **Tiles**, and **Compact** views.
+  - Collaborations (`;`, `/`, `feat.`, `ft.`) are automatically normalized into clean `, ` display strings while indexing shared tracks under every participating artist without duplicate folders.
+- **Windows Taskbar Toolbar, SMTC & Global Media Keys**
+  - Spotify-style Windows Taskbar hover preview buttons: `[⊕ / ✓ Favorite] [⏮ Prev] [▶ / ⏸ Play/Pause] [⏭ Next]`.
+  - Native Windows Media Flyout (`SystemMediaTransportControls`) + global hardware multimedia keyboard support (`Play/Pause`, `Next`, `Prev`, `Stop`) even when unfocused or minimized.
+  - Ultra-low-power background playback (`~0.0%` UI CPU when minimized).
+- **Bilingual UI & Curated Typography**
+  - Built-in **English** and **Russian** localization, Always-on-Top pin (`📌`), Pocket DAP Mini Mode (`▣`), deferred UI scaling, and 5 font styles including an embedded **Nothing Dot (`NDot`)** matrix typeface.
+
+---
+
+## 🚀 Download & Quick Start
+
+### Option 1 — Prebuilt Standalone `.exe` (Windows x64)
+1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.0.0-win64.zip`**) from the [**Releases**](../../releases) page.
+2. Run `void_hifi.exe` — no installer or external DLLs required.
+3. Choose your music folder (or open individual audio files) and enjoy!
+
+### Option 2 — Build from Source (Rust)
+
+Prerequisites: [Rust toolchain](https://rustup.rs/) (`1.80+`, Windows x64 MSVC or GNU).
+
+```bash
+git clone https://github.com/noirphoria/void-hifi.git
+cd void-hifi
+cargo run --release
+```
+
+Run the test suite:
+
+```bash
+cargo test
+```
+
+The optimized standalone binary will be produced at `target/release/void_hifi.exe`.
+
+---
+
+## ⌨️ Keyboard & Mouse Shortcuts
+
+| Input | Action |
+| :--- | :--- |
+| `Space` | Play / Pause |
+| `Media Play/Pause`, `Next`, `Prev`, `Stop` | Global hardware media transport keys (works in background) |
+| `←` / `→` | Seek `-5s` / `+5s` |
+| `↑` / `↓` or `Mouse Wheel` on volume / Mini Player | Adjust volume `±5%` |
+| `M` | Mute / Unmute |
+| `Tab` | Toggle collapsible Sidebar |
+| `F11` / `Esc` | Toggle Fullscreen |
+| `Drag compartment border` | Resize Sidebar, Top Bar, Player Deck, or Artists/Albums split |
+| `Double-click compartment border` | Reset that compartment's size to default |
+| `Right-click compartment border` | Move Sidebar (`Left`/`Right`), Player Deck (`Bottom`/`Top`), or reset layout |
+
+---
+
+## 🗂️ Project Architecture
+
+```text
+src/
+├── main.rs            # Frameless transparent viewport bootstrap & CLI flags
+├── app.rs             # Main UI workspace, movable/resizable compartments, spring animations
+├── config.rs          # Neutral defaults & atomic settings_v2.json / library_cache_v2.json persistence
+├── models.rs          # Track, Playlist, ViewMode, SortField & multi-artist tag normalization
+├── scanner.rs         # Parallel WalkDir + Lofty metadata/artwork scanner
+├── lyrics.rs          # Sidecar & embedded FLAC/ID3 .LRC parser, CP1251 fallback & word-span sync
+├── i18n.rs            # Full English & Russian localization + typography presets
+├── taskbar.rs         # Win32 ITaskbarList3 thumbnail buttons, SMTC flyout & global media keys
+├── audio/
+│   ├── engine.rs      # Symphonia decoder thread, cpal/WASAPI stream, latency clock & UI click synth
+│   ├── eq.rs          # 10-band cascaded Biquad DSP equalizer & presets
+│   ├── spectrum.rs    # Lock-free ring tap & 2048-pt Hann FFT analyzer
+│   └── waveform.rs    # Audio peak envelope extractor
+└── ui/
+    ├── mod.rs         # Monochrome theme, Gaussian bloom helpers, custom sliders & frameless resize
+    ├── diffuse.rs     # Native OpenGL #version 330 core Diffuse fluid fragment shader & palette extractor
+    ├── visualizer.rs  # Continuous solid wave frequency visualizer on the seek bar
+    └── icons.rs       # Crisp vector-painted UI & transport iconography
+```
+
+---
+
+## 📄 License
+
+Released under the [MIT License](LICENSE).

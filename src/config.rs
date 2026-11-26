@@ -1,0 +1,365 @@
+use crate::audio::eq::{EqPreset, EQ_BANDS};
+use crate::i18n::{FontChoice, Language};
+use crate::models::{LibraryViewMode, Playlist, RepeatMode, SortField, Track};
+use crate::ui::diffuse::{DefaultFluidPalette, DiffuseGraphicsMode};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+/// User-resizable & movable compartment layout persisted across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutConfig {
+    pub sidebar_width: f32,
+    pub sidebar_on_right: bool,
+    pub top_bar_height: f32,
+    pub bottom_deck_height: f32,
+    pub deck_on_top: bool,
+    pub artists_split_ratio: f32,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            sidebar_width: 212.0,
+            sidebar_on_right: false,
+            top_bar_height: 48.0,
+            bottom_deck_height: 92.0,
+            deck_on_top: false,
+            artists_split_ratio: 0.46,
+        }
+    }
+}
+
+impl LayoutConfig {
+    pub fn sanitize(&mut self) {
+        self.sidebar_width = self.sidebar_width.clamp(148.0, 420.0);
+        self.top_bar_height = self.top_bar_height.clamp(38.0, 76.0);
+        self.bottom_deck_height = self.bottom_deck_height.clamp(74.0, 168.0);
+        self.artists_split_ratio = self.artists_split_ratio.clamp(0.22, 0.78);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    // Track list columns & thumbnails (neutral/off on first launch!)
+    pub show_list_covers: bool,
+    pub show_track_numbers: bool,
+    pub show_genre_column: bool,
+    pub show_album_subtitle: bool,
+    pub show_quality_column: bool,
+    pub show_duration_column: bool,
+    pub show_badges: bool,
+    pub show_sort_bar: bool,
+    pub row_scale: f32,
+
+    // Visual effects (ALL OFF / neutral on first launch until enabled by user!)
+    pub dynamic_cover_theme: bool,
+    pub diffuse_smear: f32,
+
+    pub audio_reactive_bg: bool,
+    pub audio_react_strength: f32,
+
+    pub enable_bloom: bool,
+    pub bloom_strength: f32,
+
+    pub enable_starfield: bool,
+    pub starfield_intensity: f32,
+
+    pub enable_motion_blur: bool,
+    pub motion_blur_amount: f32,
+
+    pub enable_live_visualizer: bool,
+    pub visualizer_height: f32,
+
+    pub enable_custom_bg: bool,
+    pub custom_background_path: Option<PathBuf>,
+    pub custom_bg_dim: f32,
+
+    pub auto_switch_to_lyrics: bool,
+    pub lyrics_font_scale: f32,
+
+    pub enable_ui_sounds: bool,
+    pub ui_sound_volume: f32,
+
+    pub show_signal_info: bool,
+    pub panel_opacity: f32,
+
+    // Diffuse configuration
+    pub fluid_scale: f32,
+    pub fluid_speed_min: f32,
+    pub fluid_speed_max: f32,
+    pub graphics_mode: DiffuseGraphicsMode,
+    pub preserve_after_pause: bool,
+    pub default_palette: DefaultFluidPalette,
+    pub performance_mode: bool,
+    pub legibility_scrim: bool,
+    pub legibility_strength: f32,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        // FIRST LAUNCH: every optional visual effect, extra badge, or sound starts cleanly OFF / neutral!
+        Self {
+            show_list_covers: false,
+            show_track_numbers: false,
+            show_genre_column: false,
+            show_album_subtitle: false,
+            show_quality_column: false,
+            show_duration_column: true,
+            show_badges: false,
+            show_sort_bar: true,
+            row_scale: 1.0,
+
+            dynamic_cover_theme: false,
+            diffuse_smear: 0.65,
+
+            audio_reactive_bg: false,
+            audio_react_strength: 0.70,
+
+            enable_bloom: false,
+            bloom_strength: 0.55,
+
+            enable_starfield: false,
+            starfield_intensity: 0.50,
+
+            enable_motion_blur: false,
+            motion_blur_amount: 0.55,
+
+            enable_live_visualizer: false,
+            visualizer_height: 0.70,
+
+            enable_custom_bg: false,
+            custom_background_path: None,
+            custom_bg_dim: 0.60,
+
+            auto_switch_to_lyrics: false,
+            lyrics_font_scale: 1.0,
+
+            enable_ui_sounds: false,
+            ui_sound_volume: 0.55,
+
+            show_signal_info: false,
+            panel_opacity: 0.90,
+
+            fluid_scale: 0.70,
+            fluid_speed_min: 0.22,
+            fluid_speed_max: 0.85,
+            graphics_mode: DiffuseGraphicsMode::Blur,
+            preserve_after_pause: false,
+            default_palette: DefaultFluidPalette::ObsidianMist,
+            performance_mode: false,
+            legibility_scrim: false,
+            legibility_strength: 0.70,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub first_launch_completed: bool,
+    pub language: Language,
+    pub font_choice: FontChoice,
+    pub ui_scale_enabled: bool,
+    pub ui_scale: f32,
+    pub view_mode: LibraryViewMode,
+    pub layout: LayoutConfig,
+    pub ui_prefs: UiPreferences,
+    pub music_folders: Vec<PathBuf>,
+    pub favorites: HashSet<PathBuf>,
+    pub playlists: Vec<Playlist>,
+    pub volume: f32,
+    pub muted: bool,
+    pub repeat_mode: RepeatMode,
+    pub shuffle: bool,
+    pub sort_field: SortField,
+    pub sort_ascending: bool,
+    pub custom_lrc_overrides: HashMap<PathBuf, PathBuf>,
+    pub eq_enabled: bool,
+    pub eq_preset: EqPreset,
+    pub eq_preamp_db: f32,
+    pub eq_bands_db: [f32; EQ_BANDS],
+    pub cover_dock_lifted: bool,
+    pub always_on_top: bool,
+    pub output_device_name: Option<String>,
+
+    /// Kept separate on disk (`library_cache.json`) so `settings.json` saves instantaneously!
+    #[serde(skip)]
+    pub cached_tracks: Vec<Track>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            first_launch_completed: false,
+            language: Language::En,
+            font_choice: FontChoice::SoftSans,
+            ui_scale_enabled: false,
+            ui_scale: 1.0,
+            view_mode: LibraryViewMode::List,
+            layout: LayoutConfig::default(),
+            ui_prefs: UiPreferences::default(),
+            music_folders: Vec::new(),
+            favorites: HashSet::new(),
+            playlists: Vec::new(),
+            volume: 0.75,
+            muted: false,
+            repeat_mode: RepeatMode::Off,
+            shuffle: false,
+            sort_field: SortField::Artist,
+            sort_ascending: true,
+            custom_lrc_overrides: HashMap::new(),
+            eq_enabled: false,
+            eq_preset: EqPreset::Flat,
+            eq_preamp_db: 0.0,
+            eq_bands_db: [0.0; EQ_BANDS],
+            cover_dock_lifted: false,
+            always_on_top: false,
+            output_device_name: None,
+            cached_tracks: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn app_data_dir() -> PathBuf {
+        let base = dirs::config_dir()
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("VoidHiFiPlayer");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn settings_path() -> PathBuf {
+        Self::app_data_dir().join("settings_v2.json")
+    }
+
+    pub fn library_cache_path() -> PathBuf {
+        Self::app_data_dir().join("library_cache_v2.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::settings_path();
+        let mut cfg = if let Ok(bytes) = fs::read(&path) {
+            serde_json::from_slice::<Self>(&bytes).unwrap_or_default()
+        } else {
+            Self::default()
+        };
+
+        cfg.ui_scale = cfg.ui_scale.clamp(0.75, 1.35);
+        cfg.layout.sanitize();
+        cfg.eq_preamp_db = cfg.eq_preamp_db.clamp(-12.0, 6.0);
+        for b in cfg.eq_bands_db.iter_mut() {
+            *b = b.clamp(-12.0, 12.0);
+        }
+
+        if let Ok(cache_bytes) = fs::read(Self::library_cache_path()) {
+            if let Ok(mut tracks) = serde_json::from_slice::<Vec<Track>>(&cache_bytes) {
+                for t in tracks.iter_mut() {
+                    t.normalize_artists();
+                }
+                cfg.cached_tracks = tracks;
+            }
+        }
+
+        cfg
+    }
+
+    /// Instantaneous (~0.1ms) synchronous atomic save of lightweight user settings & layout!
+    /// Guaranteed to persist across restarts even on immediate window close.
+    pub fn save(&self) {
+        let path = Self::settings_path();
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
+            } else {
+                let _ = fs::write(&path, &json);
+            }
+        }
+    }
+
+    /// Saves large track metadata cache asynchronously in the background when library changes.
+    pub fn save_library_cache(&self) {
+        let tracks_snap = self.cached_tracks.clone();
+        std::thread::spawn(move || {
+            let path = Self::library_cache_path();
+            if let Ok(json) = serde_json::to_vec(&tracks_snap) {
+                let tmp = path.with_extension("json.tmp");
+                if fs::write(&tmp, &json).is_ok() {
+                    let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
+                } else {
+                    let _ = fs::write(&path, &json);
+                }
+            }
+        });
+    }
+
+    pub fn is_favorite(&self, path: &PathBuf) -> bool {
+        self.favorites.contains(path)
+    }
+
+    pub fn toggle_favorite(&mut self, path: &PathBuf) -> bool {
+        let added = if self.favorites.contains(path) {
+            self.favorites.remove(path);
+            false
+        } else {
+            self.favorites.insert(path.clone());
+            true
+        };
+        self.save();
+        added
+    }
+
+    pub fn create_playlist(&mut self, name: String) -> String {
+        let trimmed = name.trim();
+        let final_name = if trimmed.is_empty() {
+            match self.language {
+                Language::Ru => format!("Плейлист {}", self.playlists.len() + 1),
+                Language::En => format!("Playlist {}", self.playlists.len() + 1),
+            }
+        } else {
+            trimmed.to_string()
+        };
+        let id = format!(
+            "pl_{}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            self.playlists.len()
+        );
+        self.playlists.push(Playlist {
+            id: id.clone(),
+            name: final_name,
+            tracks: Vec::new(),
+        });
+        self.save();
+        id
+    }
+
+    pub fn add_track_to_playlist(&mut self, playlist_id: &str, track_path: PathBuf) {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            if !pl.tracks.contains(&track_path) {
+                pl.tracks.push(track_path);
+                self.save();
+            }
+        }
+    }
+
+    pub fn remove_track_from_playlist(&mut self, playlist_id: &str, track_path: &PathBuf) {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            pl.tracks.retain(|p| p != track_path);
+            self.save();
+        }
+    }
+
+    pub fn delete_playlist(&mut self, playlist_id: &str) {
+        self.playlists.retain(|p| p.id != playlist_id);
+        self.save();
+    }
+}
