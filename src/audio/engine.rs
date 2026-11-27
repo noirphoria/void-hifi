@@ -1,4 +1,5 @@
 use crate::audio::eq::{DspEqualizer, SharedEqParams, EQ_BANDS};
+use crate::audio::spatial::{OutputAcousticMode, SharedSpatialParams, SpatialDspProcessor};
 use crate::audio::spectrum::SpectrumTap;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
@@ -33,6 +34,9 @@ pub enum UiSoundKind {
     ToggleOff = 3,
     TabSwitch = 4,
     SliderTick = 5,
+    KeyType = 6,
+    KeyBackspace = 7,
+    ScrollTick = 8,
 }
 
 impl UiSoundKind {
@@ -43,6 +47,9 @@ impl UiSoundKind {
             3 => Some(UiSoundKind::ToggleOff),
             4 => Some(UiSoundKind::TabSwitch),
             5 => Some(UiSoundKind::SliderTick),
+            6 => Some(UiSoundKind::KeyType),
+            7 => Some(UiSoundKind::KeyBackspace),
+            8 => Some(UiSoundKind::ScrollTick),
             _ => None,
         }
     }
@@ -50,21 +57,25 @@ impl UiSoundKind {
 
 pub struct SharedUiSfx {
     pub enabled: AtomicBool,
+    pub mute_during_playback: AtomicBool,
     pub volume_bits: AtomicU32,
     pending_kind: AtomicU8,
 }
 
 impl SharedUiSfx {
-    pub fn new(enabled: bool, volume: f32) -> Arc<Self> {
+    pub fn new(enabled: bool, mute_during_playback: bool, volume: f32) -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
+            mute_during_playback: AtomicBool::new(mute_during_playback),
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             pending_kind: AtomicU8::new(0),
         })
     }
 
-    pub fn update(&self, enabled: bool, volume: f32) {
+    pub fn update(&self, enabled: bool, mute_during_playback: bool, volume: f32) {
         self.enabled.store(enabled, Ordering::Relaxed);
+        self.mute_during_playback
+            .store(mute_during_playback, Ordering::Relaxed);
         self.volume_bits
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
@@ -110,6 +121,9 @@ impl UiClickSynth {
             UiSoundKind::ToggleOff => (8.5, 990.0, 580.0, 0.22, 5.4),
             UiSoundKind::TabSwitch => (7.4, 780.0, 520.0, 0.20, 5.6),
             UiSoundKind::SliderTick => (3.8, 1220.0, 780.0, 0.13, 6.8),
+            UiSoundKind::KeyType => (4.8, 1340.0, 510.0, 0.21, 6.1),
+            UiSoundKind::KeyBackspace => (5.6, 860.0, 380.0, 0.21, 5.7),
+            UiSoundKind::ScrollTick => (2.9, 1080.0, 740.0, 0.10, 7.4),
         };
         self.total_frames = ((self.sample_rate * (dur_ms / 1000.0)).round() as u32).max(16);
         self.frame_idx = 0;
@@ -365,6 +379,7 @@ pub struct AudioEngine {
     pub telemetry: Arc<AudioTelemetry>,
     pub spectrum_tap: Arc<SpectrumTap>,
     pub eq_params: Arc<SharedEqParams>,
+    pub spatial_params: Arc<SharedSpatialParams>,
     pub ui_sfx: Arc<SharedUiSfx>,
 }
 
@@ -377,7 +392,9 @@ impl AudioEngine {
         eq_enabled: bool,
         eq_preamp_db: f32,
         eq_bands_db: [f32; EQ_BANDS],
+        acoustic_mode: OutputAcousticMode,
         ui_sounds_enabled: bool,
+        mute_sfx_during_playback: bool,
         ui_sound_volume: f32,
         initial_device: Option<String>,
     ) -> Self {
@@ -385,11 +402,13 @@ impl AudioEngine {
         let telemetry = AudioTelemetry::new(initial_volume, muted);
         let spectrum_tap = SpectrumTap::new();
         let eq_params = SharedEqParams::new(eq_enabled, eq_preamp_db, eq_bands_db);
-        let ui_sfx = SharedUiSfx::new(ui_sounds_enabled, ui_sound_volume);
+        let spatial_params = SharedSpatialParams::new(acoustic_mode);
+        let ui_sfx = SharedUiSfx::new(ui_sounds_enabled, mute_sfx_during_playback, ui_sound_volume);
 
         let tel_clone = Arc::clone(&telemetry);
         let tap_clone = Arc::clone(&spectrum_tap);
         let eq_clone = Arc::clone(&eq_params);
+        let sp_clone = Arc::clone(&spatial_params);
         let sfx_clone = Arc::clone(&ui_sfx);
 
         thread::Builder::new()
@@ -400,6 +419,7 @@ impl AudioEngine {
                     tel_clone,
                     tap_clone,
                     eq_clone,
+                    sp_clone,
                     sfx_clone,
                     initial_device,
                 );
@@ -411,6 +431,7 @@ impl AudioEngine {
             telemetry,
             spectrum_tap,
             eq_params,
+            spatial_params,
             ui_sfx,
         }
     }
@@ -500,6 +521,7 @@ fn run_audio_supervisor(
     telemetry: Arc<AudioTelemetry>,
     spectrum_tap: Arc<SpectrumTap>,
     eq_params: Arc<SharedEqParams>,
+    spatial_params: Arc<SharedSpatialParams>,
     ui_sfx: Arc<SharedUiSfx>,
     initial_device: Option<String>,
 ) {
@@ -516,6 +538,7 @@ fn run_audio_supervisor(
             &telemetry,
             &spectrum_tap,
             &eq_params,
+            &spatial_params,
             &ui_sfx,
         );
     } else if let Ok(mut err) = telemetry.last_error.lock() {
@@ -555,6 +578,7 @@ fn run_audio_supervisor(
                             &telemetry,
                             &spectrum_tap,
                             &eq_params,
+                            &spatial_params,
                             &ui_sfx,
                         );
                     }
@@ -667,6 +691,7 @@ fn run_audio_supervisor(
                         &telemetry,
                         &spectrum_tap,
                         &eq_params,
+                        &spatial_params,
                         &ui_sfx,
                     );
                 }
@@ -726,6 +751,7 @@ fn run_audio_supervisor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_cpal_output(
     device: &cpal::Device,
     preferred_rate: Option<u32>,
@@ -733,6 +759,7 @@ fn open_cpal_output(
     telemetry: &Arc<AudioTelemetry>,
     spectrum_tap: &Arc<SpectrumTap>,
     eq_params: &Arc<SharedEqParams>,
+    spatial_params: &Arc<SharedSpatialParams>,
     ui_sfx: &Arc<SharedUiSfx>,
 ) -> Option<(cpal::Stream, u32, u16)> {
     if let Some(target_sr) = preferred_rate {
@@ -753,6 +780,7 @@ fn open_cpal_output(
                         telemetry,
                         spectrum_tap,
                         eq_params,
+                        spatial_params,
                         ui_sfx,
                     ) {
                         return Some(res);
@@ -774,6 +802,7 @@ fn open_cpal_output(
         telemetry,
         spectrum_tap,
         eq_params,
+        spatial_params,
         ui_sfx,
     )
 }
@@ -787,6 +816,7 @@ fn build_and_play_stream(
     telemetry: &Arc<AudioTelemetry>,
     spectrum_tap: &Arc<SpectrumTap>,
     eq_params: &Arc<SharedEqParams>,
+    spatial_params: &Arc<SharedSpatialParams>,
     ui_sfx: &Arc<SharedUiSfx>,
 ) -> Option<(cpal::Stream, u32, u16)> {
     let out_sr = config.sample_rate.0;
@@ -801,8 +831,10 @@ fn build_and_play_stream(
     let tel = Arc::clone(telemetry);
     let tap = Arc::clone(spectrum_tap);
     let eq_p = Arc::clone(eq_params);
+    let sp_p = Arc::clone(spatial_params);
     let sfx_p = Arc::clone(ui_sfx);
     let mut dsp_eq = DspEqualizer::new(out_sr);
+    let mut spatial_dsp = SpatialDspProcessor::new(out_sr);
     let mut click_synth = UiClickSynth::new(out_sr);
 
     let stream = match format {
@@ -826,6 +858,8 @@ fn build_and_play_stream(
                         &tap,
                         &eq_p,
                         &mut dsp_eq,
+                        &sp_p,
+                        &mut spatial_dsp,
                         &sfx_p,
                         &mut click_synth,
                     );
@@ -855,6 +889,8 @@ fn build_and_play_stream(
                         &tap,
                         &eq_p,
                         &mut dsp_eq,
+                        &sp_p,
+                        &mut spatial_dsp,
                         &sfx_p,
                         &mut click_synth,
                     );
@@ -887,6 +923,8 @@ fn build_and_play_stream(
                         &tap,
                         &eq_p,
                         &mut dsp_eq,
+                        &sp_p,
+                        &mut spatial_dsp,
                         &sfx_p,
                         &mut click_synth,
                     );
@@ -916,6 +954,8 @@ fn fill_audio_buffer_f32(
     spectrum_tap: &SpectrumTap,
     eq_params: &SharedEqParams,
     dsp_eq: &mut DspEqualizer,
+    spatial_params: &SharedSpatialParams,
+    spatial_dsp: &mut SpatialDspProcessor,
     ui_sfx: &SharedUiSfx,
     click_synth: &mut UiClickSynth,
 ) {
@@ -924,16 +964,26 @@ fn fill_audio_buffer_f32(
         return;
     }
 
-    if !telemetry.is_playing.load(Ordering::Relaxed) {
-        // Track is paused/stopped: play subtle UI tactile click if triggered!
-        let pending = ui_sfx.pending_kind.swap(0, Ordering::AcqRel);
-        if pending != 0 && ui_sfx.enabled.load(Ordering::Relaxed) {
+    let is_playing = telemetry.is_playing.load(Ordering::Relaxed);
+    let muted = telemetry.muted.load(Ordering::Relaxed);
+    let allow_sfx = ui_sfx.enabled.load(Ordering::Relaxed)
+        && !muted
+        && (!is_playing || !ui_sfx.mute_during_playback.load(Ordering::Relaxed));
+
+    let pending = ui_sfx.pending_kind.swap(0, Ordering::AcqRel);
+    if allow_sfx {
+        if pending != 0 {
             if let Some(kind) = UiSoundKind::from_u8(pending) {
                 let sfx_vol = f32::from_bits(ui_sfx.volume_bits.load(Ordering::Relaxed));
                 click_synth.trigger(kind, sfx_vol);
             }
         }
-        if click_synth.active && !telemetry.muted.load(Ordering::Relaxed) {
+    } else {
+        click_synth.active = false;
+    }
+
+    if !is_playing {
+        if click_synth.active && allow_sfx {
             let total_frames = out.len() / out_channels;
             for f in 0..total_frames {
                 let s = click_synth.next_sample();
@@ -949,17 +999,14 @@ fn fill_audio_buffer_f32(
         return;
     }
 
-    // Track IS playing -> automatically suppress all UI click sounds!
-    let _ = ui_sfx.pending_kind.swap(0, Ordering::Relaxed);
-    click_synth.active = false;
-
     let eq_on = eq_params.enabled.load(Ordering::Relaxed);
     if eq_on {
         dsp_eq.sync_params(out_sr, eq_params);
     }
+    spatial_dsp.update_sample_rate(out_sr);
+    let acoustic_mode = spatial_params.mode();
 
     let raw_vol = f32::from_bits(telemetry.volume_bits.load(Ordering::Relaxed));
-    let muted = telemetry.muted.load(Ordering::Relaxed);
     let gain = if muted || raw_vol <= 0.0001 {
         0.0
     } else {
@@ -975,31 +1022,37 @@ fn fill_audio_buffer_f32(
     if let Ok(mut q) = pcm_queue.samples.try_lock() {
         for frame_idx in 0..total_frames {
             let base = frame_idx * out_channels;
+            let sfx_s = if click_synth.active && allow_sfx {
+                click_synth.next_sample()
+            } else {
+                0.0
+            };
             if q.len() >= 2 {
                 let raw_l = q.pop_front().unwrap_or(0.0);
                 let raw_r = q.pop_front().unwrap_or(0.0);
-                let (l, r) = if eq_on {
+                let (eq_l, eq_r) = if eq_on {
                     dsp_eq.process_frame(raw_l, raw_r)
                 } else {
                     (raw_l, raw_r)
                 };
+                let (l, r) = spatial_dsp.process_frame(eq_l, eq_r, acoustic_mode);
                 consumed_frames += 1;
                 let mono = (l + r) * 0.5;
                 sum_sq += mono * mono;
                 mono_tap_buf.push(mono * viz_gain);
 
                 if out_channels == 1 {
-                    out[base] = mono * gain;
+                    out[base] = (mono * gain + sfx_s).clamp(-1.0, 1.0);
                 } else {
-                    out[base] = l * gain;
-                    out[base + 1] = r * gain;
+                    out[base] = (l * gain + sfx_s).clamp(-1.0, 1.0);
+                    out[base + 1] = (r * gain + sfx_s).clamp(-1.0, 1.0);
                     for ch in 2..out_channels {
                         out[base + ch] = 0.0;
                     }
                 }
             } else {
                 for ch in 0..out_channels {
-                    out[base + ch] = 0.0;
+                    out[base + ch] = if ch < 2 { sfx_s } else { 0.0 };
                 }
                 if pcm_queue.decoder_eof.load(Ordering::Acquire) && q.is_empty() {
                     telemetry.is_playing.store(false, Ordering::Release);

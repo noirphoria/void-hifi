@@ -1,4 +1,7 @@
-use crate::lyrics::{extract_embedded_lyrics_from_tagged, has_sidecar_lrc};
+use crate::config::AppConfig;
+use crate::lyrics::{
+    extract_embedded_lyrics_from_tagged, has_cached_spicy_lyrics, has_sidecar_lrc,
+};
 use crate::models::{parse_and_format_artists, Track};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::{Accessor, ItemKey};
@@ -220,7 +223,10 @@ fn inspect_audio_file(path: &Path) -> Option<Track> {
         raw_artists.push(fallback_artist);
     }
     let (artists, artist) = parse_and_format_artists(&raw_artists, &title);
-    let has_lrc = has_embedded_lrc || has_sidecar_lrc(path);
+    let data_dir = AppConfig::app_data_dir();
+    let has_lrc = has_embedded_lrc
+        || has_sidecar_lrc(path)
+        || has_cached_spicy_lyrics(&title, &artist, duration_secs, &data_dir);
 
     Some(Track {
         path: path.to_path_buf(),

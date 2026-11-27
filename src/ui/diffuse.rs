@@ -20,15 +20,19 @@ pub enum DefaultFluidPalette {
     WarmAmber,
     SilverMercury,
     EmeraldDeep,
+    CrimsonVelvet,
+    ArcticCyan,
 }
 
 impl DefaultFluidPalette {
-    pub const ALL: [DefaultFluidPalette; 5] = [
+    pub const ALL: [DefaultFluidPalette; 7] = [
         DefaultFluidPalette::ObsidianMist,
         DefaultFluidPalette::IndigoSilk,
         DefaultFluidPalette::WarmAmber,
         DefaultFluidPalette::SilverMercury,
         DefaultFluidPalette::EmeraldDeep,
+        DefaultFluidPalette::CrimsonVelvet,
+        DefaultFluidPalette::ArcticCyan,
     ];
 
     pub fn label_ru(self) -> &'static str {
@@ -38,6 +42,8 @@ impl DefaultFluidPalette {
             DefaultFluidPalette::WarmAmber => "Тёплый янтарь",
             DefaultFluidPalette::SilverMercury => "Жидкое серебро",
             DefaultFluidPalette::EmeraldDeep => "Тёмный изумруд",
+            DefaultFluidPalette::CrimsonVelvet => "Алый бархат",
+            DefaultFluidPalette::ArcticCyan => "Северный циан",
         }
     }
 
@@ -48,6 +54,8 @@ impl DefaultFluidPalette {
             DefaultFluidPalette::WarmAmber => "Warm Amber",
             DefaultFluidPalette::SilverMercury => "Liquid Silver",
             DefaultFluidPalette::EmeraldDeep => "Deep Emerald",
+            DefaultFluidPalette::CrimsonVelvet => "Crimson Velvet",
+            DefaultFluidPalette::ArcticCyan => "Arctic Cyan",
         }
     }
 
@@ -58,35 +66,49 @@ impl DefaultFluidPalette {
                 secondary: [0.22, 0.22, 0.26],
                 tertiary: [0.46, 0.45, 0.50],
                 deep: [0.06, 0.06, 0.08],
-                accent_ui: [0.90, 0.90, 0.94],
+                accent_ui: [0.92, 0.92, 0.95],
             },
             DefaultFluidPalette::IndigoSilk => CoverPalette {
-                primary: [0.38, 0.36, 0.44],
-                secondary: [0.22, 0.19, 0.46],
-                tertiary: [0.58, 0.57, 0.62],
-                deep: [0.08, 0.07, 0.12],
-                accent_ui: [0.84, 0.82, 0.98],
+                primary: [0.40, 0.34, 0.68],
+                secondary: [0.22, 0.20, 0.54],
+                tertiary: [0.62, 0.54, 0.86],
+                deep: [0.07, 0.06, 0.14],
+                accent_ui: [0.80, 0.76, 0.99],
             },
             DefaultFluidPalette::WarmAmber => CoverPalette {
-                primary: [0.52, 0.40, 0.30],
-                secondary: [0.34, 0.24, 0.18],
-                tertiary: [0.68, 0.56, 0.44],
-                deep: [0.09, 0.06, 0.05],
-                accent_ui: [0.96, 0.86, 0.74],
+                primary: [0.62, 0.42, 0.24],
+                secondary: [0.40, 0.24, 0.14],
+                tertiary: [0.80, 0.60, 0.38],
+                deep: [0.10, 0.06, 0.04],
+                accent_ui: [0.99, 0.84, 0.64],
             },
             DefaultFluidPalette::SilverMercury => CoverPalette {
-                primary: [0.55, 0.55, 0.58],
-                secondary: [0.34, 0.34, 0.37],
-                tertiary: [0.72, 0.72, 0.75],
-                deep: [0.10, 0.10, 0.12],
-                accent_ui: [0.95, 0.95, 0.98],
+                primary: [0.56, 0.58, 0.64],
+                secondary: [0.34, 0.36, 0.42],
+                tertiary: [0.74, 0.76, 0.82],
+                deep: [0.09, 0.10, 0.13],
+                accent_ui: [0.90, 0.94, 1.00],
             },
             DefaultFluidPalette::EmeraldDeep => CoverPalette {
-                primary: [0.24, 0.44, 0.38],
-                secondary: [0.16, 0.30, 0.28],
-                tertiary: [0.44, 0.60, 0.54],
-                deep: [0.05, 0.09, 0.08],
-                accent_ui: [0.78, 0.95, 0.88],
+                primary: [0.20, 0.52, 0.42],
+                secondary: [0.12, 0.34, 0.30],
+                tertiary: [0.42, 0.70, 0.58],
+                deep: [0.04, 0.10, 0.08],
+                accent_ui: [0.68, 0.96, 0.84],
+            },
+            DefaultFluidPalette::CrimsonVelvet => CoverPalette {
+                primary: [0.60, 0.20, 0.30],
+                secondary: [0.36, 0.12, 0.22],
+                tertiary: [0.82, 0.40, 0.50],
+                deep: [0.10, 0.04, 0.07],
+                accent_ui: [0.99, 0.72, 0.78],
+            },
+            DefaultFluidPalette::ArcticCyan => CoverPalette {
+                primary: [0.18, 0.48, 0.64],
+                secondary: [0.12, 0.28, 0.48],
+                tertiary: [0.42, 0.74, 0.88],
+                deep: [0.04, 0.08, 0.13],
+                accent_ui: [0.70, 0.92, 1.00],
             },
         }
     }
@@ -328,9 +350,11 @@ pub struct DiffuseUpdateParams {
     pub live_beats_strength: f32,
     pub preserve_after_pause: bool,
     pub default_palette: DefaultFluidPalette,
+    pub lock_default_palette: bool,
     pub performance_mode: bool,
     pub is_playing: bool,
     pub has_track: bool,
+    pub track_has_cover: bool,
 }
 
 /// Native OpenGL Per-Pixel Fragment Shader state for silky 1080p/4K zero-pixelation Diffuse Fluid!
@@ -551,6 +575,7 @@ pub struct DiffuseEngine {
     smooth_rms: f32,
     bounce_offset: f32,
     bounce_vel: f32,
+    preview_palette: Option<(CoverPalette, f32)>,
     last_uniforms: GpuFluidUniforms,
 }
 
@@ -569,6 +594,7 @@ impl DiffuseEngine {
             smooth_rms: 0.0,
             bounce_offset: 0.0,
             bounce_vel: 0.0,
+            preview_palette: None,
             last_uniforms: GpuFluidUniforms {
                 palette: def_pal,
                 time: 0.0,
@@ -633,6 +659,11 @@ impl DiffuseEngine {
         self.target_palette = def.to_cover_palette();
     }
 
+    /// Shows an immediate live preview of a newly selected DefaultFluidPalette even while a cover-art track plays!
+    pub fn trigger_palette_preview(&mut self, def: DefaultFluidPalette) {
+        self.preview_palette = Some((def.to_cover_palette(), 3.2));
+    }
+
     pub fn sync_custom_background(&mut self, ctx: &Context, custom_path: Option<&Path>) {
         let desired = custom_path.map(|p| p.to_path_buf());
         if self.loaded_custom_path == desired {
@@ -667,10 +698,22 @@ impl DiffuseEngine {
         let dt = dt.clamp(0.001, 0.04);
         let _ = self.ensure_bloom_texture(ctx);
 
-        // Respect "PRESERVE AFTER MUSIC PAUSE" & "DEFAULT COLOR PALETTE" from Diffuse Settings (Screenshot 2)!
-        let eff_target = if !params.fluid_enabled {
-            params.default_palette.to_cover_palette()
-        } else if !params.has_track || (!params.is_playing && !params.preserve_after_pause) {
+        // Respect palette preview, lock_default_palette, missing cover art, and preserve_after_pause!
+        let mut preview_active = false;
+        let eff_target = if let Some((pal, ref mut rem)) = self.preview_palette {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.preview_palette = None;
+            } else {
+                preview_active = true;
+            }
+            pal
+        } else if !params.fluid_enabled
+            || params.lock_default_palette
+            || !params.has_track
+            || !params.track_has_cover
+            || (!params.is_playing && !params.preserve_after_pause)
+        {
             params.default_palette.to_cover_palette()
         } else {
             self.target_palette
@@ -735,8 +778,10 @@ impl DiffuseEngine {
             || (self.current_palette.primary[1] - eff_target.primary[1]).abs() > 0.004
             || (self.current_palette.primary[2] - eff_target.primary[2]).abs() > 0.004;
 
-        // Only request continuous fast repaints while music is actually playing or palette is transitioning!
-        params.fluid_enabled && (params.is_playing || pal_settling || self.bounce_offset.abs() > 0.005)
+        // Request fast repaints while music plays, palette morphs, or palette preview is active!
+        (params.fluid_enabled && (params.is_playing || pal_settling || preview_active || self.bounce_offset.abs() > 0.005))
+            || pal_settling
+            || preview_active
     }
 
     pub fn paint_background(

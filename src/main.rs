@@ -11,8 +11,9 @@ mod taskbar;
 mod ui;
 
 use app::VoidHiFiApp;
-use egui::ViewportBuilder;
+use egui::{IconData, ViewportBuilder};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn parse_screenshot_dir() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
@@ -30,9 +31,16 @@ fn parse_screenshot_dir() -> Option<PathBuf> {
 
 fn main() -> eframe::Result<()> {
     let screenshot_dir = parse_screenshot_dir();
+    let icon_rgba = ui::icons::generate_void_v_icon_rgba(64);
+    let app_icon = Arc::new(IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    });
 
     let viewport = ViewportBuilder::default()
         .with_title("VOID")
+        .with_icon(app_icon)
         .with_decorations(false)
         .with_transparent(true)
         .with_inner_size([1120.0, 700.0])

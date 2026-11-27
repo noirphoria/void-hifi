@@ -101,8 +101,9 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconIndirect, DestroyIcon, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible,
-        RegisterWindowMessageW, SetWindowLongPtrW, GWL_STYLE, HICON, ICONINFO, SM_CXSMICON,
-        SM_CYSMICON, WM_APPCOMMAND, WM_COMMAND, WS_MINIMIZEBOX, WS_SYSMENU,
+        RegisterWindowMessageW, SendMessageW, SetWindowLongPtrW, GWL_STYLE, HICON, ICONINFO,
+        ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SM_CYSMICON, WM_APPCOMMAND, WM_COMMAND,
+        WM_SETICON, WS_MINIMIZEBOX, WS_SYSMENU,
     };
 
     const BTN_FAV: u32 = 1001;
@@ -354,6 +355,71 @@ mod win_impl {
         hicon
     }
 
+    unsafe fn create_hicon_from_rgba(sz: usize, rgba: &[u8]) -> HICON {
+        if rgba.len() < sz * sz * 4 {
+            return HICON::default();
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sz as i32,
+                biHeight: -(sz as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: (sz * sz * 4) as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let Ok(hbm_color) =
+            CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            return HICON::default();
+        };
+        if hbm_color.is_invalid() || bits_ptr.is_null() {
+            return HICON::default();
+        }
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, sz * sz * 4);
+        let mask_stride = ((sz + 15) / 16) * 2;
+        let mut mask_bytes = vec![0u8; mask_stride * sz];
+        for py in 0..sz {
+            for px in 0..sz {
+                let idx = (py * sz + px) * 4;
+                let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+                let af = a as f32 / 255.0;
+                pixels[idx] = (b as f32 * af).round() as u8;
+                pixels[idx + 1] = (g as f32 * af).round() as u8;
+                pixels[idx + 2] = (r as f32 * af).round() as u8;
+                pixels[idx + 3] = a;
+                if a == 0 {
+                    mask_bytes[py * mask_stride + (px / 8)] |= 0x80 >> (px % 8);
+                }
+            }
+        }
+        let hbm_mask = CreateBitmap(
+            sz as i32,
+            sz as i32,
+            1,
+            1,
+            Some(mask_bytes.as_ptr() as *const c_void),
+        );
+        let ii = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&ii).unwrap_or_default();
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_mask);
+        }
+        let _ = DeleteObject(hbm_color);
+        hicon
+    }
+
     fn encode_tip(s: &str) -> [u16; 260] {
         let mut buf = [0u16; 260];
         for (i, u) in s.encode_utf16().take(259).enumerate() {
@@ -446,6 +512,18 @@ mod win_impl {
                 }
 
                 let _ = SetWindowSubclass(hwnd, Some(subclass_wndproc), 0x701D, 0);
+
+                // Explicitly assign big & small VOID "V" HICONs on HWND for Windows 11 Taskbar & Alt-Tab!
+                let big_sz = GetSystemMetrics(SM_CXICON).clamp(32, 64) as usize;
+                let sm_sz = GetSystemMetrics(SM_CXSMICON).clamp(16, 32) as usize;
+                let big_ic = create_hicon_from_rgba(big_sz, &crate::ui::icons::generate_void_v_icon_rgba(big_sz as u32));
+                let sm_ic = create_hicon_from_rgba(sm_sz, &crate::ui::icons::generate_void_v_icon_rgba(sm_sz as u32));
+                if !big_ic.is_invalid() {
+                    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_ic.0 as isize));
+                }
+                if !sm_ic.is_invalid() {
+                    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(sm_ic.0 as isize));
+                }
 
                 let taskbar: ITaskbarList3 =
                     CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;

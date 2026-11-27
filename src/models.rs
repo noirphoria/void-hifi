@@ -199,6 +199,10 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub tracks: Vec<PathBuf>,
+    #[serde(default)]
+    pub custom_cover: Option<PathBuf>,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +246,7 @@ pub enum CenterMode {
     Library,
     Settings,
     Lyrics,
+    Karaoke,
     NowPlaying,
     Equalizer,
 }
@@ -253,8 +258,9 @@ impl CenterMode {
             CenterMode::Library => 0,
             CenterMode::Settings => 1,
             CenterMode::Lyrics => 2,
-            CenterMode::NowPlaying => 3,
-            CenterMode::Equalizer => 4,
+            CenterMode::Karaoke => 3,
+            CenterMode::NowPlaying => 4,
+            CenterMode::Equalizer => 5,
         }
     }
 

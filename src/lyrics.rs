@@ -3,20 +3,54 @@ use lofty::tag::ItemKey;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Word-level or syllable-level timed span inside an enhanced `.lrc` line (`<mm:ss.xx>word`).
+/// Official publishable client key (`sl_pk_...`) for VOID (`github.com/noirphoria/void-hifi`).
+pub const BUILTIN_SPICY_PUBLIC_KEY: &str =
+    "sl_pk_hgkmIeWGfJbj4JUtV-WhDF3eMbARH15aL5SbrEhmprE";
+
+#[derive(Debug, Clone)]
+pub enum SpicyLookupOutcome {
+    Found(LyricsDocument),
+    NotFound,
+    NetworkError,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedLyricsResult {
+    Found(LyricsDocument),
+    Missing { spicy_network_err: bool },
+}
+
+/// Word-level or syllable-level timed span inside an enhanced `.lrc`, `.ttml`, or SpicyLyrics sync.
 #[derive(Debug, Clone)]
 pub struct LyricWordSpan {
     pub start_secs: f64,
     pub end_secs: f64,
     pub text: String,
+    pub is_part_of_word: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct LyricLine {
     pub time_secs: f64,
+    pub end_secs: f64,
     pub text: String,
-    /// Populated when the `.lrc` line contains word/syllable inline timestamps (`<mm:ss.xx>` or multiple inline `[mm:ss.xx]` words).
+    /// Populated when the line contains word/syllable inline timestamps (`<mm:ss.xx>`, TTML `<span>`, or SpicyLyrics `Syllable`).
     pub word_spans: Vec<LyricWordSpan>,
+    /// Optional secondary background vocals (`Background` in SpicyLyrics / `ttm:role="x-bg"`), rendered beneath lead line.
+    pub bg_text: String,
+    pub bg_spans: Vec<LyricWordSpan>,
+    /// True for secondary vocalist lines in duets (`OppositeAligned` in SpicyLyrics / `ttm:agent="v2"` in TTML).
+    pub opposite_aligned: bool,
+    /// True when the line has an authoritative studio end timestamp (`SpicyLyrics` / `.ttml`).
+    pub has_explicit_end: bool,
+}
+
+/// Official SpicyLyrics attribution metadata (rendered conditionally per `developers.spicylyrics.org/docs/attribution`).
+#[derive(Debug, Clone, Default)]
+pub struct SpicyAttribution {
+    pub provider_label: String,
+    pub uploader: Option<(String, String)>,
+    pub maker: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,6 +59,7 @@ pub struct LyricsDocument {
     pub is_synced: bool,
     pub source_label: String,
     pub user_offset_secs: f64,
+    pub attribution: Option<SpicyAttribution>,
 }
 
 impl LyricsDocument {
@@ -46,12 +81,60 @@ impl LyricsDocument {
         if idx == 0 {
             None
         } else {
-            Some(idx - 1)
+            let cand = idx - 1;
+            let line = &self.lines[cand];
+            // If this line has an explicit studio EndTime and a long instrumental interlude follows,
+            // release active status once the vocal line + settle window finishes!
+            if line.has_explicit_end && adjusted > line.end_secs + 0.45 {
+                let next_start = self
+                    .lines
+                    .get(cand + 1)
+                    .map(|nl| nl.time_secs)
+                    .unwrap_or(line.end_secs + 10.0);
+                if next_start - line.end_secs >= 4.5 {
+                    return None;
+                }
+            }
+            Some(cand)
         }
     }
 
+    /// Returns `Some((line_idx, start_secs, end_secs))` when `playback_secs` is inside an instrumental intro
+    /// (`>= 4.0s` before line 0) or an instrumental interlude (`>= 4.5s` gap after an explicit `end_secs`).
+    pub fn active_interlude_at(&self, playback_secs: f64) -> Option<(usize, f64, f64)> {
+        if !self.is_synced || self.lines.is_empty() {
+            return None;
+        }
+        let adj = (playback_secs - self.user_offset_secs).max(0.0);
+        let first_start = self.lines[0].time_secs;
+        if first_start >= 4.0 && adj < first_start - 0.08 {
+            return Some((0, 0.0, first_start - 0.12));
+        }
+        for i in 0..self.lines.len().saturating_sub(1) {
+            let prev = &self.lines[i];
+            let next = &self.lines[i + 1];
+            if prev.has_explicit_end && next.time_secs - prev.end_secs >= 4.5 {
+                let gap_s = prev.end_secs + 0.30;
+                let gap_e = next.time_secs - 0.12;
+                if adj >= gap_s && adj < gap_e && gap_e > gap_s + 0.5 {
+                    return Some((i + 1, gap_s, gap_e));
+                }
+            }
+        }
+        None
+    }
+
     pub fn center_focus_index(&self, playback_secs: f64) -> usize {
-        self.active_index_at(playback_secs).unwrap_or(0)
+        if let Some((interlude_idx, _, _)) = self.active_interlude_at(playback_secs) {
+            return interlude_idx.min(self.lines.len().saturating_sub(1));
+        }
+        if let Some(active) = self.active_index_at(playback_secs) {
+            return active;
+        }
+        let adj = playback_secs - self.user_offset_secs;
+        self.lines
+            .partition_point(|l| l.time_secs <= adj)
+            .saturating_sub(1)
     }
 
     /// Adjusted playback timestamp accounting for user offset.
@@ -66,9 +149,11 @@ impl LyricsDocument {
             }
         }
 
-        if let Some(lrc_path) = find_sidecar_file(track_path, "lrc") {
-            if let Some(doc) = Self::from_file(&lrc_path) {
-                return doc;
+        for ext in ["ttml", "lrc"] {
+            if let Some(sidecar) = find_sidecar_file(track_path, ext) {
+                if let Some(doc) = Self::from_file(&sidecar) {
+                    return doc;
+                }
             }
         }
 
@@ -93,11 +178,13 @@ impl LyricsDocument {
         let bytes = fs::read(path).ok()?;
         let text = decode_text_smart(&bytes);
         let mut doc = Self::parse_str(&text);
-        doc.source_label = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("lyrics.lrc")
-            .to_string();
+        if doc.source_label.is_empty() {
+            doc.source_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lyrics.lrc")
+                .to_string();
+        }
         if doc.is_empty() {
             None
         } else {
@@ -106,6 +193,22 @@ impl LyricsDocument {
     }
 
     pub fn parse_str(raw: &str) -> Self {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('{') {
+            if let Some(doc) = Self::parse_spicy_json(trimmed) {
+                if !doc.is_empty() {
+                    return doc;
+                }
+            }
+        }
+        if trimmed.contains("<tt") && (trimmed.contains("<p ") || trimmed.contains("<p>")) {
+            if let Some(doc) = Self::parse_ttml(trimmed) {
+                if !doc.is_empty() {
+                    return doc;
+                }
+            }
+        }
+
         let normalized_raw = normalize_and_split_single_line_lrc(raw);
         let raw = normalized_raw.trim_start_matches('\u{feff}');
         let mut global_offset_ms: i64 = 0;
@@ -180,17 +283,32 @@ impl LyricsDocument {
                     .map(|(t, _)| (*t - offset_secs).max(line_ts + 0.3))
                     .unwrap_or(line_ts + 5.0);
 
-                let (clean_text, word_spans) =
+                let (clean_text, mut word_spans) =
                     parse_word_spans(&raw_synced[idx].1, line_ts, next_line_ts, offset_secs);
+                if word_spans.is_empty() && !clean_text.is_empty() && clean_text != "• • •" {
+                    word_spans =
+                        synthesize_proportional_word_spans(&clean_text, line_ts, next_line_ts);
+                }
+
+                let line_end = word_spans
+                    .last()
+                    .map(|s| s.end_secs)
+                    .unwrap_or(next_line_ts)
+                    .max(line_ts + 0.25);
 
                 synced_lines.push(LyricLine {
                     time_secs: line_ts,
+                    end_secs: line_end,
                     text: if clean_text.is_empty() {
                         "• • •".to_string()
                     } else {
                         clean_text
                     },
                     word_spans,
+                    bg_text: String::new(),
+                    bg_spans: Vec::new(),
+                    opposite_aligned: false,
+                    has_explicit_end: false,
                 });
             }
 
@@ -199,6 +317,7 @@ impl LyricsDocument {
                 is_synced: true,
                 source_label: String::new(),
                 user_offset_secs: 0.0,
+                attribution: None,
             }
         } else {
             let lines = plain_lines
@@ -206,8 +325,13 @@ impl LyricsDocument {
                 .enumerate()
                 .map(|(idx, text)| LyricLine {
                     time_secs: idx as f64,
+                    end_secs: idx as f64 + 1.0,
                     text,
                     word_spans: Vec::new(),
+                    bg_text: String::new(),
+                    bg_spans: Vec::new(),
+                    opposite_aligned: false,
+                    has_explicit_end: false,
                 })
                 .collect();
             Self {
@@ -215,8 +339,381 @@ impl LyricsDocument {
                 is_synced: false,
                 source_label: String::new(),
                 user_offset_secs: 0.0,
+                attribution: None,
             }
         }
+    }
+
+    /// Parses SpicyLyrics JSON (`LyricsEnvelope` from `api.spicylyrics.org/v1/lyrics/{id}` or local JSON export).
+    pub fn parse_spicy_json(raw: &str) -> Option<Self> {
+        let root: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let body = root.get("Body").unwrap_or(&root);
+        let sync_type = body.get("Type")?.as_str()?;
+
+        let source_code = body
+            .get("source")
+            .and_then(|s| s.as_str())
+            .unwrap_or("spicy_lyrics");
+        let provider_label = match source_code {
+            "spicy_lyrics" => "Spicy Lyrics",
+            "apple_music" => "Apple Music (via Spicy Lyrics)",
+            "spotify" => "Spotify (via Spicy Lyrics)",
+            _ => "Spicy Lyrics",
+        }
+        .to_string();
+
+        // Conditional attribution strictly per https://developers.spicylyrics.org/docs/attribution
+        let attribution = if source_code == "spicy_lyrics" {
+            let up_obj = body.get("UploadAttribution");
+            let uploader = up_obj
+                .and_then(|u| u.get("Uploader"))
+                .and_then(|c| {
+                    let name = c.get("username")?.as_str()?.trim();
+                    let url = c.get("url")?.as_str()?.trim();
+                    let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some((id.to_string(), name.to_string(), url.to_string()))
+                    }
+                });
+            let maker = up_obj
+                .and_then(|u| u.get("Maker"))
+                .and_then(|c| {
+                    let name = c.get("username")?.as_str()?.trim();
+                    let url = c.get("url")?.as_str()?.trim();
+                    let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some((id.to_string(), name.to_string(), url.to_string()))
+                    }
+                });
+            let dedup_maker = match (&uploader, maker) {
+                (Some((uid, _, _)), Some((mid, mname, murl))) if !uid.is_empty() && uid == &mid => {
+                    let _ = (mname, murl);
+                    None
+                }
+                (_, Some((_, mname, murl))) => Some((mname, murl)),
+                _ => None,
+            };
+            Some(SpicyAttribution {
+                provider_label,
+                uploader: uploader.map(|(_, n, u)| (n, u)),
+                maker: dedup_maker,
+            })
+        } else {
+            Some(SpicyAttribution {
+                provider_label,
+                uploader: None,
+                maker: None,
+            })
+        };
+
+        let mut lines = Vec::new();
+        let mut is_synced = true;
+
+        match sync_type {
+            "Syllable" => {
+                let content = body.get("Content")?.as_array()?;
+                for item in content {
+                    let opposite = item
+                        .get("OppositeAligned")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let lead = item.get("Lead").unwrap_or(item);
+                    let Some(syls) = lead.get("Syllables").and_then(|s| s.as_array()) else {
+                        continue;
+                    };
+
+                    let mut word_spans = Vec::new();
+                    let mut full_text = String::new();
+                    let mut line_start: Option<f64> = lead
+                        .get("StartTime")
+                        .or_else(|| item.get("StartTime"))
+                        .and_then(|v| v.as_f64());
+
+                    let mut line_end: Option<f64> = lead
+                        .get("EndTime")
+                        .or_else(|| item.get("EndTime"))
+                        .and_then(|v| v.as_f64());
+
+                    for (idx, syl) in syls.iter().enumerate() {
+                        let Some(txt) = syl.get("Text").and_then(|t| t.as_str()) else {
+                            continue;
+                        };
+                        let st = syl
+                            .get("StartTime")
+                            .and_then(|v| v.as_f64())
+                            .or(line_start)
+                            .unwrap_or(0.0);
+                        let et = syl
+                            .get("EndTime")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(st + 0.25)
+                            .max(st + 0.04);
+                        if line_start.is_none() {
+                            line_start = Some(st);
+                        }
+                        line_end = Some(line_end.map_or(et, |cur| cur.max(et)));
+                        let is_part_of_word = syl
+                            .get("IsPartOfWord")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        let mut piece = txt.to_string();
+                        if !is_part_of_word
+                            && idx + 1 < syls.len()
+                            && !piece.ends_with(' ')
+                        {
+                            piece.push(' ');
+                        }
+                        full_text.push_str(&piece);
+                        word_spans.push(LyricWordSpan {
+                            start_secs: st,
+                            end_secs: et,
+                            text: piece,
+                            is_part_of_word,
+                        });
+                    }
+
+                    // Parse optional secondary Background vocals into their own dedicated `.bg-line` spans!
+                    let mut bg_text = String::new();
+                    let mut bg_spans: Vec<LyricWordSpan> = Vec::new();
+                    if let Some(bgs) = item.get("Background").and_then(|b| b.as_array()) {
+                        for bg in bgs {
+                            if let Some(bg_syls) = bg.get("Syllables").and_then(|s| s.as_array()) {
+                                if !bg_syls.is_empty() {
+                                    if !bg_text.is_empty() && !bg_text.ends_with(' ') {
+                                        bg_text.push(' ');
+                                        if let Some(last) = bg_spans.last_mut() {
+                                            last.text.push(' ');
+                                        }
+                                    }
+                                    for (b_i, bs) in bg_syls.iter().enumerate() {
+                                        let Some(bt) = bs.get("Text").and_then(|t| t.as_str()) else {
+                                            continue;
+                                        };
+                                        let bst = bs
+                                            .get("StartTime")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or_else(|| line_start.unwrap_or(0.0));
+                                        let bet = bs
+                                            .get("EndTime")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(bst + 0.25)
+                                            .max(bst + 0.04);
+                                        line_end = Some(line_end.map_or(bet, |cur| cur.max(bet)));
+                                        let part = bs
+                                            .get("IsPartOfWord")
+                                            .and_then(|b| b.as_bool())
+                                            .unwrap_or(false);
+                                        let mut bpiece = String::new();
+                                        if b_i == 0 {
+                                            bpiece.push('(');
+                                        }
+                                        bpiece.push_str(bt);
+                                        if b_i + 1 == bg_syls.len() {
+                                            bpiece.push(')');
+                                        } else if !part && !bpiece.ends_with(' ') {
+                                            bpiece.push(' ');
+                                        }
+                                        bg_text.push_str(&bpiece);
+                                        bg_spans.push(LyricWordSpan {
+                                            start_secs: bst,
+                                            end_secs: bet,
+                                            text: bpiece,
+                                            is_part_of_word: part && b_i + 1 < bg_syls.len(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let clean = full_text.trim().to_string();
+                    if !clean.is_empty() {
+                        let st = line_start.unwrap_or(0.0).max(0.0);
+                        let et = line_end.unwrap_or(st + 2.5).max(st + 0.15);
+                        lines.push(LyricLine {
+                            time_secs: st,
+                            end_secs: et,
+                            text: clean,
+                            word_spans,
+                            bg_text: bg_text.trim().to_string(),
+                            bg_spans,
+                            opposite_aligned: opposite,
+                            has_explicit_end: true,
+                        });
+                    }
+                }
+            }
+            "Line" => {
+                let content = body.get("Content")?.as_array()?;
+                for (idx, item) in content.iter().enumerate() {
+                    let Some(txt) = item.get("Text").and_then(|t| t.as_str()) else {
+                        continue;
+                    };
+                    let st = item
+                        .get("StartTime")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let next_st = item
+                        .get("EndTime")
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| {
+                            content
+                                .get(idx + 1)
+                                .and_then(|nx| nx.get("StartTime"))
+                                .and_then(|v| v.as_f64())
+                        })
+                        .unwrap_or(st + 3.6)
+                        .max(st + 0.35);
+                    let opposite = item
+                        .get("OppositeAligned")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let clean = txt.trim();
+                    let word_spans = if clean.is_empty() || clean == "• • •" {
+                        Vec::new()
+                    } else {
+                        synthesize_proportional_word_spans(clean, st, next_st)
+                    };
+                    let has_end = item.get("EndTime").and_then(|v| v.as_f64()).is_some();
+                    lines.push(LyricLine {
+                        time_secs: st,
+                        end_secs: next_st,
+                        text: if clean.is_empty() {
+                            "• • •".to_string()
+                        } else {
+                            clean.to_string()
+                        },
+                        word_spans,
+                        bg_text: String::new(),
+                        bg_spans: Vec::new(),
+                        opposite_aligned: opposite,
+                        has_explicit_end: has_end,
+                    });
+                }
+            }
+            "Static" => {
+                is_synced = false;
+                let static_lines = body
+                    .get("Lines")
+                    .or_else(|| body.get("Content"))?
+                    .as_array()?;
+                for (idx, item) in static_lines.iter().enumerate() {
+                    let Some(txt) = item.get("Text").and_then(|t| t.as_str()) else {
+                        continue;
+                    };
+                    lines.push(LyricLine {
+                        time_secs: idx as f64,
+                        end_secs: idx as f64 + 1.0,
+                        text: txt.trim().to_string(),
+                        word_spans: Vec::new(),
+                        bg_text: String::new(),
+                        bg_spans: Vec::new(),
+                        opposite_aligned: false,
+                        has_explicit_end: false,
+                    });
+                }
+            }
+            _ => return None,
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+        if is_synced {
+            lines.sort_by(|a, b| {
+                a.time_secs
+                    .partial_cmp(&b.time_secs)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        Some(Self {
+            lines,
+            is_synced,
+            source_label: "SpicyLyrics".to_string(),
+            user_offset_secs: 0.0,
+            attribution,
+        })
+    }
+
+    /// Parses SpicyLyrics / Apple Music `.ttml` (Timed Text Markup Language XML) with syllable `<span>` timings.
+    pub fn parse_ttml(raw: &str) -> Option<Self> {
+        let mut lines = Vec::new();
+        let mut search_from = 0usize;
+
+        while let Some(rel_p) = raw[search_from..].find("<p") {
+            let p_start = search_from + rel_p;
+            let after_p = raw.get(p_start + 2..)?;
+            if !after_p.starts_with(|c: char| c.is_whitespace() || c == '>') {
+                search_from = p_start + 2;
+                continue;
+            }
+            let Some(rel_open_end) = raw[p_start..].find('>') else {
+                break;
+            };
+            let p_open_end = p_start + rel_open_end;
+            let p_attrs = &raw[p_start + 2..p_open_end];
+            if p_attrs.trim_end().ends_with('/') {
+                search_from = p_open_end + 1;
+                continue;
+            }
+            let Some(rel_close) = raw[p_open_end + 1..].find("</p>") else {
+                break;
+            };
+            let p_inner = &raw[p_open_end + 1..p_open_end + 1 + rel_close];
+            search_from = p_open_end + 1 + rel_close + 4;
+
+            let p_begin = extract_xml_attr(p_attrs, "begin").and_then(|s| parse_ttml_time(&s));
+            let p_end = extract_xml_attr(p_attrs, "end").and_then(|s| parse_ttml_time(&s));
+            let opposite = extract_xml_attr(p_attrs, "ttm:agent")
+                .or_else(|| extract_xml_attr(p_attrs, "agent"))
+                .map(|a| a.trim() == "v2")
+                .unwrap_or(false);
+
+            let (clean_text, mut word_spans, first_span_ts) = parse_ttml_p_inner(p_inner, p_begin);
+            let clean = clean_text.trim().to_string();
+            if !clean.is_empty() {
+                let st = p_begin.or(first_span_ts).unwrap_or(0.0).max(0.0);
+                let last_sp_end = word_spans.last().map(|s| s.end_secs);
+                let et = p_end.or(last_sp_end).unwrap_or(st + 3.4).max(st + 0.25);
+                if word_spans.is_empty() && p_begin.is_some() {
+                    word_spans = synthesize_proportional_word_spans(&clean, st, et);
+                }
+                lines.push(LyricLine {
+                    time_secs: st,
+                    end_secs: et,
+                    text: clean,
+                    word_spans,
+                    bg_text: String::new(),
+                    bg_spans: Vec::new(),
+                    opposite_aligned: opposite,
+                    has_explicit_end: p_end.is_some() || last_sp_end.is_some(),
+                });
+            }
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+        let is_synced = lines.iter().any(|l| l.time_secs > 0.0 || !l.word_spans.is_empty());
+        if is_synced {
+            lines.sort_by(|a, b| {
+                a.time_secs
+                    .partial_cmp(&b.time_secs)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        Some(Self {
+            lines,
+            is_synced,
+            source_label: "TTML".to_string(),
+            user_offset_secs: 0.0,
+            attribution: None,
+        })
     }
 }
 
@@ -297,6 +794,7 @@ fn parse_word_spans(
             start_secs: start,
             end_secs: end,
             text: txt.clone(),
+            is_part_of_word: !txt.ends_with(char::is_whitespace),
         });
     }
 
@@ -305,6 +803,529 @@ fn parse_word_spans(
 
 pub fn has_sidecar_lrc(track_path: &Path) -> bool {
     find_sidecar_file(track_path, "lrc").is_some()
+        || find_sidecar_file(track_path, "ttml").is_some()
+}
+
+fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(idx) = attrs.find(&pat) {
+            let rest = &attrs[idx + pat.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn parse_ttml_time(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if let Some(sec_s) = s.strip_suffix("ms") {
+        return sec_s.trim().parse::<f64>().ok().map(|ms| ms / 1000.0);
+    }
+    if let Some(sec_s) = s.strip_suffix('s') {
+        return sec_s.trim().parse::<f64>().ok();
+    }
+    if s.contains(':') {
+        return parse_lrc_timestamp(s);
+    }
+    s.parse::<f64>().ok()
+}
+
+fn parse_ttml_p_inner(
+    inner: &str,
+    p_begin: Option<f64>,
+) -> (String, Vec<LyricWordSpan>, Option<f64>) {
+    let mut spans: Vec<LyricWordSpan> = Vec::new();
+    let mut full_text = String::new();
+    let mut first_ts: Option<f64> = None;
+
+    if !inner.contains("<span") {
+        let stripped = strip_xml_tags(inner);
+        return (decode_xml_entities(&stripped), spans, first_ts);
+    }
+
+    let mut pos = 0usize;
+    while pos < inner.len() {
+        if let Some(rel_sp) = inner[pos..].find("<span") {
+            let sp_idx = pos + rel_sp;
+            let between = &inner[pos..sp_idx];
+            if between.chars().any(|c| c.is_whitespace()) && !full_text.is_empty() && !full_text.ends_with(' ') {
+                full_text.push(' ');
+                if let Some(last) = spans.last_mut() {
+                    if !last.text.ends_with(' ') {
+                        last.text.push(' ');
+                        last.is_part_of_word = false;
+                    }
+                }
+            }
+            let Some(rel_gt) = inner[sp_idx..].find('>') else {
+                break;
+            };
+            let gt_idx = sp_idx + rel_gt;
+            let attrs = &inner[sp_idx + 5..gt_idx];
+            if attrs.trim_end().ends_with('/') {
+                pos = gt_idx + 1;
+                continue;
+            }
+            // If this is a container `<span ttm:role="x-bg">` with nested timed spans, step into it cleanly
+            let after_gt = &inner[gt_idx + 1..];
+            let next_open = after_gt.find("<span");
+            let next_close = after_gt.find("</span>");
+            if let (Some(no), Some(nc)) = (next_open, next_close) {
+                if no < nc {
+                    pos = gt_idx + 1;
+                    continue;
+                }
+            }
+            let Some(rel_end_sp) = after_gt.find("</span>") else {
+                break;
+            };
+            let raw_txt = decode_xml_entities(&strip_xml_tags(&after_gt[..rel_end_sp]));
+            pos = gt_idx + 1 + rel_end_sp + 7;
+
+            if raw_txt.is_empty() {
+                continue;
+            }
+            let st = extract_xml_attr(attrs, "begin")
+                .and_then(|v| parse_ttml_time(&v))
+                .or(p_begin)
+                .unwrap_or(0.0);
+            let et = extract_xml_attr(attrs, "end")
+                .and_then(|v| parse_ttml_time(&v))
+                .unwrap_or(st + 0.30)
+                .max(st + 0.04);
+            if first_ts.is_none() {
+                first_ts = Some(st);
+            }
+            full_text.push_str(&raw_txt);
+            let ends_ws = raw_txt.ends_with(char::is_whitespace);
+            spans.push(LyricWordSpan {
+                start_secs: st,
+                end_secs: et,
+                text: raw_txt,
+                is_part_of_word: !ends_ws,
+            });
+        } else {
+            let tail = decode_xml_entities(&strip_xml_tags(&inner[pos..]));
+            let t_trim = tail.trim();
+            if !t_trim.is_empty() {
+                if !full_text.ends_with(' ') && !full_text.is_empty() {
+                    full_text.push(' ');
+                }
+                full_text.push_str(t_trim);
+            }
+            break;
+        }
+    }
+
+    (full_text, spans, first_ts)
+}
+
+fn strip_xml_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn url_encode_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push_str("%20"),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn extract_track_isrc(track_path: &Path) -> Option<String> {
+    let tagged = lofty::read_from_path(track_path).ok()?;
+    for tag in tagged.tags() {
+        if let Some(isrc) = tag.get_string(&ItemKey::Isrc) {
+            let clean: String = isrc.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if clean.len() == 12 {
+                return Some(clean.to_ascii_uppercase());
+            }
+        }
+        for item in tag.items() {
+            if let ItemKey::Unknown(k) = item.key() {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "isrc" || kl == "tsrc" {
+                    if let Some(val) = item.value().text() {
+                        let clean: String =
+                            val.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                        if clean.len() == 12 {
+                            return Some(clean.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Synthesizes smooth proportional word-by-word spans for line-synced lyrics that lack syllable tags,
+/// ensuring progressive word-by-word karaoke fill works across 100% of synced tracks!
+fn synthesize_proportional_word_spans(
+    text: &str,
+    line_start_secs: f64,
+    next_line_secs: f64,
+) -> Vec<LyricWordSpan> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum();
+    if total_chars == 0 {
+        return Vec::new();
+    }
+    let natural_sing_secs = (total_chars as f64 * 0.082).clamp(0.55, 5.4);
+    let avail_window = (next_line_secs - line_start_secs - 0.06).max(0.28);
+    let active_dur = avail_window.min(natural_sing_secs);
+
+    let mut spans = Vec::with_capacity(words.len());
+    let mut cursor_t = line_start_secs;
+    for (idx, w) in words.iter().enumerate() {
+        let weight = w.chars().count().max(1) as f64 / total_chars as f64;
+        let seg_dur = (active_dur * weight).max(0.045);
+        let end_t = if idx + 1 == words.len() {
+            (line_start_secs + active_dur).max(cursor_t + 0.045)
+        } else {
+            cursor_t + seg_dur
+        };
+        let mut piece = (*w).to_string();
+        if idx + 1 < words.len() {
+            piece.push(' ');
+        }
+        spans.push(LyricWordSpan {
+            start_secs: cursor_t,
+            end_secs: end_t,
+            text: piece,
+            is_part_of_word: false,
+        });
+        cursor_t = end_t;
+    }
+    spans
+}
+
+fn spicy_https_get_status(url: &str, bearer_key: &str) -> Result<(u16, String), ()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("curl.exe");
+    cmd.args([
+        "-sS",
+        "-L",
+        "--max-time",
+        "8",
+        "-w",
+        "\n__VOID_HTTP_STATUS:%{http_code}",
+        "-K",
+        "-",
+        url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|_| ())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let escaped = bearer_key.trim().replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
+        let _ = writeln!(stdin, "header = \"Accept: application/json\"");
+    }
+    let out = child.wait_with_output().map_err(|_| ())?;
+    let full = String::from_utf8(out.stdout).map_err(|_| ())?;
+    let Some((body, code_str)) = full.rsplit_once("\n__VOID_HTTP_STATUS:") else {
+        return Err(());
+    };
+    let status: u16 = code_str.trim().parse().unwrap_or(0);
+    if status == 0 {
+        return Err(());
+    }
+    Ok((status, body.to_string()))
+}
+
+pub fn spicy_cache_hash(title: &str, artist: &str, duration_secs: f64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    artist.trim().to_lowercase().hash(&mut hasher);
+    title.trim().to_lowercase().hash(&mut hasher);
+    ((duration_secs.round() as i64) / 2).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn has_cached_spicy_lyrics(
+    title: &str,
+    artist: &str,
+    duration_secs: f64,
+    cache_root: &Path,
+) -> bool {
+    let h = spicy_cache_hash(title, artist, duration_secs);
+    cache_root
+        .join("spicy_cache")
+        .join(format!("sl_{h:016x}.json"))
+        .is_file()
+}
+
+pub fn has_cached_spicy_miss(
+    title: &str,
+    artist: &str,
+    duration_secs: f64,
+    cache_root: &Path,
+) -> bool {
+    let h = spicy_cache_hash(title, artist, duration_secs);
+    cache_root
+        .join("spicy_cache")
+        .join(format!("sl_{h:016x}.miss"))
+        .is_file()
+}
+
+fn collect_spicy_search_candidates(
+    search_json: &str,
+    want_title: &str,
+    duration_secs: f64,
+    out: &mut Vec<String>,
+) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(search_json) else {
+        return;
+    };
+    let Some(results) = val
+        .get("Body")
+        .and_then(|b| b.get("results"))
+        .and_then(|r| r.as_array())
+    else {
+        return;
+    };
+    let want_t_low = want_title.trim().to_lowercase();
+
+    for res in results {
+        let tier = res.get("tier").and_then(|t| t.as_str()).unwrap_or("");
+        let res_title = res
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let res_dur = res.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0);
+        let dur_close = duration_secs <= 1.0 || res_dur <= 1.0 || (res_dur - duration_secs).abs() <= 4.5;
+        let title_matches = !res_title.is_empty()
+            && (res_title == want_t_low
+                || res_title.starts_with(&want_t_low)
+                || want_t_low.starts_with(&res_title));
+
+        if matches!(tier, "exact" | "likely") || (tier == "related" && title_matches && dur_close) {
+            if let Some(id) = res.get("id").and_then(|i| i.as_str()) {
+                if !id.is_empty() && !out.iter().any(|c| c == id) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Queries `api.spicylyrics.org` using VOID's built-in publishable key (`sl_pk_...`) and local `spicy_cache/`.
+pub fn lookup_spicy_lyrics_for_track(
+    track_path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+    cache_root: &Path,
+    force_refresh: bool,
+) -> SpicyLookupOutcome {
+    let cache_dir = cache_root.join("spicy_cache");
+    let _ = fs::create_dir_all(&cache_dir);
+
+    let hash = spicy_cache_hash(title, artist, duration_secs);
+    let cache_file = cache_dir.join(format!("sl_{hash:016x}.json"));
+    let miss_file = cache_dir.join(format!("sl_{hash:016x}.miss"));
+
+    if force_refresh {
+        let _ = fs::remove_file(&miss_file);
+    } else if let Ok(cached_json) = fs::read_to_string(&cache_file) {
+        if let Some(doc) = LyricsDocument::parse_spicy_json(&cached_json) {
+            return SpicyLookupOutcome::Found(doc);
+        }
+    }
+
+    let api_key = BUILTIN_SPICY_PUBLIC_KEY;
+    let primary_artist = artist
+        .split([',', ';', '/'])
+        .next()
+        .unwrap_or(artist)
+        .trim();
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return SpicyLookupOutcome::NotFound;
+    }
+
+    let mut candidate_ids: Vec<String> = Vec::new();
+    let mut had_network_ok = false;
+
+    // 1. Primary search with title + artist + album + duration
+    let mut search_url = format!(
+        "https://api.spicylyrics.org/v1/tracks/search?title={}&artist={}",
+        url_encode_param(clean_title),
+        url_encode_param(primary_artist),
+    );
+    let has_valid_album = !album.trim().is_empty()
+        && !album.contains("Неизвестный")
+        && !album.eq_ignore_ascii_case("Unknown Album");
+    if has_valid_album {
+        search_url.push_str(&format!("&album={}", url_encode_param(album.trim())));
+    }
+    if duration_secs > 1.0 {
+        search_url.push_str(&format!("&duration={duration_secs:.3}"));
+    }
+
+    match spicy_https_get_status(&search_url, api_key) {
+        Ok((status, raw)) if (200..300).contains(&status) => {
+            had_network_ok = true;
+            collect_spicy_search_candidates(&raw, clean_title, duration_secs, &mut candidate_ids);
+        }
+        Ok((429, _)) | Ok((500..=599, _)) | Err(()) => {
+            return SpicyLookupOutcome::NetworkError;
+        }
+        _ => {}
+    }
+
+    // 2. Fallback search without album if album tag didn't match Spotify's release name
+    if candidate_ids.is_empty() && has_valid_album {
+        let mut fallback_url = format!(
+            "https://api.spicylyrics.org/v1/tracks/search?title={}&artist={}",
+            url_encode_param(clean_title),
+            url_encode_param(primary_artist),
+        );
+        if duration_secs > 1.0 {
+            fallback_url.push_str(&format!("&duration={duration_secs:.3}"));
+        }
+        if let Ok((status, raw)) = spicy_https_get_status(&fallback_url, api_key) {
+            if (200..300).contains(&status) {
+                had_network_ok = true;
+                collect_spicy_search_candidates(&raw, clean_title, duration_secs, &mut candidate_ids);
+            }
+        }
+    }
+
+    // 3. Also include embedded ISRC if present in the lossless/audio file tags
+    if let Some(isrc) = extract_track_isrc(track_path) {
+        if !candidate_ids.contains(&isrc) {
+            candidate_ids.push(isrc);
+        }
+    }
+
+    for cid in candidate_ids {
+        let lyr_url = format!(
+            "https://api.spicylyrics.org/v1/lyrics/{}",
+            url_encode_param(&cid)
+        );
+        match spicy_https_get_status(&lyr_url, api_key) {
+            Ok((status, lyr_json)) if (200..300).contains(&status) => {
+                had_network_ok = true;
+                if let Some(doc) = LyricsDocument::parse_spicy_json(&lyr_json) {
+                    let _ = fs::write(&cache_file, lyr_json.as_bytes());
+                    let _ = fs::remove_file(&miss_file);
+                    return SpicyLookupOutcome::Found(doc);
+                }
+            }
+            Ok((404, _)) => {
+                had_network_ok = true;
+            }
+            Ok((429, _)) | Ok((500..=599, _)) | Err(()) => {
+                if !had_network_ok {
+                    return SpicyLookupOutcome::NetworkError;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if had_network_ok {
+        let _ = fs::write(&miss_file, b"404");
+        SpicyLookupOutcome::NotFound
+    } else {
+        SpicyLookupOutcome::NetworkError
+    }
+}
+
+/// Complete lyrics resolution pipeline strictly following VOID's priority order:
+/// 1) Explicit user-attached file override (unless `force_spicy_refresh` is requested)
+/// 2) SpicyLyrics auto-scan (`sl_pk_...` + local `spicy_cache/`)
+/// 3) Local `.ttml` / `.lrc` sidecar file & embedded `FLAC` / audio tags
+/// 4) Missing -> triggers UI Error Screen with `[↻ Перезагрузить SpicyLyrics]` and `[+ Приложить файл]`!
+pub fn resolve_track_lyrics_pipeline(
+    track_path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+    custom_override: Option<&Path>,
+    enable_spicy: bool,
+    cache_root: &Path,
+    force_spicy_refresh: bool,
+) -> ResolvedLyricsResult {
+    if !force_spicy_refresh {
+        if let Some(custom) = custom_override {
+            if let Some(doc) = LyricsDocument::from_file(custom) {
+                return ResolvedLyricsResult::Found(doc);
+            }
+        }
+    }
+
+    let mut spicy_network_err = false;
+    if enable_spicy || force_spicy_refresh {
+        match lookup_spicy_lyrics_for_track(
+            track_path,
+            title,
+            artist,
+            album,
+            duration_secs,
+            cache_root,
+            force_spicy_refresh,
+        ) {
+            SpicyLookupOutcome::Found(doc) => return ResolvedLyricsResult::Found(doc),
+            SpicyLookupOutcome::NotFound => {}
+            SpicyLookupOutcome::NetworkError => {
+                spicy_network_err = true;
+            }
+        }
+    }
+
+    // Fallback: search `.lrc` / `.ttml` sidecar files and embedded `FLAC` / audio tags!
+    let local_doc = LyricsDocument::load_for_track(track_path, custom_override);
+    if !local_doc.is_empty() {
+        return ResolvedLyricsResult::Found(local_doc);
+    }
+
+    ResolvedLyricsResult::Missing { spicy_network_err }
 }
 
 /// Inspects all Vorbis/FLAC/ID3/MP4 tag items for embedded synced or unsynced lyrics.
@@ -678,5 +1699,67 @@ mod tests {
         assert_eq!(doc.lines[0].text, "Первая строчка");
         assert_eq!(doc.lines[1].text, "Вторая строчка");
         assert_eq!(doc.lines[2].text, "Третья строчка");
+    }
+
+    #[test]
+    fn parses_spicylyrics_syllable_json_and_ttml() {
+        let spicy_json = r#"{
+            "Status": 200,
+            "Type": "object",
+            "Body": {
+                "Type": "Syllable",
+                "source": "spicy_lyrics",
+                "UploadAttribution": {
+                    "Uploader": { "id": "1", "username": "spikerko", "url": "https://spicylyrics.org/uid/1" }
+                },
+                "Content": [
+                    {
+                        "Type": "Vocal",
+                        "OppositeAligned": false,
+                        "Lead": {
+                            "StartTime": 7.0,
+                            "EndTime": 9.0,
+                            "Syllables": [
+                                { "Text": "Звук", "StartTime": 7.0, "EndTime": 7.5, "IsPartOfWord": false },
+                                { "Text": "дол", "StartTime": 7.5, "EndTime": 7.9, "IsPartOfWord": true },
+                                { "Text": "бит", "StartTime": 7.9, "EndTime": 8.4, "IsPartOfWord": false }
+                            ]
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let doc = LyricsDocument::parse_str(spicy_json);
+        assert!(doc.is_synced);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].text, "Звук долбит");
+        assert_eq!(doc.lines[0].word_spans.len(), 3);
+        assert_eq!(doc.lines[0].word_spans[0].text, "Звук ");
+        assert_eq!(doc.lines[0].word_spans[1].text, "дол");
+        assert_eq!(doc.lines[0].word_spans[2].text, "бит");
+        assert!(doc.attribution.as_ref().and_then(|a| a.uploader.as_ref()).is_some());
+
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+            <body><div>
+                <p begin="00:10.20" end="00:13.00" ttm:agent="v2"><span begin="00:10.20" end="00:11.00">Web</span> <span begin="00:11.00" end="00:12.50">2.0</span></p>
+            </div></body>
+        </tt>"#;
+        let tdoc = LyricsDocument::parse_str(ttml);
+        assert!(tdoc.is_synced);
+        assert_eq!(tdoc.lines.len(), 1);
+        assert!(tdoc.lines[0].opposite_aligned);
+        assert_eq!(tdoc.lines[0].text, "Web 2.0");
+        assert_eq!(tdoc.lines[0].word_spans.len(), 2);
+    }
+
+    #[test]
+    fn synthesizes_word_spans_for_line_synced_lyrics() {
+        let line_lrc = "[00:10.00]Каждый слог горит плавно\n[00:14.00]Следующая строка\n";
+        let doc = LyricsDocument::parse_str(line_lrc);
+        assert!(doc.is_synced);
+        assert_eq!(doc.lines[0].word_spans.len(), 4);
+        assert_eq!(doc.lines[0].word_spans[0].text, "Каждый ");
+        assert_eq!(doc.lines[0].word_spans[3].text, "плавно");
+        assert!(doc.lines[0].word_spans[0].end_secs > doc.lines[0].word_spans[0].start_secs);
     }
 }

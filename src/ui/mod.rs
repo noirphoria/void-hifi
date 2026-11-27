@@ -105,56 +105,111 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         Arc::new(FontData::from_static(NDOT_FONT_BYTES)),
     );
 
-    let primary_bytes_opt: Option<Vec<u8>> = match choice {
-        FontChoice::SoftSans => fs::read(r"C:\Windows\Fonts\segoeuisl.ttf")
-            .or_else(|_| fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
-            .ok(),
-        FontChoice::NothingDot => None,
-        FontChoice::ModernGeometric => fs::read(r"C:\Windows\Fonts\bahnschrift.ttf")
-            .or_else(|_| fs::read(r"C:\Windows\Fonts\trebuc.ttf"))
-            .ok(),
-        FontChoice::EditorialSerif => fs::read(r"C:\Windows\Fonts\georgia.ttf").ok(),
-        FontChoice::TechnicalMono => fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf")
-            .or_else(|_| fs::read(r"C:\Windows\Fonts\consola.ttf"))
-            .ok(),
-    };
-
-    if choice == FontChoice::NothingDot {
-        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-            prop.insert(0, "ndot_nothing".to_owned());
-        }
-        if let Ok(fallback) = fs::read(r"C:\Windows\Fonts\segoeuisl.ttf") {
-            fonts.font_data.insert(
-                "fallback_sans".to_owned(),
-                Arc::new(FontData::from_owned(fallback)),
-            );
-            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-                prop.insert(1, "fallback_sans".to_owned());
-            }
-        }
-    } else if let Some(bytes) = primary_bytes_opt {
+    // Universal crisp Cyrillic + Latin + Unicode symbol fallbacks so NO font ever shows missing glyph boxes!
+    if let Ok(segoe_bytes) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         fonts.font_data.insert(
-            "selected_primary".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
+            "fallback_segoe".to_owned(),
+            Arc::new(FontData::from_owned(segoe_bytes)),
         );
-        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-            prop.insert(0, "selected_primary".to_owned());
-        }
+    }
+    if let Ok(sym_bytes) = fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+        fonts.font_data.insert(
+            "fallback_symbols".to_owned(),
+            Arc::new(FontData::from_owned(sym_bytes)),
+        );
     }
 
-    if let Ok(mono_bytes) = fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf")
-        .or_else(|_| fs::read(r"C:\Windows\Fonts\consola.ttf"))
-    {
+    let try_load_first = |paths: &[&str]| -> Option<Vec<u8>> {
+        for p in paths {
+            if let Ok(b) = fs::read(p) {
+                return Some(b);
+            }
+        }
+        None
+    };
+
+    let primary_bytes_opt: Option<Vec<u8>> = match choice {
+        FontChoice::SoftSans => try_load_first(&[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]),
+        FontChoice::LightSans => try_load_first(&[
+            r"C:\Windows\Fonts\segoeuil.ttf",
+            r"C:\Windows\Fonts\segoeuisl.ttf",
+            r"C:\Windows\Fonts\calibril.ttf",
+        ]),
+        FontChoice::NothingDot => None,
+        FontChoice::ModernGeometric => try_load_first(&[
+            r"C:\Windows\Fonts\bahnschrift.ttf",
+            r"C:\Windows\Fonts\trebuc.ttf",
+        ]),
+        FontChoice::HumanistSans => try_load_first(&[
+            r"C:\Windows\Fonts\calibri.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ]),
+        FontChoice::CleanVerdana => try_load_first(&[
+            r"C:\Windows\Fonts\verdana.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+        ]),
+        FontChoice::ClassicTrebuchet => try_load_first(&[
+            r"C:\Windows\Fonts\trebuc.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ]),
+        FontChoice::ElegantCandara => try_load_first(&[
+            r"C:\Windows\Fonts\Candara.ttf",
+            r"C:\Windows\Fonts\corbel.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ]),
+        FontChoice::EditorialSerif => try_load_first(&[
+            r"C:\Windows\Fonts\georgia.ttf",
+            r"C:\Windows\Fonts\pala.ttf",
+            r"C:\Windows\Fonts\times.ttf",
+        ]),
+        FontChoice::TechnicalMono => try_load_first(&[
+            r"C:\Windows\Fonts\CascadiaCode.ttf",
+            r"C:\Windows\Fonts\CascadiaMono.ttf",
+            r"C:\Windows\Fonts\consola.ttf",
+        ]),
+    };
+
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.clear();
+        if choice == FontChoice::NothingDot {
+            prop.push("ndot_nothing".to_owned());
+        } else if let Some(bytes) = primary_bytes_opt {
+            fonts.font_data.insert(
+                "selected_primary".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            prop.push("selected_primary".to_owned());
+        }
+        if fonts.font_data.contains_key("fallback_segoe") {
+            prop.push("fallback_segoe".to_owned());
+        }
+        if fonts.font_data.contains_key("fallback_symbols") {
+            prop.push("fallback_symbols".to_owned());
+        }
+        // Keep egui's built-in Ubuntu/NotoEmoji at the tail for rare math/emoji symbols
+        prop.push("Ubuntu-Light".to_owned());
+        prop.push("NotoEmoji-Regular".to_owned());
+    }
+
+    if let Some(mono_bytes) = try_load_first(&[
+        r"C:\Windows\Fonts\CascadiaCode.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ]) {
         fonts.font_data.insert(
             "soft_mono".to_owned(),
             Arc::new(FontData::from_owned(mono_bytes)),
         );
         if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-            if choice == FontChoice::NothingDot {
-                mono.insert(0, "ndot_nothing".to_owned());
-                mono.insert(1, "soft_mono".to_owned());
-            } else {
-                mono.insert(0, "soft_mono".to_owned());
+            mono.insert(0, "soft_mono".to_owned());
+            if fonts.font_data.contains_key("fallback_segoe") {
+                mono.push("fallback_segoe".to_owned());
+            }
+            if fonts.font_data.contains_key("fallback_symbols") {
+                mono.push("fallback_symbols".to_owned());
             }
         }
     }
@@ -310,6 +365,26 @@ pub fn emit_slider_tick(ctx: &Context, norm: f32) {
     }
 }
 
+pub fn emit_scroll_tick(ctx: &Context, scroll_delta_y: f32) {
+    if scroll_delta_y.abs() < 3.0 {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let fire = ctx.data_mut(|d| {
+        let id = egui::Id::new("void_sfx_scroll_ts");
+        let prev = d.get_temp::<f64>(id).unwrap_or(0.0);
+        if now - prev > 0.065 {
+            d.insert_temp(id, now);
+            true
+        } else {
+            false
+        }
+    });
+    if fire {
+        emit_ui_sfx(ctx, UiSoundKind::ScrollTick);
+    }
+}
+
 pub fn take_pending_ui_sfx(ctx: &Context) -> Option<UiSoundKind> {
     ctx.data_mut(|d| {
         let id = egui::Id::new("void_pending_ui_sfx");
@@ -321,6 +396,9 @@ pub fn take_pending_ui_sfx(ctx: &Context) -> Option<UiSoundKind> {
             3 => Some(UiSoundKind::ToggleOff),
             4 => Some(UiSoundKind::TabSwitch),
             5 => Some(UiSoundKind::SliderTick),
+            6 => Some(UiSoundKind::KeyType),
+            7 => Some(UiSoundKind::KeyBackspace),
+            8 => Some(UiSoundKind::ScrollTick),
             _ => None,
         }
     })
@@ -494,6 +572,12 @@ pub fn soft_icon_button_accent(
                     bloom.strength * (0.30 + hover_t * 0.18),
                 );
             }
+            // Dark smoked backing guarantees crisp icon contrast even over bright translucent cover shaders!
+            painter.rect_filled(
+                rect,
+                cr,
+                Color32::from_rgba_unmultiplied(12, 12, 16, 178),
+            );
             painter.rect_filled(
                 rect,
                 cr,
@@ -501,7 +585,7 @@ pub fn soft_icon_button_accent(
                     accent.r(),
                     accent.g(),
                     accent.b(),
-                    (32.0 + hover_t * 18.0) as u8,
+                    (36.0 + hover_t * 22.0) as u8,
                 ),
             );
             painter.rect_stroke(
@@ -509,7 +593,7 @@ pub fn soft_icon_button_accent(
                 cr,
                 Stroke::new(
                     1.0_f32,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 135),
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -1257,5 +1341,15 @@ mod tests {
         assert!(NDOT_FONT_BYTES.len() > 20_000);
         let fd = FontData::from_static(NDOT_FONT_BYTES);
         assert_eq!(&fd.font[0..4], &[0x00, 0x01, 0x00, 0x00]);
+
+        let ctx = Context::default();
+        for fc in FontChoice::ALL {
+            apply_font_choice(&ctx, fc);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("VOID Hi-Fi • Артист ↑ ↓ ← 96kHz/24b");
+                });
+            });
+        }
     }
 }

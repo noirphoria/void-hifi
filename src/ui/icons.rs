@@ -1,5 +1,6 @@
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     SidebarDrawer,
@@ -39,6 +40,14 @@ pub enum Icon {
     Restore,
     Equalizer,
     Pin,
+    Karaoke,
+    SwapSides,
+    Headphones,
+    Speakers,
+    SortAsc,
+    SortDesc,
+    Trash,
+    Edit,
 }
 
 /// Renders crisp, soft anti-aliased minimalist vector icons independent of font glyphs.
@@ -315,40 +324,92 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             }
         }
         Icon::Folder | Icon::FolderPlus => {
-            let w = r * 1.56;
-            let h = r * 1.12;
-            let body = Rect::from_center_size(center + Vec2::new(0.0, r * 0.10), Vec2::new(w, h));
-            painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(body.left() + 2.0, body.top() - r * 0.22), Pos2::new(body.left() + w * 0.42, body.top() - r * 0.22)],
-                Stroke::new(sw * 1.2, color),
-            );
+            // Crisp continuous folder silhouette (connected tab + body, never a floating dash!)
+            let w = r * 1.62;
+            let h = r * 1.24;
+            let left = center.x - w * 0.5;
+            let right = center.x + w * 0.5;
+            let top_tab = center.y - h * 0.52;
+            let top_body = center.y - h * 0.24;
+            let bot = center.y + h * 0.52;
+            let tab_r = left + w * 0.40;
+            let tab_slope = left + w * 0.52;
+
+            let outline = vec![
+                Pos2::new(left, top_tab + 1.5),
+                Pos2::new(left + 1.5, top_tab),
+                Pos2::new(tab_r, top_tab),
+                Pos2::new(tab_slope, top_body),
+                Pos2::new(right - 1.5, top_body),
+                Pos2::new(right, top_body + 1.5),
+                Pos2::new(right, bot - 1.5),
+                Pos2::new(right - 1.5, bot),
+                Pos2::new(left + 1.5, bot),
+                Pos2::new(left, bot - 1.5),
+                Pos2::new(left, top_tab + 1.5),
+            ];
+            painter.add(Shape::line(outline, stroke));
+
             if icon == Icon::FolderPlus {
-                let pc = body.center();
-                painter.line_segment([pc - Vec2::new(r * 0.26, 0.0), pc + Vec2::new(r * 0.26, 0.0)], stroke);
-                painter.line_segment([pc - Vec2::new(0.0, r * 0.26), pc + Vec2::new(0.0, r * 0.26)], stroke);
+                let pc = Pos2::new(center.x, (top_body + bot) * 0.5);
+                let arm = r * 0.28;
+                painter.line_segment([Pos2::new(pc.x - arm, pc.y), Pos2::new(pc.x + arm, pc.y)], stroke);
+                painter.line_segment([Pos2::new(pc.x, pc.y - arm), Pos2::new(pc.x, pc.y + arm)], stroke);
             }
         }
         Icon::FileAudio => {
-            let rect = Rect::from_center_size(center, Vec2::new(r * 1.28, r * 1.56));
-            painter.rect_stroke(rect, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
-            painter.circle_filled(center + Vec2::new(-r * 0.10, r * 0.22), r * 0.18, color);
-            painter.line_segment(
-                [center + Vec2::new(r * 0.06, r * 0.22), center + Vec2::new(r * 0.06, -r * 0.32)],
+            // Crisp document page with folded top-right ear + eighth-note inside
+            let w = r * 1.32;
+            let h = r * 1.64;
+            let l = center.x - w * 0.5;
+            let rt = center.x + w * 0.5;
+            let t = center.y - h * 0.5;
+            let b = center.y + h * 0.5;
+            let fold = w * 0.34;
+
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(l, t),
+                    Pos2::new(rt - fold, t),
+                    Pos2::new(rt, t + fold),
+                    Pos2::new(rt, b),
+                    Pos2::new(l, b),
+                    Pos2::new(l, t),
+                ],
                 stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(rt - fold, t),
+                    Pos2::new(rt - fold, t + fold),
+                    Pos2::new(rt, t + fold),
+                ],
+                Stroke::new(sw * 0.85, color),
+            ));
+            let head = Pos2::new(center.x - r * 0.12, center.y + r * 0.28);
+            painter.circle_filled(head, r * 0.19, color);
+            let stem_top = Pos2::new(head.x + r * 0.15, center.y - r * 0.26);
+            painter.line_segment(
+                [Pos2::new(head.x + r * 0.15, head.y), stem_top],
+                Stroke::new(sw * 0.95, color),
+            );
+            painter.line_segment(
+                [stem_top, stem_top + Vec2::new(r * 0.26, r * 0.14)],
+                Stroke::new(sw * 0.95, color),
             );
         }
         Icon::Refresh => {
-            let mut arc_pts = Vec::with_capacity(16);
-            for i in 0..15 {
-                let ang = -0.6 + (i as f32 / 14.0) * 4.8;
-                arc_pts.push(center + Vec2::new(ang.cos(), ang.sin()) * (r * 0.72));
+            let rad = r * 0.72;
+            let mut arc_pts = Vec::with_capacity(20);
+            for i in 0..19 {
+                let ang = -0.85 + (i as f32 / 18.0) * 4.95;
+                arc_pts.push(center + Vec2::new(ang.cos(), ang.sin()) * rad);
             }
-            if let Some(&tip) = arc_pts.last() {
-                painter.add(Shape::line(arc_pts, stroke));
-                painter.line_segment([tip, tip + Vec2::new(-r * 0.30, -r * 0.12)], stroke);
-                painter.line_segment([tip, tip + Vec2::new(r * 0.08, -r * 0.32)], stroke);
-            }
+            painter.add(Shape::line(arc_pts, stroke));
+            let tip_ang = -0.85_f32;
+            let tip = center + Vec2::new(tip_ang.cos(), tip_ang.sin()) * rad;
+            painter.line_segment([tip, tip + Vec2::new(-r * 0.34, -r * 0.04)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(-r * 0.02, r * 0.34)], stroke);
         }
         Icon::Plus => {
             painter.line_segment([center - Vec2::new(r * 0.56, 0.0), center + Vec2::new(r * 0.56, 0.0)], stroke);
@@ -422,5 +483,197 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
                 Stroke::new(sw * 1.1, color),
             );
         }
+        Icon::Karaoke => {
+            // Studio vocal microphone capsule + stand arc
+            let cap = Rect::from_center_size(
+                Pos2::new(center.x, center.y - r * 0.24),
+                Vec2::new(r * 0.62, r * 0.92),
+            );
+            painter.rect_stroke(cap, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+            let mut arc_pts = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let ang = std::f32::consts::PI * (i as f32 / 10.0);
+                arc_pts.push(Pos2::new(
+                    center.x - ang.cos() * r * 0.62,
+                    center.y - r * 0.14 + ang.sin() * r * 0.62,
+                ));
+            }
+            painter.add(Shape::line(arc_pts, stroke));
+            painter.line_segment(
+                [Pos2::new(center.x, center.y + r * 0.48), Pos2::new(center.x, center.y + r * 0.80)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.34, center.y + r * 0.80),
+                    Pos2::new(center.x + r * 0.34, center.y + r * 0.80),
+                ],
+                stroke,
+            );
+        }
+        Icon::SwapSides => {
+            // Crisp bidirectional horizontal swap arrows (⇄)
+            let y1 = center.y - r * 0.32;
+            let y2 = center.y + r * 0.32;
+            painter.line_segment([Pos2::new(center.x - r * 0.68, y1), Pos2::new(center.x + r * 0.68, y1)], stroke);
+            painter.line_segment([Pos2::new(center.x + r * 0.68, y1), Pos2::new(center.x + r * 0.34, y1 - r * 0.28)], stroke);
+            painter.line_segment([Pos2::new(center.x + r * 0.68, y1), Pos2::new(center.x + r * 0.34, y1 + r * 0.28)], stroke);
+
+            painter.line_segment([Pos2::new(center.x + r * 0.68, y2), Pos2::new(center.x - r * 0.68, y2)], stroke);
+            painter.line_segment([Pos2::new(center.x - r * 0.68, y2), Pos2::new(center.x - r * 0.34, y2 - r * 0.28)], stroke);
+            painter.line_segment([Pos2::new(center.x - r * 0.68, y2), Pos2::new(center.x - r * 0.34, y2 + r * 0.28)], stroke);
+        }
+        Icon::Headphones => {
+            let mut headband = Vec::with_capacity(13);
+            for i in 0..=12 {
+                let ang = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 12.0);
+                headband.push(Pos2::new(
+                    center.x + ang.cos() * r * 0.72,
+                    center.y + r * 0.14 + ang.sin() * r * 0.78,
+                ));
+            }
+            painter.add(Shape::line(headband, stroke));
+            for sgn in [-1.0_f32, 1.0] {
+                let cup = Rect::from_center_size(
+                    Pos2::new(center.x + sgn * r * 0.66, center.y + r * 0.30),
+                    Vec2::new(r * 0.34, r * 0.64),
+                );
+                painter.rect_filled(cup, CornerRadius::same(3), color);
+            }
+        }
+        Icon::Speakers => {
+            let cab = Rect::from_center_size(center, Vec2::new(r * 1.18, r * 1.58));
+            painter.rect_stroke(cab, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(Pos2::new(center.x, center.y - r * 0.40), r * 0.13, color);
+            painter.circle_stroke(Pos2::new(center.x, center.y + r * 0.24), r * 0.32, stroke);
+        }
+        Icon::SortAsc => {
+            painter.line_segment([Pos2::new(center.x, center.y + r * 0.62), Pos2::new(center.x, center.y - r * 0.60)], stroke);
+            painter.line_segment([Pos2::new(center.x, center.y - r * 0.60), Pos2::new(center.x - r * 0.42, center.y - r * 0.16)], stroke);
+            painter.line_segment([Pos2::new(center.x, center.y - r * 0.60), Pos2::new(center.x + r * 0.42, center.y - r * 0.16)], stroke);
+        }
+        Icon::SortDesc => {
+            painter.line_segment([Pos2::new(center.x, center.y - r * 0.62), Pos2::new(center.x, center.y + r * 0.60)], stroke);
+            painter.line_segment([Pos2::new(center.x, center.y + r * 0.60), Pos2::new(center.x - r * 0.42, center.y + r * 0.16)], stroke);
+            painter.line_segment([Pos2::new(center.x, center.y + r * 0.60), Pos2::new(center.x + r * 0.42, center.y + r * 0.16)], stroke);
+        }
+        Icon::Trash => {
+            let top_y = center.y - r * 0.50;
+            let bot_y = center.y + r * 0.72;
+            let hw_top = r * 0.54;
+            let hw_bot = r * 0.44;
+            painter.line_segment(
+                [Pos2::new(center.x - r * 0.68, top_y), Pos2::new(center.x + r * 0.68, top_y)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.24, top_y - r * 0.22),
+                    Pos2::new(center.x + r * 0.24, top_y - r * 0.22),
+                ],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(center.x - hw_top, top_y + 0.5),
+                    Pos2::new(center.x - hw_bot, bot_y),
+                    Pos2::new(center.x + hw_bot, bot_y),
+                    Pos2::new(center.x + hw_top, top_y + 0.5),
+                ],
+                stroke,
+            ));
+            for sx in [-0.16_f32, 0.16] {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + r * sx, top_y + r * 0.26),
+                        Pos2::new(center.x + r * sx, bot_y - r * 0.22),
+                    ],
+                    Stroke::new(sw * 0.85, color),
+                );
+            }
+        }
+        Icon::Edit => {
+            let p_tip = center + Vec2::new(-r * 0.66, r * 0.66);
+            let p_base = center + Vec2::new(r * 0.52, -r * 0.52);
+            let ortho = Vec2::new(0.707, 0.707) * (r * 0.22);
+            let a1 = p_tip + Vec2::new(r * 0.28, -r * 0.06);
+            let a2 = p_tip + Vec2::new(r * 0.06, -r * 0.28);
+            painter.add(Shape::line(
+                vec![p_tip, a2, p_base - ortho, p_base + ortho, a1, p_tip],
+                stroke,
+            ));
+        }
     }
+}
+
+/// Generates anti-aliased RGBA pixels for the VOID "V" application icon (used by eframe & Win32 taskbar).
+pub fn generate_void_v_icon_rgba(sz: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (sz * sz * 4) as usize];
+    let inv = 1.0 / (sz.max(1) as f32);
+    let aa = (2.2 / sz.max(1) as f32).max(0.006);
+
+    let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let (vx, vy) = (bx - ax, by - ay);
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 1e-6 {
+            (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ((px - (ax + t * vx)).powi(2) + (py - (ay + t * vy)).powi(2)).sqrt()
+    };
+
+    for y in 0..sz {
+        for x in 0..sz {
+            let nx = ((x as f32 + 0.5) * inv) * 2.0 - 1.0;
+            let ny = ((y as f32 + 0.5) * inv) * 2.0 - 1.0;
+
+            let qx = nx.abs() - 0.90 + 0.40;
+            let qy = ny.abs() - 0.90 + 0.40;
+            let d_box = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - 0.40;
+            let box_cov = ((aa - d_box) / (2.0 * aa)).clamp(0.0, 1.0);
+            if box_cov <= 0.001 {
+                continue;
+            }
+
+            let rad = (nx * nx + (ny + 0.12) * (ny + 0.12)).sqrt();
+            let glow = (1.0 - (rad / 1.05).clamp(0.0, 1.0)).powi(2);
+            let mut r = 9.0 + glow * 26.0;
+            let mut g = 9.0 + glow * 26.0;
+            let mut b = 12.0 + glow * 32.0;
+
+            let border = (1.0 - ((d_box + 0.045).abs() / (aa * 1.45)).clamp(0.0, 1.0)) * 0.24;
+            r += border * 220.0;
+            g += border * 220.0;
+            b += border * 235.0;
+
+            let d_v = dist_seg(nx, ny, -0.44, -0.42, 0.0, 0.46)
+                .min(dist_seg(nx, ny, 0.44, -0.42, 0.0, 0.46));
+            let half_thick = 0.125;
+            let v_cov = ((half_thick + aa - d_v) / (2.0 * aa)).clamp(0.0, 1.0);
+            let v_halo = (-((d_v - half_thick).max(0.0) * 5.2).powi(2)).exp() * 0.22;
+            r += v_halo * 210.0;
+            g += v_halo * 210.0;
+            b += v_halo * 230.0;
+
+            let groove = ((0.022 + aa * 0.7
+                - dist_seg(nx, ny, -0.44, -0.42, -0.13, 0.20)
+                    .min(dist_seg(nx, ny, 0.44, -0.42, 0.13, 0.20)))
+                / (aa * 1.4))
+                .clamp(0.0, 1.0)
+                * 0.38;
+            let v_lum = 248.0 * (1.0 - groove);
+
+            r = r * (1.0 - v_cov) + v_lum * v_cov;
+            g = g * (1.0 - v_cov) + v_lum * v_cov;
+            b = b * (1.0 - v_cov) + (v_lum + 4.0).min(255.0) * v_cov;
+
+            let idx = ((y * sz + x) * 4) as usize;
+            out[idx] = r.clamp(0.0, 255.0).round() as u8;
+            out[idx + 1] = g.clamp(0.0, 255.0).round() as u8;
+            out[idx + 2] = b.clamp(0.0, 255.0).round() as u8;
+            out[idx + 3] = (box_cov * 255.0).round() as u8;
+        }
+    }
+    out
 }

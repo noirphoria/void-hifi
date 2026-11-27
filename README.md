@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-MIT-success?style=flat-square" alt="MIT License" />
 </p>
 
-**VOID** is a lightweight, frameless **Hi-Fi Lossless desktop music player** written in **100% pure Rust**. It combines gap-free lossless audio decoding, a 10-band Biquad DSP equalizer, word-by-word synced `.LRC` karaoke lyrics, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, freely movable/resizable UI compartments, and native Windows Taskbar + hardware media key integration — all packed into a single **~9.5 MB standalone `.exe`** with near-zero CPU usage when minimized.
+**VOID** is a lightweight, frameless **Hi-Fi Lossless desktop music player** written in **100% pure Rust**. It combines gap-free lossless audio decoding, a 10-band Biquad DSP equalizer, acoustic headphone/speaker spatial profiles, built-in **SpicyLyrics** syllable-swept karaoke + `.LRC` / `.TTML` support, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, Spotify-style playlist management, freely movable/resizable UI compartments, and native Windows Taskbar + hardware media key integration — all packed into a single **~10 MB standalone `.exe`** with near-zero CPU usage when minimized.
 
 ---
 
@@ -46,29 +46,30 @@
   - Dock the **Sidebar** on the **Left or Right**, and dock the **Player Deck** at the **Bottom or Top** (drag the compartment grip across the window, right-click any divider, or toggle in Settings).
 - **Per-Pixel OpenGL `Diffuse` Fluid Shader**
   - Extracts key palette colors from the playing album's cover art and renders a full-resolution `#version 330 core` domain-warped FBM liquid plasma background with **Blur** and **Fluted Glass** modes, **Live Beats** bass reactivity, and **Gaussian Bloom**.
-- **Solid Continuous Wave Visualizer**
-  - Pre-allocated `2048`-point Hann-windowed FFT spectrum rendered directly onto the seek bar as a smooth continuous wave that fills with playback progress.
-- **10-Band Real-Time DSP Equalizer**
+- **4-Style Live Frequency Visualizer & Dynamic Cover Border**
+  - Pre-allocated `2048`-point Hann-windowed FFT spectrum rendered directly onto the seek bar with **4 selectable styles** (*Solid Wave*, *Spectrum Bars*, *Mirror Pulse*, *Dot Matrix*), adjustable sensitivity, optional playhead dot toggle, and an animated cover-colored perimeter border.
+- **10-Band Real-Time DSP Equalizer & Acoustic Spatial Profiles**
   - Cascaded biquad peaking/shelving filters (`31 Hz` to `16 kHz`) with preamp gain (`-12 dB` to `+6 dB`), spring-animated faders, smooth frequency response curve, and built-in audiophile presets (*Flat*, *Bass+*, *Electronic*, *Rock*, *Vocal*, *Warm Night*, *Air / Treble*, *Harman V*, *Custom*).
-- **Word-Synced `.LRC` Lyrics & Embedded `.FLAC` Tags**
-  - Automatically discovers sidecar `.lrc` files or embedded `LYRICS` / `UNSYNCEDLYRICS` Vorbis/ID3 tags inside `.flac` and `.mp3` files.
-  - Supports enhanced word-by-word karaoke timestamps (`<mm:ss.xx>`), automatic splitting of concatenated single-line `.lrc` files, click-any-line to seek, and `±0.1s` live sync offset.
-- **Smart Multi-Artist Library & 3 View Modes**
-  - Switch seamlessly inside the track list between **List** (with optional cover thumbnails on the left), **Tiles**, and **Compact** views.
-  - Collaborations (`;`, `/`, `feat.`, `ft.`) are automatically normalized into clean `, ` display strings while indexing shared tracks under every participating artist without duplicate folders.
+  - Dedicated real-time DSP acoustic output modes: **Direct (Bit-Clean)**, **Headphones (Bauer Binaural Crossfeed `700 Hz` + `0.26 ms` ITD)**, and **Speakers (Mid/Side Spatial Stage Widening)**.
+- **Built-In SpicyLyrics Syllable Karaoke, Split Karaoke Stage (`K`) & `.TTML` / `.LRC`**
+  - Automatic cloud lookup and background library scanning via **SpicyLyrics** (no manual API key setup required), with seamless fallback to local `.ttml` / `.lrc` sidecars and embedded `FLAC` / `ID3` tags.
+  - Authentic continuous `0.882em` linear-gradient word/syllable sweep, spring syllable lift, letter-by-letter held-note swell & glow, duet right-alignment (`OppositeAligned`), secondary `.bg-line` vocals, depth-of-field inactive line blur, and animated musical interlude dots (`• • •`).
+  - Dedicated **Split Karaoke Mode (`K`)** with vertically centered artwork/transport + `"Up Next"` card on one side and full-height syllable karaoke on the opposite side.
+- **Spotify-Style Playlists & Smart Multi-Artist Library**
+  - Rich playlist hero headers with `108×108` cover art (auto-inherited from the 1st track or custom uploaded image), live track count & total duration stats, inline quick-search track adder, editable title/details, custom vs. sorted track order, and **Drag & Drop** from any track list onto sidebar playlists.
+  - Switch seamlessly between **List** (with optional cover thumbnails), **Tiles**, and **Compact** views, with multi-artist collaboration normalization (`;`, `/`, `feat.`, `ft.`).
 - **Windows Taskbar Toolbar, SMTC & Global Media Keys**
   - Spotify-style Windows Taskbar hover preview buttons: `[⊕ / ✓ Favorite] [⏮ Prev] [▶ / ⏸ Play/Pause] [⏭ Next]`.
-  - Native Windows Media Flyout (`SystemMediaTransportControls`) + global hardware multimedia keyboard support (`Play/Pause`, `Next`, `Prev`, `Stop`) even when unfocused or minimized.
-  - Ultra-low-power background playback (`~0.0%` UI CPU when minimized).
-- **Bilingual UI & Curated Typography**
-  - Built-in **English** and **Russian** localization, Always-on-Top pin (`📌`), Pocket DAP Mini Mode (`▣`), deferred UI scaling, and 5 font styles including an embedded **Nothing Dot (`NDot`)** matrix typeface.
+  - Native Windows Media Flyout (`SystemMediaTransportControls`), radial volume HUD, auto-hiding chrome in Fullscreen (`3s`) and Pocket Mini Mode, and global hardware media key support even when minimized (`~0.0%` UI CPU).
+- **Bilingual UI, Full Glass Transparency & 10 Curated Fonts**
+  - Built-in **English** and **Russian** localization, full `0%–100%` glass panel opacity, Always-on-Top pin (`📌`), Pocket DAP Mini Mode (`▣`), mouse side-button (`Back` / `Forward`) navigation history, and **10 font presets** including embedded **Nothing Dot (`NDot`)**.
 
 ---
 
 ## 🚀 Download & Quick Start
 
 ### Option 1 — Prebuilt Standalone `.exe` (Windows x64)
-1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.0.0-win64.zip`**) from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page.
+1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.1.0-win64.zip`**) from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page.
 2. Run `void_hifi.exe` — no installer or external DLLs required.
 3. Choose your music folder (or open individual audio files) and enjoy!
 
@@ -101,7 +102,11 @@ The optimized standalone binary will be produced at `target/release/void_hifi.ex
 | `←` / `→` | Seek `-5s` / `+5s` |
 | `↑` / `↓` or `Mouse Wheel` on volume / Mini Player | Adjust volume `±5%` |
 | `M` | Mute / Unmute |
-| `Tab` | Toggle collapsible Sidebar |
+| `K` | Toggle Split Karaoke Mode |
+| `Tab` | Toggle collapsible Sidebar (or exit Split Karaoke Mode) |
+| `Mouse Back / Forward` (`Alt + ← / →`) | Step backward / forward through navigation history |
+| `Right-click Search Bar` | Instantly clear search query |
+| `Ctrl + Mouse Wheel` on Bottom Cover | Resize bottom player deck cover art live |
 | `F11` / `Esc` | Toggle Fullscreen |
 | `Drag compartment border` | Resize Sidebar, Top Bar, Player Deck, or Artists/Albums split |
 | `Double-click compartment border` | Reset that compartment's size to default |
@@ -146,8 +151,3 @@ Have feature ideas, audio/UI feedback, or want to share your custom layout setup
 ## 📄 License
 
 Released under the [MIT License](LICENSE).
-
----
-
-> [!NOTE]
-> **Disclaimer — 100% Vibe-Coded Project:** This entire project (including the Rust audio engine, 10-band biquad DSP equalizer, FFT visualizer, OpenGL `#version 330 core` Diffuse fragment shader, `.LRC` parser, and Win32 taskbar/SMTC integration) was built 100% through vibe coding via iterative AI prompting and visual/audio refinement, with zero manual line-by-line typing. Contributions, code reviews, issues, and forks are warmly welcome!

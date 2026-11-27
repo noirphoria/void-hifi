@@ -1,7 +1,9 @@
 use crate::audio::eq::{EqPreset, EQ_BANDS};
+use crate::audio::spatial::OutputAcousticMode;
 use crate::i18n::{FontChoice, Language};
 use crate::models::{LibraryViewMode, Playlist, RepeatMode, SortField, Track};
 use crate::ui::diffuse::{DefaultFluidPalette, DiffuseGraphicsMode};
+use crate::ui::visualizer::VisualizerStyle;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -17,6 +19,8 @@ pub struct LayoutConfig {
     pub bottom_deck_height: f32,
     pub deck_on_top: bool,
     pub artists_split_ratio: f32,
+    pub karaoke_controls_on_right: bool,
+    pub karaoke_split_ratio: f32,
 }
 
 impl Default for LayoutConfig {
@@ -28,6 +32,8 @@ impl Default for LayoutConfig {
             bottom_deck_height: 92.0,
             deck_on_top: false,
             artists_split_ratio: 0.46,
+            karaoke_controls_on_right: false,
+            karaoke_split_ratio: 0.38,
         }
     }
 }
@@ -36,8 +42,9 @@ impl LayoutConfig {
     pub fn sanitize(&mut self) {
         self.sidebar_width = self.sidebar_width.clamp(148.0, 420.0);
         self.top_bar_height = self.top_bar_height.clamp(38.0, 76.0);
-        self.bottom_deck_height = self.bottom_deck_height.clamp(74.0, 168.0);
+        self.bottom_deck_height = self.bottom_deck_height.clamp(74.0, 184.0);
         self.artists_split_ratio = self.artists_split_ratio.clamp(0.22, 0.78);
+        self.karaoke_split_ratio = self.karaoke_split_ratio.clamp(0.26, 0.62);
     }
 }
 
@@ -54,6 +61,7 @@ pub struct UiPreferences {
     pub show_badges: bool,
     pub show_sort_bar: bool,
     pub row_scale: f32,
+    pub deck_cover_size: f32,
 
     // Visual effects (ALL OFF / neutral on first launch until enabled by user!)
     pub dynamic_cover_theme: bool,
@@ -72,7 +80,11 @@ pub struct UiPreferences {
     pub motion_blur_amount: f32,
 
     pub enable_live_visualizer: bool,
+    pub visualizer_style: VisualizerStyle,
     pub visualizer_height: f32,
+    pub visualizer_sensitivity: f32,
+    pub show_seek_dot: bool,
+    pub enable_dynamic_cover_border: bool,
 
     pub enable_custom_bg: bool,
     pub custom_background_path: Option<PathBuf>,
@@ -80,8 +92,11 @@ pub struct UiPreferences {
 
     pub auto_switch_to_lyrics: bool,
     pub lyrics_font_scale: f32,
+    pub karaoke_show_extra_tools: bool,
+    pub enable_spicy_lyrics: bool,
 
     pub enable_ui_sounds: bool,
+    pub mute_ui_sounds_during_playback: bool,
     pub ui_sound_volume: f32,
 
     pub show_signal_info: bool,
@@ -94,6 +109,7 @@ pub struct UiPreferences {
     pub graphics_mode: DiffuseGraphicsMode,
     pub preserve_after_pause: bool,
     pub default_palette: DefaultFluidPalette,
+    pub lock_default_palette: bool,
     pub performance_mode: bool,
     pub legibility_scrim: bool,
     pub legibility_strength: f32,
@@ -112,6 +128,7 @@ impl Default for UiPreferences {
             show_badges: false,
             show_sort_bar: true,
             row_scale: 1.0,
+            deck_cover_size: 40.0,
 
             dynamic_cover_theme: false,
             diffuse_smear: 0.65,
@@ -129,7 +146,11 @@ impl Default for UiPreferences {
             motion_blur_amount: 0.55,
 
             enable_live_visualizer: false,
+            visualizer_style: VisualizerStyle::SolidWave,
             visualizer_height: 0.70,
+            visualizer_sensitivity: 1.0,
+            show_seek_dot: true,
+            enable_dynamic_cover_border: false,
 
             enable_custom_bg: false,
             custom_background_path: None,
@@ -137,8 +158,11 @@ impl Default for UiPreferences {
 
             auto_switch_to_lyrics: false,
             lyrics_font_scale: 1.0,
+            karaoke_show_extra_tools: false,
+            enable_spicy_lyrics: true,
 
             enable_ui_sounds: false,
+            mute_ui_sounds_during_playback: true,
             ui_sound_volume: 0.55,
 
             show_signal_info: false,
@@ -150,6 +174,7 @@ impl Default for UiPreferences {
             graphics_mode: DiffuseGraphicsMode::Blur,
             preserve_after_pause: false,
             default_palette: DefaultFluidPalette::ObsidianMist,
+            lock_default_palette: false,
             performance_mode: false,
             legibility_scrim: false,
             legibility_strength: 0.70,
@@ -182,6 +207,7 @@ pub struct AppConfig {
     pub eq_preset: EqPreset,
     pub eq_preamp_db: f32,
     pub eq_bands_db: [f32; EQ_BANDS],
+    pub acoustic_mode: OutputAcousticMode,
     pub cover_dock_lifted: bool,
     pub always_on_top: bool,
     pub output_device_name: Option<String>,
@@ -216,6 +242,7 @@ impl Default for AppConfig {
             eq_preset: EqPreset::Flat,
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; EQ_BANDS],
+            acoustic_mode: OutputAcousticMode::Direct,
             cover_dock_lifted: false,
             always_on_top: false,
             output_device_name: None,
@@ -252,6 +279,9 @@ impl AppConfig {
 
         cfg.ui_scale = cfg.ui_scale.clamp(0.75, 1.35);
         cfg.layout.sanitize();
+        cfg.ui_prefs.panel_opacity = cfg.ui_prefs.panel_opacity.clamp(0.0, 1.0);
+        cfg.ui_prefs.deck_cover_size = cfg.ui_prefs.deck_cover_size.clamp(28.0, 116.0);
+        cfg.ui_prefs.visualizer_sensitivity = cfg.ui_prefs.visualizer_sensitivity.clamp(0.25, 2.80);
         cfg.eq_preamp_db = cfg.eq_preamp_db.clamp(-12.0, 6.0);
         for b in cfg.eq_bands_db.iter_mut() {
             *b = b.clamp(-12.0, 12.0);
@@ -337,9 +367,34 @@ impl AppConfig {
             id: id.clone(),
             name: final_name,
             tracks: Vec::new(),
+            custom_cover: None,
+            description: String::new(),
         });
         self.save();
         id
+    }
+
+    pub fn update_playlist_details(
+        &mut self,
+        playlist_id: &str,
+        new_name: String,
+        new_description: String,
+    ) {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            let trimmed = new_name.trim();
+            if !trimmed.is_empty() {
+                pl.name = trimmed.to_string();
+            }
+            pl.description = new_description.trim().to_string();
+            self.save();
+        }
+    }
+
+    pub fn set_playlist_cover(&mut self, playlist_id: &str, cover_path: Option<PathBuf>) {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            pl.custom_cover = cover_path;
+            self.save();
+        }
     }
 
     pub fn add_track_to_playlist(&mut self, playlist_id: &str, track_path: PathBuf) {
