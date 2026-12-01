@@ -48,6 +48,14 @@ pub enum Icon {
     SortDesc,
     Trash,
     Edit,
+    Stats,
+    Streaming,
+    YouTubeMusic,
+    Spotify,
+    YandexMusic,
+    Tidal,
+    Qobuz,
+    Discord,
 }
 
 /// Renders crisp, soft anti-aliased minimalist vector icons independent of font glyphs.
@@ -602,6 +610,124 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
                 vec![p_tip, a2, p_base - ortho, p_base + ortho, a1, p_tip],
                 stroke,
             ));
+        }
+        Icon::Stats => {
+            let bot = center.y + r * 0.62;
+            let w = (r * 0.30).max(2.0);
+            let bars = [(-0.48_f32, 0.68_f32), (0.0, 1.24_f32), (0.48, 0.96_f32)];
+            for (ox, h_mul) in bars {
+                let h = r * h_mul;
+                let rect = Rect::from_min_max(
+                    Pos2::new(center.x + r * ox - w * 0.5, bot - h),
+                    Pos2::new(center.x + r * ox + w * 0.5, bot),
+                );
+                painter.rect_filled(rect, CornerRadius::same(2), color);
+            }
+        }
+        Icon::Streaming => {
+            painter.circle_filled(center, (r * 0.19).max(1.8), color);
+            for (rad_m, ang_span) in [(0.48_f32, 0.72_f32), (0.78_f32, 0.62_f32)] {
+                let rad = r * rad_m;
+                for side in [-1.0_f32, 1.0_f32] {
+                    let base_ang = if side < 0.0 { std::f32::consts::PI } else { 0.0 };
+                    let pts: Vec<Pos2> = (0..=8)
+                        .map(|k| {
+                            let t = (k as f32 / 8.0) * 2.0 - 1.0;
+                            let a = base_ang + t * ang_span;
+                            Pos2::new(center.x + rad * a.cos(), center.y + rad * a.sin())
+                        })
+                        .collect();
+                    painter.add(Shape::line(pts, stroke));
+                }
+            }
+        }
+        Icon::YouTubeMusic => {
+            painter.circle_stroke(center, r * 0.80, stroke);
+            let tri = vec![
+                Pos2::new(center.x - r * 0.24, center.y - r * 0.34),
+                Pos2::new(center.x + r * 0.38, center.y),
+                Pos2::new(center.x - r * 0.24, center.y + r * 0.34),
+            ];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        Icon::Spotify => {
+            painter.circle_stroke(center, r * 0.80, stroke);
+            for (y_off, half_w, curve) in [
+                (-0.24_f32, 0.44_f32, 0.08_f32),
+                (0.02_f32, 0.36_f32, 0.07_f32),
+                (0.26_f32, 0.28_f32, 0.05_f32),
+            ] {
+                let pts: Vec<Pos2> = (0..=8)
+                    .map(|k| {
+                        let t = (k as f32 / 8.0) * 2.0 - 1.0;
+                        let x = center.x + t * r * half_w;
+                        let y = center.y + r * y_off - (1.0 - t * t) * r * curve;
+                        Pos2::new(x, y)
+                    })
+                    .collect();
+                painter.add(Shape::line(pts, stroke));
+            }
+        }
+        Icon::YandexMusic => {
+            painter.circle_stroke(center, r * 0.80, stroke);
+            let stem_x = center.x + r * 0.14;
+            painter.line_segment(
+                [
+                    Pos2::new(stem_x, center.y - r * 0.36),
+                    Pos2::new(stem_x, center.y + r * 0.28),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                Pos2::new(stem_x - r * 0.22, center.y + r * 0.28),
+                (r * 0.18).max(1.8),
+                color,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(stem_x, center.y - r * 0.36),
+                    Pos2::new(stem_x + r * 0.24, center.y - r * 0.16),
+                ],
+                stroke,
+            );
+        }
+        Icon::Tidal => {
+            let d = r * 0.23;
+            for (ox, oy) in [(-0.46_f32, -0.18_f32), (0.0, -0.18), (0.46, -0.18), (0.0, 0.28)] {
+                let c = Pos2::new(center.x + r * ox, center.y + r * oy);
+                let diamond = vec![
+                    Pos2::new(c.x, c.y - d),
+                    Pos2::new(c.x + d, c.y),
+                    Pos2::new(c.x, c.y + d),
+                    Pos2::new(c.x - d, c.y),
+                ];
+                painter.add(Shape::convex_polygon(diamond, color, Stroke::NONE));
+            }
+        }
+        Icon::Qobuz => {
+            painter.circle_stroke(center, r * 0.66, stroke);
+            painter.circle_filled(center, (r * 0.17).max(1.6), color);
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.22, center.y + r * 0.22),
+                    Pos2::new(center.x + r * 0.72, center.y + r * 0.72),
+                ],
+                stroke,
+            );
+        }
+        Icon::Discord => {
+            let body = Rect::from_center_size(center, Vec2::new(size * 0.84, size * 0.62));
+            painter.rect_stroke(body, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(
+                Pos2::new(center.x - r * 0.24, center.y),
+                (r * 0.13).max(1.5),
+                color,
+            );
+            painter.circle_filled(
+                Pos2::new(center.x + r * 0.24, center.y),
+                (r * 0.13).max(1.5),
+                color,
+            );
         }
     }
 }

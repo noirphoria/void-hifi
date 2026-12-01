@@ -3,12 +3,17 @@
 mod app;
 mod audio;
 mod config;
+mod discord_rpc;
+mod error_log;
 mod i18n;
 mod lyrics;
 mod models;
 mod scanner;
+mod stats;
+mod streaming;
 mod taskbar;
 mod ui;
+mod updater;
 
 use app::VoidHiFiApp;
 use egui::{IconData, ViewportBuilder};
@@ -30,6 +35,7 @@ fn parse_screenshot_dir() -> Option<PathBuf> {
 }
 
 fn main() -> eframe::Result<()> {
+    error_log::install_panic_hook();
     let screenshot_dir = parse_screenshot_dir();
     let icon_rgba = ui::icons::generate_void_v_icon_rgba(64);
     let app_icon = Arc::new(IconData {

@@ -1035,7 +1035,12 @@ fn spicy_https_get_status(url: &str, bearer_key: &str) -> Result<(u16, String), 
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut cmd = Command::new("curl.exe");
+    let curl_bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let mut cmd = Command::new(curl_bin);
     cmd.args([
         "-sS",
         "-L",
@@ -1104,15 +1109,321 @@ pub fn has_cached_spicy_miss(
     let h = spicy_cache_hash(title, artist, duration_secs);
     cache_root
         .join("spicy_cache")
-        .join(format!("sl_{h:016x}.miss"))
+        .join(format!("sl_v2_{h:016x}.miss"))
         .is_file()
+}
+
+pub fn sanitize_lyrics_title(raw: &str) -> String {
+    let mut base = raw.trim().to_string();
+    for sep in [" | ", " // "] {
+        if let Some((left, _)) = base.split_once(sep) {
+            let l = left.trim();
+            if !l.is_empty() {
+                base = l.to_string();
+            }
+        }
+    }
+
+    const NOISE_KEYWORDS: &[&str] = &[
+        "official",
+        "music video",
+        "lyric",
+        "lyrics",
+        "audio",
+        "visualizer",
+        "mv",
+        "m/v",
+        "hd",
+        "4k",
+        "hq",
+        "clip",
+        "клип",
+        "премьера",
+        "текст",
+        "лирик",
+        "feat",
+        "ft.",
+        "prod.",
+        "explicit",
+        "clean",
+        "radio edit",
+        "remaster",
+        "version",
+        "topic",
+        "video",
+        "видео",
+    ];
+
+    let mut out = String::with_capacity(base.len());
+    let chars: Vec<char> = base.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let open = chars[i];
+        let close = match open {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '【' => Some('】'),
+            _ => None,
+        };
+        if let Some(close_ch) = close {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close_ch) {
+                let end_idx = i + 1 + rel_end;
+                let inner: String = chars[i + 1..end_idx].iter().collect();
+                let inner_low = inner.to_lowercase();
+                if NOISE_KEYWORDS.iter().any(|kw| inner_low.contains(kw)) {
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(open);
+        i += 1;
+    }
+
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '—' | '–' | '|' | '/'))
+        .trim();
+    if trimmed.is_empty() {
+        raw.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_all_brackets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_paren = 0usize;
+    let mut depth_square = 0usize;
+    let mut depth_cjk = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' if depth_paren > 0 => depth_paren -= 1,
+            '[' => depth_square += 1,
+            ']' if depth_square > 0 => depth_square -= 1,
+            '【' => depth_cjk += 1,
+            '】' if depth_cjk > 0 => depth_cjk -= 1,
+            _ if depth_paren == 0 && depth_square == 0 && depth_cjk == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '—' | '–' | '|' | '/'))
+        .trim()
+        .to_string()
+}
+
+pub fn sanitize_lyrics_artist(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for suffix in [" - Topic", "VEVO", "vevo", " - Official", " Official"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            let t = stripped.trim();
+            if !t.is_empty() {
+                s = t.to_string();
+            }
+        }
+    }
+    let lower = s.to_lowercase();
+    for sep in [",", ";", "/", " feat.", " feat ", " ft.", " ft ", " & ", " x "] {
+        if let Some(pos) = lower.find(sep) {
+            let head = s[..pos].trim();
+            if !head.is_empty() {
+                return head.to_string();
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+fn has_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn has_latin(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+pub fn cyrillic_to_latin(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for ch in input.chars() {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let mapped = match lower {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' => "e",
+            'ё' => "yo",
+            'ж' => "zh",
+            'з' => "z",
+            'и' => "i",
+            'й' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'э' => "e",
+            'ю' => "yu",
+            'я' => "ya",
+            'і' => "i",
+            'ї' => "yi",
+            'є' => "ye",
+            'ґ' => "g",
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        if ch.is_uppercase() && !mapped.is_empty() {
+            let mut mchars = mapped.chars();
+            if let Some(first) = mchars.next() {
+                for uc in first.to_uppercase() {
+                    out.push(uc);
+                }
+                out.push_str(mchars.as_str());
+            }
+        } else {
+            out.push_str(mapped);
+        }
+    }
+    out
+}
+
+pub fn latin_to_cyrillic(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let rest_low: String = chars[i..].iter().take(4).collect::<String>().to_lowercase();
+        let (consume, cyr) = if rest_low.starts_with("shch") {
+            (4, 'щ')
+        } else if rest_low.starts_with("zh") {
+            (2, 'ж')
+        } else if rest_low.starts_with("kh") {
+            (2, 'х')
+        } else if rest_low.starts_with("ts") {
+            (2, 'ц')
+        } else if rest_low.starts_with("ch") {
+            (2, 'ч')
+        } else if rest_low.starts_with("sh") {
+            (2, 'ш')
+        } else if rest_low.starts_with("yu") {
+            (2, 'ю')
+        } else if rest_low.starts_with("ya") {
+            (2, 'я')
+        } else if rest_low.starts_with("yo") {
+            (2, 'ё')
+        } else if rest_low.starts_with("ye") {
+            (2, 'е')
+        } else {
+            let c = match chars[i].to_ascii_lowercase() {
+                'a' => 'а',
+                'b' => 'б',
+                'c' => 'к',
+                'd' => 'д',
+                'e' => 'е',
+                'f' => 'ф',
+                'g' => 'г',
+                'h' => 'х',
+                'i' => 'и',
+                'j' => 'й',
+                'k' => 'к',
+                'l' => 'л',
+                'm' => 'м',
+                'n' => 'н',
+                'o' => 'о',
+                'p' => 'п',
+                'q' => 'к',
+                'r' => 'р',
+                's' => 'с',
+                't' => 'т',
+                'u' => 'у',
+                'v' => 'в',
+                'w' => 'в',
+                'x' => 'к',
+                'y' => 'й',
+                'z' => 'з',
+                other => {
+                    out.push(other);
+                    i += 1;
+                    continue;
+                }
+            };
+            (1, c)
+        };
+        if chars[i].is_uppercase() {
+            for uc in cyr.to_uppercase() {
+                out.push(uc);
+            }
+        } else {
+            out.push(cyr);
+        }
+        i += consume;
+    }
+    out
+}
+
+fn normalize_match_key(s: &str) -> String {
+    let stripped = strip_all_brackets(s);
+    let mut out = String::with_capacity(stripped.len());
+    let mut last_space = true;
+    for ch in stripped.chars() {
+        let low = ch.to_lowercase().next().unwrap_or(ch);
+        let mapped = if low == 'ё' { 'е' } else { low };
+        if mapped.is_alphanumeric() {
+            out.push(mapped);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn scripts_loosely_equal(a: &str, b: &str) -> bool {
+    let ka = normalize_match_key(a);
+    let kb = normalize_match_key(b);
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    let la = normalize_match_key(&cyrillic_to_latin(&ka));
+    let lb = normalize_match_key(&cyrillic_to_latin(&kb));
+    if !la.is_empty() && la == lb {
+        return true;
+    }
+    if la.len() >= 4 && lb.len() >= 4 && (la.contains(&lb) || lb.contains(&la)) {
+        return true;
+    }
+    false
 }
 
 fn collect_spicy_search_candidates(
     search_json: &str,
     want_title: &str,
+    want_artist: &str,
     duration_secs: f64,
-    out: &mut Vec<String>,
+    out: &mut Vec<(i32, String)>,
 ) {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(search_json) else {
         return;
@@ -1124,31 +1435,46 @@ fn collect_spicy_search_candidates(
     else {
         return;
     };
-    let want_t_low = want_title.trim().to_lowercase();
 
     for res in results {
+        let Some(id) = res.get("id").and_then(|i| i.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
         let tier = res.get("tier").and_then(|t| t.as_str()).unwrap_or("");
-        let res_title = res
-            .get("title")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
+        let res_title = res.get("title").and_then(|t| t.as_str()).unwrap_or("");
         let res_dur = res.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0);
-        let dur_close = duration_secs <= 1.0 || res_dur <= 1.0 || (res_dur - duration_secs).abs() <= 4.5;
-        let title_matches = !res_title.is_empty()
-            && (res_title == want_t_low
-                || res_title.starts_with(&want_t_low)
-                || want_t_low.starts_with(&res_title));
+        let dur_close =
+            duration_secs <= 1.0 || res_dur <= 1.0 || (res_dur - duration_secs).abs() <= 12.0;
 
-        if matches!(tier, "exact" | "likely") || (tier == "related" && title_matches && dur_close) {
-            if let Some(id) = res.get("id").and_then(|i| i.as_str()) {
-                if !id.is_empty() && !out.iter().any(|c| c == id) {
-                    out.push(id.to_string());
-                }
+        let title_matches = scripts_loosely_equal(res_title, want_title);
+        let artist_matches = !want_artist.trim().is_empty()
+            && res
+                .get("artists")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .any(|cand_art| scripts_loosely_equal(cand_art, want_artist))
+                })
+                .unwrap_or(false);
+
+        let score = match tier {
+            "exact" => 100,
+            "likely" => 80,
+            "related" | "other_artist" if title_matches && artist_matches => 70,
+            "related" | "other_artist" if title_matches && dur_close => 50,
+            _ => continue,
+        };
+
+        if let Some(existing) = out.iter_mut().find(|(_, eid)| eid == id) {
+            if score > existing.0 {
+                existing.0 = score;
             }
+        } else {
+            out.push((score, id.to_string()));
         }
     }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
 }
 
 /// Queries `api.spicylyrics.org` using VOID's built-in publishable key (`sl_pk_...`) and local `spicy_cache/`.
@@ -1166,7 +1492,7 @@ pub fn lookup_spicy_lyrics_for_track(
 
     let hash = spicy_cache_hash(title, artist, duration_secs);
     let cache_file = cache_dir.join(format!("sl_{hash:016x}.json"));
-    let miss_file = cache_dir.join(format!("sl_{hash:016x}.miss"));
+    let miss_file = cache_dir.join(format!("sl_v2_{hash:016x}.miss"));
 
     if force_refresh {
         let _ = fs::remove_file(&miss_file);
@@ -1177,72 +1503,171 @@ pub fn lookup_spicy_lyrics_for_track(
     }
 
     let api_key = BUILTIN_SPICY_PUBLIC_KEY;
-    let primary_artist = artist
-        .split([',', ';', '/'])
-        .next()
-        .unwrap_or(artist)
-        .trim();
-    let clean_title = title.trim();
-    if clean_title.is_empty() {
-        return SpicyLookupOutcome::NotFound;
-    }
 
-    let mut candidate_ids: Vec<String> = Vec::new();
-    let mut had_network_ok = false;
-
-    // 1. Primary search with title + artist + album + duration
-    let mut search_url = format!(
-        "https://api.spicylyrics.org/v1/tracks/search?title={}&artist={}",
-        url_encode_param(clean_title),
-        url_encode_param(primary_artist),
-    );
-    let has_valid_album = !album.trim().is_empty()
-        && !album.contains("Неизвестный")
-        && !album.eq_ignore_ascii_case("Unknown Album");
-    if has_valid_album {
-        search_url.push_str(&format!("&album={}", url_encode_param(album.trim())));
-    }
-    if duration_secs > 1.0 {
-        search_url.push_str(&format!("&duration={duration_secs:.3}"));
-    }
-
-    match spicy_https_get_status(&search_url, api_key) {
-        Ok((status, raw)) if (200..300).contains(&status) => {
-            had_network_ok = true;
-            collect_spicy_search_candidates(&raw, clean_title, duration_secs, &mut candidate_ids);
-        }
-        Ok((429, _)) | Ok((500..=599, _)) | Err(()) => {
-            return SpicyLookupOutcome::NetworkError;
-        }
-        _ => {}
-    }
-
-    // 2. Fallback search without album if album tag didn't match Spotify's release name
-    if candidate_ids.is_empty() && has_valid_album {
-        let mut fallback_url = format!(
-            "https://api.spicylyrics.org/v1/tracks/search?title={}&artist={}",
-            url_encode_param(clean_title),
-            url_encode_param(primary_artist),
-        );
-        if duration_secs > 1.0 {
-            fallback_url.push_str(&format!("&duration={duration_secs:.3}"));
-        }
-        if let Ok((status, raw)) = spicy_https_get_status(&fallback_url, api_key) {
-            if (200..300).contains(&status) {
-                had_network_ok = true;
-                collect_spicy_search_candidates(&raw, clean_title, duration_secs, &mut candidate_ids);
+    // Fast path for Spotify virtual tracks (`spotify://<22-char-id>`): direct SpicyLyrics ID lookup!
+    if let Some(sp_id) = track_path.to_str().and_then(|s| s.strip_prefix("spotify://")) {
+        if sp_id.len() == 22 && sp_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            let lyr_url = format!(
+                "https://api.spicylyrics.org/v1/lyrics/{}",
+                url_encode_param(sp_id)
+            );
+            if let Ok((status, lyr_json)) = spicy_https_get_status(&lyr_url, api_key) {
+                if (200..300).contains(&status) {
+                    if let Some(doc) = LyricsDocument::parse_spicy_json(&lyr_json) {
+                        let _ = fs::write(&cache_file, lyr_json.as_bytes());
+                        let _ = fs::remove_file(&miss_file);
+                        return SpicyLookupOutcome::Found(doc);
+                    }
+                }
             }
         }
     }
 
-    // 3. Also include embedded ISRC if present in the lossless/audio file tags
-    if let Some(isrc) = extract_track_isrc(track_path) {
-        if !candidate_ids.contains(&isrc) {
-            candidate_ids.push(isrc);
+    let mut clean_title = sanitize_lyrics_title(title);
+    let mut clean_artist = sanitize_lyrics_artist(artist);
+    let artist_is_placeholder = clean_artist.is_empty()
+        || clean_artist.eq_ignore_ascii_case("YouTube Music")
+        || clean_artist.eq_ignore_ascii_case("Unknown Artist")
+        || clean_artist == "Неизвестный артист";
+    if artist_is_placeholder {
+        for sep in [" - ", " — ", " – "] {
+            if let Some((left, right)) = clean_title.split_once(sep) {
+                let l = sanitize_lyrics_artist(left);
+                let r = sanitize_lyrics_title(right);
+                if !l.is_empty() && !r.is_empty() {
+                    clean_artist = l;
+                    clean_title = r;
+                    break;
+                }
+            }
+        }
+    }
+    if clean_title.is_empty() {
+        return SpicyLookupOutcome::NotFound;
+    }
+
+    let base_title = {
+        let s = strip_all_brackets(&clean_title);
+        if s.is_empty() {
+            clean_title.clone()
+        } else {
+            s
+        }
+    };
+
+    let has_valid_album = !album.trim().is_empty()
+        && !album.contains("Неизвестный")
+        && !album.eq_ignore_ascii_case("Unknown Album");
+
+    let mut passes: Vec<(String, String, bool, bool)> = Vec::new();
+    let mut push_pass = |qt: String, qa: String, use_alb: bool, use_dur: bool| {
+        let qt = qt.trim().to_string();
+        let qa = qa.trim().to_string();
+        if qt.is_empty() {
+            return;
+        }
+        let item = (qt, qa, use_alb, use_dur);
+        if !passes.contains(&item) {
+            passes.push(item);
+        }
+    };
+
+    if has_valid_album {
+        push_pass(clean_title.clone(), clean_artist.clone(), true, true);
+    }
+    push_pass(clean_title.clone(), clean_artist.clone(), false, true);
+    if base_title != clean_title {
+        push_pass(base_title.clone(), clean_artist.clone(), false, true);
+    }
+    if has_cyrillic(&clean_artist) {
+        push_pass(base_title.clone(), cyrillic_to_latin(&clean_artist), false, true);
+    }
+    if has_cyrillic(&base_title) {
+        push_pass(
+            cyrillic_to_latin(&base_title),
+            cyrillic_to_latin(&clean_artist),
+            false,
+            true,
+        );
+    }
+    if has_latin(&base_title) && !has_cyrillic(&base_title) {
+        push_pass(latin_to_cyrillic(&base_title), clean_artist.clone(), false, true);
+        if has_latin(&clean_artist) {
+            push_pass(
+                latin_to_cyrillic(&base_title),
+                latin_to_cyrillic(&clean_artist),
+                false,
+                true,
+            );
+        }
+    }
+    // No-duration fallback for YouTube videos with intro/outro silence
+    push_pass(
+        base_title.clone(),
+        if has_cyrillic(&clean_artist) {
+            cyrillic_to_latin(&clean_artist)
+        } else {
+            clean_artist.clone()
+        },
+        false,
+        false,
+    );
+    // Title-only fallback (when channel/uploader name differs from artist)
+    push_pass(base_title.clone(), String::new(), false, true);
+    if has_cyrillic(&base_title) {
+        push_pass(cyrillic_to_latin(&base_title), String::new(), false, true);
+    }
+
+    let mut candidate_ids: Vec<(i32, String)> = Vec::new();
+    let mut had_network_ok = false;
+
+    for (q_title, q_artist, use_alb, use_dur) in passes.into_iter().take(6) {
+        let mut search_url = format!(
+            "https://api.spicylyrics.org/v1/tracks/search?title={}",
+            url_encode_param(&q_title),
+        );
+        if !q_artist.is_empty() {
+            search_url.push_str(&format!("&artist={}", url_encode_param(&q_artist)));
+        }
+        if use_alb && has_valid_album {
+            search_url.push_str(&format!("&album={}", url_encode_param(album.trim())));
+        }
+        if use_dur && duration_secs > 1.0 {
+            search_url.push_str(&format!("&duration={duration_secs:.3}"));
+        }
+
+        match spicy_https_get_status(&search_url, api_key) {
+            Ok((status, raw)) if (200..300).contains(&status) => {
+                had_network_ok = true;
+                collect_spicy_search_candidates(
+                    &raw,
+                    &base_title,
+                    &clean_artist,
+                    duration_secs,
+                    &mut candidate_ids,
+                );
+                if candidate_ids.first().map(|(s, _)| *s >= 70).unwrap_or(false) {
+                    break;
+                }
+            }
+            Ok((429, _)) | Ok((500..=599, _)) | Err(()) => {
+                if !had_network_ok {
+                    return SpicyLookupOutcome::NetworkError;
+                }
+            }
+            _ => {}
         }
     }
 
-    for cid in candidate_ids {
+    // Also include embedded ISRC if present in the lossless/audio file tags
+    if let Some(isrc) = extract_track_isrc(track_path) {
+        if !candidate_ids.iter().any(|(_, id)| id == &isrc) {
+            candidate_ids.push((90, isrc));
+            candidate_ids.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+    }
+
+    for (_, cid) in candidate_ids {
         let lyr_url = format!(
             "https://api.spicylyrics.org/v1/lyrics/{}",
             url_encode_param(&cid)
@@ -1761,5 +2186,55 @@ mod tests {
         assert_eq!(doc.lines[0].word_spans[0].text, "Каждый ");
         assert_eq!(doc.lines[0].word_spans[3].text, "плавно");
         assert!(doc.lines[0].word_spans[0].end_secs > doc.lines[0].word_spans[0].start_secs);
+    }
+
+    #[test]
+    fn sanitizes_youtube_video_noise_from_titles() {
+        assert_eq!(
+            sanitize_lyrics_title("Спокойная ночь (Music Video) [HD]"),
+            "Спокойная ночь"
+        );
+        assert_eq!(
+            sanitize_lyrics_title("Get Lucky (feat. Pharrell Williams) (Official Audio) | VEVO"),
+            "Get Lucky"
+        );
+        assert_eq!(
+            sanitize_lyrics_artist("Кино - Topic"),
+            "Кино"
+        );
+    }
+
+    #[test]
+    fn transliterates_cyrillic_and_latin_bidirectionally() {
+        assert_eq!(cyrillic_to_latin("Кино"), "Kino");
+        assert_eq!(cyrillic_to_latin("Спокойная ночь"), "Spokoynaya noch");
+        assert_eq!(latin_to_cyrillic("Kino"), "Кино");
+    }
+
+    #[test]
+    fn matches_spicy_candidates_across_cyrillic_and_latin_scripts() {
+        let json = r#"{
+            "Body": {
+                "results": [
+                    {
+                        "id": "wrong_inst",
+                        "title": "Спокойная ночь (Instrumental)",
+                        "artists": ["Random"],
+                        "duration": 96.0,
+                        "tier": "related"
+                    },
+                    {
+                        "id": "0u6SJZRhC1KSguPxLACkt9",
+                        "title": "Спокойная ночь",
+                        "artists": ["Kino"],
+                        "duration": 382.8,
+                        "tier": "other_artist"
+                    }
+                ]
+            }
+        }"#;
+        let mut out = Vec::new();
+        collect_spicy_search_candidates(json, "Спокойная ночь", "Кино", 383.0, &mut out);
+        assert_eq!(out.first().map(|(_, id)| id.as_str()), Some("0u6SJZRhC1KSguPxLACkt9"));
     }
 }

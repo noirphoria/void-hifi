@@ -4,8 +4,13 @@
 //! and full hardware keyboard media key support even when minimized or unfocused!
 
 use egui::Context;
+#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+#[cfg(not(target_os = "windows"))]
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(target_os = "windows")]
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "windows")]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,11 +26,16 @@ pub enum TaskbarAction {
 }
 
 static PENDING_TASKBAR_ACTION: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "windows")]
 static TASKBAR_BUTTON_CREATED_SIG: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
 static LAST_MEDIA_KEY_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static WAKE_EGUI_CTX: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
 static MEDIA_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -35,6 +45,7 @@ fn now_epoch_ms() -> u64 {
 
 /// Pushes an action from Taskbar button, SMTC, WM_APPCOMMAND, or VK_MEDIA_* with 170ms debounce
 /// on hardware media keys so a single physical key press never triggers twice across Win32 + SMTC!
+#[cfg(target_os = "windows")]
 pub fn dispatch_external_action(action: TaskbarAction, is_media_key: bool) {
     if is_media_key {
         let now = now_epoch_ms();

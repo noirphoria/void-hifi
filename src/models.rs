@@ -241,6 +241,56 @@ pub enum NavTab {
     Playlist(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SidebarTabId {
+    AllTracks,
+    Favorites,
+    Artists,
+    Genres,
+    Streaming,
+    YouTubeMusic,
+    Spotify,
+    YandexMusic,
+    Tidal,
+    Qobuz,
+    Equalizer,
+    Stats,
+}
+
+impl SidebarTabId {
+    pub const ALL: [SidebarTabId; 12] = [
+        SidebarTabId::AllTracks,
+        SidebarTabId::Favorites,
+        SidebarTabId::Artists,
+        SidebarTabId::Genres,
+        SidebarTabId::Streaming,
+        SidebarTabId::YouTubeMusic,
+        SidebarTabId::Spotify,
+        SidebarTabId::YandexMusic,
+        SidebarTabId::Tidal,
+        SidebarTabId::Qobuz,
+        SidebarTabId::Equalizer,
+        SidebarTabId::Stats,
+    ];
+
+    pub fn default_visible(self) -> bool {
+        !matches!(
+            self,
+            SidebarTabId::YouTubeMusic
+                | SidebarTabId::Spotify
+                | SidebarTabId::YandexMusic
+                | SidebarTabId::Tidal
+                | SidebarTabId::Qobuz
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarTabEntry {
+    pub id: SidebarTabId,
+    pub visible: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterMode {
     Library,
@@ -249,6 +299,13 @@ pub enum CenterMode {
     Karaoke,
     NowPlaying,
     Equalizer,
+    Stats,
+    Streaming,
+    YouTubeMusic,
+    Spotify,
+    YandexMusic,
+    Tidal,
+    Qobuz,
 }
 
 impl CenterMode {
@@ -261,6 +318,13 @@ impl CenterMode {
             CenterMode::Karaoke => 3,
             CenterMode::NowPlaying => 4,
             CenterMode::Equalizer => 5,
+            CenterMode::Stats => 6,
+            CenterMode::Streaming => 7,
+            CenterMode::YouTubeMusic => 8,
+            CenterMode::Spotify => 9,
+            CenterMode::YandexMusic => 10,
+            CenterMode::Tidal => 11,
+            CenterMode::Qobuz => 12,
         }
     }
 

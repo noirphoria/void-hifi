@@ -105,20 +105,6 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         Arc::new(FontData::from_static(NDOT_FONT_BYTES)),
     );
 
-    // Universal crisp Cyrillic + Latin + Unicode symbol fallbacks so NO font ever shows missing glyph boxes!
-    if let Ok(segoe_bytes) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert(
-            "fallback_segoe".to_owned(),
-            Arc::new(FontData::from_owned(segoe_bytes)),
-        );
-    }
-    if let Ok(sym_bytes) = fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
-        fonts.font_data.insert(
-            "fallback_symbols".to_owned(),
-            Arc::new(FontData::from_owned(sym_bytes)),
-        );
-    }
-
     let try_load_first = |paths: &[&str]| -> Option<Vec<u8>> {
         for p in paths {
             if let Ok(b) = fs::read(p) {
@@ -128,47 +114,92 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         None
     };
 
+    // Universal crisp Cyrillic + Latin + Unicode symbol fallbacks so NO font ever shows missing glyph boxes!
+    if let Some(base_bytes) = try_load_first(&[
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]) {
+        fonts.font_data.insert(
+            "fallback_segoe".to_owned(),
+            Arc::new(FontData::from_owned(base_bytes)),
+        );
+    }
+    if let Some(sym_bytes) = try_load_first(&[
+        r"C:\Windows\Fonts\seguisym.ttf",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]) {
+        fonts.font_data.insert(
+            "fallback_symbols".to_owned(),
+            Arc::new(FontData::from_owned(sym_bytes)),
+        );
+    }
+
     let primary_bytes_opt: Option<Vec<u8>> = match choice {
         FontChoice::SoftSans => try_load_first(&[
             r"C:\Windows\Fonts\segoeui.ttf",
             r"C:\Windows\Fonts\arial.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]),
         FontChoice::LightSans => try_load_first(&[
             r"C:\Windows\Fonts\segoeuil.ttf",
             r"C:\Windows\Fonts\segoeuisl.ttf",
             r"C:\Windows\Fonts\calibril.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Light.ttf",
         ]),
         FontChoice::NothingDot => None,
         FontChoice::ModernGeometric => try_load_first(&[
             r"C:\Windows\Fonts\bahnschrift.ttf",
             r"C:\Windows\Fonts\trebuc.ttf",
+            "/System/Library/Fonts/Supplemental/Futura.ttc",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         ]),
         FontChoice::HumanistSans => try_load_first(&[
             r"C:\Windows\Fonts\calibri.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
+            "/System/Library/Fonts/Supplemental/GillSans.ttc",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ]),
         FontChoice::CleanVerdana => try_load_first(&[
             r"C:\Windows\Fonts\verdana.ttf",
             r"C:\Windows\Fonts\tahoma.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]),
         FontChoice::ClassicTrebuchet => try_load_first(&[
             r"C:\Windows\Fonts\trebuc.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
+            "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf",
         ]),
         FontChoice::ElegantCandara => try_load_first(&[
             r"C:\Windows\Fonts\Candara.ttf",
             r"C:\Windows\Fonts\corbel.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
+            "/System/Library/Fonts/Optima.ttc",
         ]),
         FontChoice::EditorialSerif => try_load_first(&[
             r"C:\Windows\Fonts\georgia.ttf",
             r"C:\Windows\Fonts\pala.ttf",
             r"C:\Windows\Fonts\times.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         ]),
         FontChoice::TechnicalMono => try_load_first(&[
             r"C:\Windows\Fonts\CascadiaCode.ttf",
             r"C:\Windows\Fonts\CascadiaMono.ttf",
             r"C:\Windows\Fonts\consola.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         ]),
     };
 
@@ -198,6 +229,11 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         r"C:\Windows\Fonts\CascadiaCode.ttf",
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\consola.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
     ]) {
         fonts.font_data.insert(
             "soft_mono".to_owned(),

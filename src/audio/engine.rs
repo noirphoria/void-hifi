@@ -543,6 +543,7 @@ fn run_audio_supervisor(
         );
     } else if let Ok(mut err) = telemetry.last_error.lock() {
         *err = Some("Аудиоустройство вывода не найдено".to_string());
+        crate::error_log::record("audio.output", "No audio output device found");
     }
 
     let mut active_decoder: Option<ActiveDecoderHandle> = None;
@@ -1359,14 +1360,24 @@ fn run_ffmpeg_audio_decoder(
     pcm_queue: &SharedPcmQueue,
     telemetry: &AudioTelemetry,
 ) {
+    let path_str = path.to_string_lossy();
+    let is_http = path_str.starts_with("http://") || path_str.starts_with("https://");
+
     telemetry
         .source_sample_rate
         .store(output_sr, Ordering::Relaxed);
     if let Ok(mut sig) = telemetry.signal_label.lock() {
-        *sig = format!(
-            "Universal PCM • 32-bit float • 2ch → WASAPI {:.1} kHz",
-            output_sr as f32 / 1000.0
-        );
+        *sig = if is_http {
+            format!(
+                "Stream PCM • 32-bit float • 2ch → {:.1} kHz",
+                output_sr as f32 / 1000.0
+            )
+        } else {
+            format!(
+                "Universal PCM • 32-bit float • 2ch → WASAPI {:.1} kHz",
+                output_sr as f32 / 1000.0
+            )
+        };
     }
 
     let mut seek_secs = initial_seek_secs;
@@ -1378,6 +1389,20 @@ fn run_ffmpeg_audio_decoder(
             .arg("-hide_banner")
             .arg("-loglevel")
             .arg("error");
+        if is_http {
+            cmd.args([
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "4",
+                "-probesize",
+                "65536",
+                "-analyzeduration",
+                "200000",
+            ]);
+        }
         if seek_secs > 0.01 {
             cmd.arg("-ss").arg(format!("{seek_secs:.3}"));
         }
@@ -1403,6 +1428,7 @@ fn run_ffmpeg_audio_decoder(
                 if let Ok(mut err) = telemetry.last_error.lock() {
                     *err = Some(format!("Ошибка декодирования файла: {e}"));
                 }
+                crate::error_log::record("audio.ffmpeg", &format!("Decode spawn error: {e}"));
                 pcm_queue.decoder_eof.store(true, Ordering::Release);
                 return;
             }

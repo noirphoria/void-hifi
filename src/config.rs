@@ -1,7 +1,12 @@
 use crate::audio::eq::{EqPreset, EQ_BANDS};
 use crate::audio::spatial::OutputAcousticMode;
 use crate::i18n::{FontChoice, Language};
-use crate::models::{LibraryViewMode, Playlist, RepeatMode, SortField, Track};
+use crate::models::{
+    LibraryViewMode, Playlist, RepeatMode, SidebarTabEntry, SidebarTabId, SortField, Track,
+};
+use crate::streaming::providers::{QobuzConfig, TidalConfig, YandexMusicConfig};
+use crate::streaming::spotify::SpotifyConfig;
+use crate::streaming::ytmusic::YtMusicAuthMode;
 use crate::ui::diffuse::{DefaultFluidPalette, DiffuseGraphicsMode};
 use crate::ui::visualizer::VisualizerStyle;
 use serde::{Deserialize, Serialize};
@@ -111,6 +116,8 @@ pub struct UiPreferences {
     pub default_palette: DefaultFluidPalette,
     pub lock_default_palette: bool,
     pub performance_mode: bool,
+    pub ultra_performance_mode: bool,
+    pub adaptive_fps: bool,
     pub legibility_scrim: bool,
     pub legibility_strength: f32,
 }
@@ -176,6 +183,8 @@ impl Default for UiPreferences {
             default_palette: DefaultFluidPalette::ObsidianMist,
             lock_default_palette: false,
             performance_mode: false,
+            ultra_performance_mode: false,
+            adaptive_fps: true,
             legibility_scrim: false,
             legibility_strength: 0.70,
         }
@@ -211,6 +220,19 @@ pub struct AppConfig {
     pub cover_dock_lifted: bool,
     pub always_on_top: bool,
     pub output_device_name: Option<String>,
+    pub auto_check_updates: bool,
+    pub skipped_update_tag: Option<String>,
+    pub sidebar_tabs: Vec<SidebarTabEntry>,
+    pub ytmusic_auth: YtMusicAuthMode,
+    pub stream_view_mode: LibraryViewMode,
+    pub stream_show_covers: bool,
+    pub spotify: SpotifyConfig,
+    pub yandex_music: YandexMusicConfig,
+    pub tidal: TidalConfig,
+    pub qobuz: QobuzConfig,
+    pub enable_error_logging: bool,
+    pub auto_send_error_reports: bool,
+    pub error_report_webhook_url: String,
 
     /// Kept separate on disk (`library_cache.json`) so `settings.json` saves instantaneously!
     #[serde(skip)]
@@ -246,6 +268,25 @@ impl Default for AppConfig {
             cover_dock_lifted: false,
             always_on_top: false,
             output_device_name: None,
+            auto_check_updates: true,
+            skipped_update_tag: None,
+            sidebar_tabs: SidebarTabId::ALL
+                .iter()
+                .map(|&id| SidebarTabEntry {
+                    id,
+                    visible: id.default_visible(),
+                })
+                .collect(),
+            ytmusic_auth: YtMusicAuthMode::Guest,
+            stream_view_mode: LibraryViewMode::List,
+            stream_show_covers: true,
+            spotify: SpotifyConfig::default(),
+            yandex_music: YandexMusicConfig::default(),
+            tidal: TidalConfig::default(),
+            qobuz: QobuzConfig::default(),
+            enable_error_logging: true,
+            auto_send_error_reports: true,
+            error_report_webhook_url: String::new(),
             cached_tracks: Vec::new(),
         }
     }
@@ -296,7 +337,75 @@ impl AppConfig {
             }
         }
 
+        cfg.sanitize_sidebar_tabs();
         cfg
+    }
+
+    pub fn sanitize_sidebar_tabs(&mut self) {
+        let mut seen = HashSet::new();
+        self.sidebar_tabs.retain(|e| seen.insert(e.id));
+        for &id in &SidebarTabId::ALL {
+            if !seen.contains(&id) {
+                self.sidebar_tabs.push(SidebarTabEntry {
+                    id,
+                    visible: id.default_visible(),
+                });
+            }
+        }
+        if !self.sidebar_tabs.iter().any(|e| e.visible) {
+            if let Some(first) = self.sidebar_tabs.first_mut() {
+                first.visible = true;
+            }
+        }
+    }
+
+    pub fn is_sidebar_tab_visible(&self, id: SidebarTabId) -> bool {
+        self.sidebar_tabs
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.visible)
+            .unwrap_or(false)
+    }
+
+    pub fn move_sidebar_tab(&mut self, id: SidebarTabId, delta: isize) -> bool {
+        let Some(idx) = self.sidebar_tabs.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || (target as usize) >= self.sidebar_tabs.len() {
+            return false;
+        }
+        self.sidebar_tabs.swap(idx, target as usize);
+        self.save();
+        true
+    }
+
+    pub fn set_sidebar_tab_visible(&mut self, id: SidebarTabId, visible: bool) -> bool {
+        if !visible {
+            let vis_count = self.sidebar_tabs.iter().filter(|e| e.visible).count();
+            if vis_count <= 1 {
+                return false;
+            }
+        }
+        if let Some(entry) = self.sidebar_tabs.iter_mut().find(|e| e.id == id) {
+            if entry.visible != visible {
+                entry.visible = visible;
+                self.save();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn reset_sidebar_tabs(&mut self) {
+        self.sidebar_tabs = SidebarTabId::ALL
+            .iter()
+            .map(|&id| SidebarTabEntry {
+                id,
+                visible: id.default_visible(),
+            })
+            .collect();
+        self.save();
     }
 
     /// Instantaneous (~0.1ms) synchronous atomic save of lightweight user settings & layout!

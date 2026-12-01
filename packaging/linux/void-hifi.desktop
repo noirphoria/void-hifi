@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=VOID
+Comment=Minimalist Cosmic Black Hi-Fi Lossless Audio Player
+Exec=void_hifi
+Icon=void_hifi
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=VOID

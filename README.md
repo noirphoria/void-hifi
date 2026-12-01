@@ -1,14 +1,31 @@
-# ✦ VOID — Minimalist Hi-Fi Lossless Audio Player in Rust
+# ✦ VOID — Minimalist Hi-Fi Lossless Audio & Streaming Player in Rust
 
 <p align="center">
   <img src="https://img.shields.io/badge/Language-100%25_Rust-white?style=flat-square&logo=rust&logoColor=black" alt="100% Rust" />
   <img src="https://img.shields.io/badge/Audio-FLAC_%7C_WAV_%7C_ALAC_%7C_Hi--Res-222228?style=flat-square" alt="Lossless Audio" />
+  <img src="https://img.shields.io/badge/Streaming-YouTube_Music_%7C_Spotify_%7C_Yandex_%7C_Tidal_%7C_Qobuz-1DB954?style=flat-square" alt="Multi-Platform Streaming" />
   <img src="https://img.shields.io/badge/Shader-OpenGL_3.3_Diffuse_Fluid-4c2a85?style=flat-square" alt="GLSL Shader" />
-  <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D6?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-0078D6?style=flat-square" alt="Windows Linux macOS" />
   <img src="https://img.shields.io/badge/License-MIT-success?style=flat-square" alt="MIT License" />
 </p>
 
-**VOID** is a lightweight, frameless **Hi-Fi Lossless desktop music player** written in **100% pure Rust**. It combines gap-free lossless audio decoding, a 10-band Biquad DSP equalizer, acoustic headphone/speaker spatial profiles, built-in **SpicyLyrics** syllable-swept karaoke + `.LRC` / `.TTML` support, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, Spotify-style playlist management, freely movable/resizable UI compartments, and native Windows Taskbar + hardware media key integration — all packed into a single **~10 MB standalone `.exe`** with near-zero CPU usage when minimized.
+**VOID** is a lightweight, frameless **Hi-Fi Lossless desktop audio & streaming player** written in **100% pure Rust**. It combines gap-free local lossless playback and **multi-platform streaming (YouTube Music, Spotify, Yandex Music, Tidal, Qobuz)** with a 10-band Biquad DSP equalizer, acoustic headphone/speaker spatial profiles, upgraded **SpicyLyrics** syllable karaoke + `.LRC` / `.TTML` support, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, **always-on Discord Rich Presence**, **Listening Statistics**, **Ultra Performance & Adaptive FPS**, **Windows / Linux / macOS** support, and built-in privacy-safe **Error Logging & Diagnostics** — all packed into a fast standalone binary with near-zero CPU usage when minimized.
+
+---
+
+## 🆕 What's New in v1.2.0
+
+- **Multi-Platform Streaming Hub**
+  - **YouTube Music**: Fast native InnerTube audio resolver (`~160 ms`), official **Songs-only** search, 50-track infinite pagination, Guest mode, and one-click session auto-connect (including Zen, Firefox, Chrome, Edge, Brave, Opera, Vivaldi, or `cookies.txt`).
+  - **Spotify**: RFC 7636 PKCE OAuth2 login, Liked Songs, Search, `open.spotify.com/...` track/album/playlist links, and Guest mode.
+  - **Яндекс Музыка, Tidal & Qobuz**: Token/OAuth/Device Flow & email login, Hi-Res FLAC playback (Tidal/Qobuz), and Guest search.
+  - **Unified Streaming UI**: `List | Tiles | Compact` views, cover art toggle, infinite scroll pagination, and **pinnable / reorderable / hideable** sidebar tabs.
+- **Always-On Discord Rich Presence**: Native IPC integration (`Windows` Named Pipe / `Unix` socket) displaying current track, artist, source/quality badge, cover art with `void_logo` badge, live timestamps, and clickable links.
+- **Upgraded SpicyLyrics Karaoke & Search**: Smoother letter-by-letter animation and refined bloom, automatic YouTube title noise cleanup (`(Music Video)`, `[HD]`, etc.), bidirectional Cyrillic ↔ Latin matching, and direct Spotify Track ID fast-path lookup.
+- **Listening Statistics Tab**: Tracks total listening time, play counts, and top tracks, artists, albums, and genres.
+- **Queue, UX & Fullscreen Improvements**: Right-click **Play Next** & **Add to Queue**, **Confirmation Modals** for destructive resets/deletions, **3-second auto-hiding cursor** in Fullscreen, and `Maximized → Fullscreen` (`F11`/`Esc`) fix.
+- **Ultra Performance, Adaptive FPS & Auto-Updater**: One-click **Ultra Performance Mode**, automatic **Adaptive FPS** throttling on static screens, and built-in **GitHub Releases Update Checker**.
+- **Cross-Platform Port & Diagnostics**: Linux (MPRIS) and macOS (MediaPlayer/NowPlaying) support with GitHub Actions CI, plus privacy-safe **Error Logging & Diagnostics** (enabled by default, toggleable in Settings, with automatic token/username redaction, 1-click GitHub Issue reporting, and optional Webhook support).
 
 ---
 
@@ -58,7 +75,13 @@
 - **Spotify-Style Playlists & Smart Multi-Artist Library**
   - Rich playlist hero headers with `108×108` cover art (auto-inherited from the 1st track or custom uploaded image), live track count & total duration stats, inline quick-search track adder, editable title/details, custom vs. sorted track order, and **Drag & Drop** from any track list onto sidebar playlists.
   - Switch seamlessly between **List** (with optional cover thumbnails), **Tiles**, and **Compact** views, with multi-artist collaboration normalization (`;`, `/`, `feat.`, `ft.`).
-- **Windows Taskbar Toolbar, SMTC & Global Media Keys**
+- **Multi-Platform Streaming & Customizable Sidebar**
+  - Built-in Streaming Hub supporting **YouTube Music**, **Spotify**, **Яндекс Музыка**, **Tidal**, and **Qobuz** with both **Account Login** (OAuth2 PKCE / Device Flow / Browser cookies including Zen) and **Guest Mode**, `List | Tiles | Compact` views, infinite 50-track pagination, and pinnable, reorderable, hideable sidebar tabs.
+- **Listening Statistics, Discord Rich Presence & Built-In Diagnostics**
+  - Dedicated **Statistics** tab tracking listening time, play counts, and top tracks, artists, albums, and genres.
+  - Always-on native **Discord Rich Presence** with track/artist/source metadata, album artwork, and live timestamps.
+  - Built-in **GitHub Releases Update Checker**, **Ultra Performance Mode**, **Adaptive FPS**, and privacy-safe **Error Logging & Diagnostics** (enabled by default, toggleable in Settings, with automatic token/username redaction).
+- **Windows Taskbar Toolbar, SMTC, Linux MPRIS, macOS NowPlaying & Global Media Keys**
   - Spotify-style Windows Taskbar hover preview buttons: `[⊕ / ✓ Favorite] [⏮ Prev] [▶ / ⏸ Play/Pause] [⏭ Next]`.
   - Native Windows Media Flyout (`SystemMediaTransportControls`), radial volume HUD, auto-hiding chrome in Fullscreen (`3s`) and Pocket Mini Mode, and global hardware media key support even when minimized (`~0.0%` UI CPU).
 - **Bilingual UI, Full Glass Transparency & 10 Curated Fonts**
@@ -69,14 +92,20 @@
 ## 🚀 Download & Quick Start
 
 ### Option 1 — Prebuilt Standalone `.exe` (Windows x64)
-1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.1.0-win64.zip`**) from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page.
+1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.2.0-win64.zip`**) from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page.
 2. Run `void_hifi.exe` — no installer or external DLLs required.
 3. Choose your music folder (or open individual audio files) and enjoy!
 
-### Option 2 — Build from Source (Rust)
+### Option 2 — Build from Source (Windows, Linux & macOS)
 
-Prerequisites: [Rust toolchain](https://rustup.rs/) (`1.80+`, Windows x64 MSVC or GNU).
+Prerequisites: [Rust toolchain](https://rustup.rs/) (`1.80+`).
 
+On **Linux** (Ubuntu/Debian), install audio & windowing dev libraries first:
+```bash
+sudo apt-get install -y libasound2-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
+```
+
+Build and run on any OS:
 ```bash
 git clone https://github.com/noirphoria/void-hifi.git
 cd void-hifi
@@ -89,7 +118,7 @@ Run the test suite:
 cargo test
 ```
 
-The optimized standalone binary will be produced at `target/release/void_hifi.exe`.
+The optimized standalone binary will be produced at `target/release/void_hifi.exe` (Windows) or `target/release/void_hifi` (Linux / macOS). On macOS, you can also package a `.app` bundle via `./packaging/macos/bundle_app.sh`.
 
 ---
 
@@ -118,24 +147,34 @@ The optimized standalone binary will be produced at `target/release/void_hifi.ex
 
 ```text
 src/
-├── main.rs            # Frameless transparent viewport bootstrap & CLI flags
-├── app.rs             # Main UI workspace, movable/resizable compartments, spring animations
+├── main.rs            # Frameless transparent viewport bootstrap, panic hook & CLI flags
+├── app.rs             # Main UI workspace, movable/resizable compartments, streaming views & spring animations
 ├── config.rs          # Neutral defaults & atomic settings_v2.json / library_cache_v2.json persistence
 ├── models.rs          # Track, Playlist, ViewMode, SortField & multi-artist tag normalization
 ├── scanner.rs         # Parallel WalkDir + Lofty metadata/artwork scanner
-├── lyrics.rs          # Sidecar & embedded FLAC/ID3 .LRC parser, CP1251 fallback & word-span sync
+├── lyrics.rs          # SpicyLyrics cloud client, Cyrillic/Latin matching, .TTML / .LRC & word-span sync
+├── stats.rs           # Listening statistics aggregation & persistence
+├── discord_rpc.rs     # Native Discord IPC Rich Presence client (Windows Named Pipe / Unix socket)
+├── error_log.rs       # Privacy-safe error & crash logger, sanitizer, GitHub Issue & Webhook reporter
+├── updater.rs         # Automatic & manual GitHub Releases update checker
 ├── i18n.rs            # Full English & Russian localization + typography presets
-├── taskbar.rs         # Win32 ITaskbarList3 thumbnail buttons, SMTC flyout & global media keys
+├── taskbar.rs         # Win32 taskbar buttons, SMTC, Linux MPRIS & macOS media controls
+├── streaming/
+│   ├── mod.rs         # Streaming module exports
+│   ├── ytmusic.rs     # Fast native InnerTube audio resolver, Songs-only search & browser/cookie auth
+│   ├── spotify.rs     # Spotify PKCE OAuth2, Web API & Guest embed search
+│   └── providers.rs   # Unified Yandex Music, Tidal & Qobuz API clients
 ├── audio/
-│   ├── engine.rs      # Symphonia decoder thread, cpal/WASAPI stream, latency clock & UI click synth
+│   ├── engine.rs      # Symphonia decoder, ffmpeg streaming pipe, cpal/WASAPI stream & UI click synth
 │   ├── eq.rs          # 10-band cascaded Biquad DSP equalizer & presets
+│   ├── spatial.rs     # Acoustic spatial DSP profiles (Direct, Headphones Crossfeed, Speakers Wide Stage)
 │   ├── spectrum.rs    # Lock-free ring tap & 2048-pt Hann FFT analyzer
 │   └── waveform.rs    # Audio peak envelope extractor
 └── ui/
     ├── mod.rs         # Monochrome theme, Gaussian bloom helpers, custom sliders & frameless resize
     ├── diffuse.rs     # Native OpenGL #version 330 core Diffuse fluid fragment shader & palette extractor
     ├── visualizer.rs  # Continuous solid wave frequency visualizer on the seek bar
-    └── icons.rs       # Crisp vector-painted UI & transport iconography
+    └── icons.rs       # Crisp vector-painted UI, streaming & transport iconography
 ```
 
 ---
@@ -145,6 +184,12 @@ src/
 Have feature ideas, audio/UI feedback, or want to share your custom layout setups?
 - Join [**GitHub Discussions**](https://github.com/noirphoria/void-hifi/discussions) to leave comments, suggestions, and general feedback.
 - Open an [**Issue**](https://github.com/noirphoria/void-hifi/issues) to report bugs.
+
+---
+
+## 🙏 Acknowledgements
+
+- [**Spikerko / Spicy Lyrics**](https://github.com/spikerko/spicy-lyrics) — Thank you for the inspiring word-synced karaoke aesthetics, syllable sweep choreography, and the SpicyLyrics API.
 
 ---
 

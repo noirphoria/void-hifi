@@ -612,7 +612,7 @@ impl DiffuseEngine {
         if let Some(ref tex) = self.bloom_tex {
             return tex.id();
         }
-        let sz = 128_usize;
+        let sz = 256_usize;
         let mut rgba = vec![0_u8; sz * sz * 4];
         let half = (sz as f32 - 1.0) * 0.5;
 
@@ -625,10 +625,10 @@ impl DiffuseEngine {
                     0.0
                 } else {
                     let r = r2.sqrt();
-                    let gauss = (-r2 * 3.8).exp();
+                    let psf = 0.58 * (-r2 * 5.2).exp() + 0.42 * (-r2 * 1.85).exp();
                     let t = (1.0 - r).clamp(0.0, 1.0);
                     let window = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-                    gauss * window
+                    psf * window
                 };
                 let dither = (((x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) & 255)
                     as f32
@@ -1010,19 +1010,29 @@ pub fn paint_gaussian_bloom(
         return;
     };
 
-    let spread_x = (rect.width() * 0.42).clamp(18.0, 95.0);
-    let spread_y = (rect.height() * 0.85).clamp(18.0, 80.0);
-    let glow_rect = rect.expand2(Vec2::new(spread_x, spread_y));
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
-    let alpha = (intensity * 105.0).clamp(3.0, 165.0) as u8;
-    let tint = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+    // 1. Outer atmospheric halo (delicate, zero foggy blotches)
+    let spread_x = (rect.width() * 0.28).clamp(16.0, 62.0);
+    let spread_y = (rect.height() * 0.70).clamp(16.0, 52.0);
+    let outer_rect = rect.expand2(Vec2::new(spread_x, spread_y));
+    let outer_alpha = (intensity * 36.0).clamp(2.0, 58.0) as u8;
+    let outer_tint = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), outer_alpha);
 
     let mut mesh = egui::Mesh::with_texture(tex_id);
-    mesh.add_rect_with_uv(
-        glow_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        tint,
-    );
+    mesh.add_rect_with_uv(outer_rect, uv, outer_tint);
+
+    // 2. Tight luminous inner core warmed 28% toward pure white
+    let core_x = (rect.height() * 0.42).clamp(10.0, 24.0);
+    let core_y = (rect.height() * 0.46).clamp(10.0, 24.0);
+    let core_rect = rect.expand2(Vec2::new(core_x, core_y));
+    let core_alpha = (intensity * 52.0).clamp(3.0, 76.0) as u8;
+    let cr = (color.r() as f32 * 0.72 + 255.0 * 0.28).round() as u8;
+    let cg = (color.g() as f32 * 0.72 + 255.0 * 0.28).round() as u8;
+    let cb = (color.b() as f32 * 0.72 + 255.0 * 0.28).round() as u8;
+    let core_tint = Color32::from_rgba_unmultiplied(cr, cg, cb, core_alpha);
+    mesh.add_rect_with_uv(core_rect, uv, core_tint);
+
     painter.add(egui::Shape::mesh(mesh));
 }
 
