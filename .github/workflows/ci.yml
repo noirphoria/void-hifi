@@ -88,27 +88,22 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: dist/*
 
-  publish-release:
-    needs: build
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-
-    steps:
-      - name: Download all OS release archives
-        uses: actions/download-artifact@v4
-        with:
-          path: release_assets
-          merge-multiple: true
-
-      - name: Attach assets to GitHub Release
+      - name: Attach asset to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          ls -la release_assets/
           if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GH_REPO" --title "VOID $TAG" --generate-notes
+            gh release create "$TAG" --repo "$GH_REPO" --title "VOID $TAG" --generate-notes || true
           fi
-          gh release upload "$TAG" --repo "$GH_REPO" --clobber release_assets/*
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" --repo "$GH_REPO" --clobber dist/*; then
+              exit 0
+            fi
+            echo "Upload attempt $attempt failed, retrying in 5s..."
+            sleep 5
+          done
+          exit 1
