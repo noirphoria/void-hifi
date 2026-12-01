@@ -5,7 +5,7 @@ edition = "2021"
 description = "Minimalist Cosmic Black Hi-Fi Lossless Audio & Streaming Player in Rust"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.31"
 egui_extras = { version = "0.31", features = ["image"] }
 cpal = "0.15"
