@@ -91,10 +91,12 @@
 
 ## 🚀 Download & Quick Start
 
-### Option 1 — Prebuilt Standalone `.exe` (Windows x64)
-1. Download **`void_hifi.exe`** (or **`VOID-HiFi-v1.2.0-win64.zip`**) from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page.
-2. Run `void_hifi.exe` — no installer or external DLLs required.
-3. Choose your music folder (or open individual audio files) and enjoy!
+### Option 1 — Prebuilt Releases (Windows, Linux & macOS)
+1. Download the archive for your OS from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page:
+   - **Windows x64**: **`VOID-HiFi-v1.2.0-win64.zip`** (standalone `void_hifi.exe`, no installer required)
+   - **Linux x64**: **`VOID-HiFi-v1.2.0-linux-x64.tar.gz`** (`void_hifi` + `.desktop` launcher + icon)
+   - **macOS**: **`VOID-HiFi-v1.2.0-macos.zip`** (`VOID.app` bundle)
+2. Extract and run — no installer required!
 
 ### Option 2 — Build from Source (Windows, Linux & macOS)
 
