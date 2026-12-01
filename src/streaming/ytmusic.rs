@@ -1144,8 +1144,33 @@ pub fn resolve_stream_audio_url(video_id: &str, auth: &YtMusicAuthMode) -> Resul
     }
 }
 
+pub fn resolve_ytm_or_search_audio_url(
+    video_id: &str,
+    title: &str,
+    artist: &str,
+    auth: &YtMusicAuthMode,
+) -> Result<String, String> {
+    if !video_id.starts_with("it_") {
+        return resolve_stream_audio_url(video_id, auth);
+    }
+    if let Some(cached) = get_cached_stream_url(video_id) {
+        return Ok(cached);
+    }
+    let query = format!("{} - {}", artist.trim(), title.trim());
+    let tracks = search_ytmusic(&query, auth)?;
+    let first = tracks
+        .first()
+        .ok_or_else(|| format!("No playable YouTube Music match for {query}"))?;
+    let url = resolve_stream_audio_url(&first.video_id, auth)?;
+    put_cached_stream_url(video_id, &url);
+    Ok(url)
+}
+
 pub fn prefetch_stream_audio_url(video_id: String, auth: YtMusicAuthMode) {
-    if video_id.is_empty() || get_cached_stream_url(&video_id).is_some() {
+    if video_id.is_empty()
+        || video_id.starts_with("it_")
+        || get_cached_stream_url(&video_id).is_some()
+    {
         return;
     }
     std::thread::Builder::new()

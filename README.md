@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/noirphoria/void-hifi/releases/latest">⬇ Download VOID v1.2.0 (Windows · Linux · macOS)</a></strong>
+  <strong><a href="https://github.com/noirphoria/void-hifi/releases/latest">⬇ Download VOID v1.2.1 (Windows · Linux · macOS)</a></strong>
   &nbsp;•&nbsp;
   <a href="#-whats-new-in-v120">What's New</a>
   &nbsp;•&nbsp;
@@ -38,6 +38,14 @@
 | **Sources** | **Local Lossless** (`FLAC/ALAC/WAV`) + **5 Streaming Services** in one hub | Local-only or single-platform |
 | **Visuals & Lyrics** | Native **OpenGL 3.3 Diffuse** shader + **SpicyLyrics** syllable karaoke | Static CSS or external plugins |
 | **Privacy** | Local-first, opt-out redacted error logs only | Heavy tracking & telemetry |
+
+---
+
+## 🆕 What's New in v1.2.1
+
+- **Mixed Local + Streaming Playlists & Favorites**: Save individual tracks, full albums, or entire streaming feeds from **YouTube Music, Spotify, Яндекс Музыка, Tidal, and Qobuz** (as well as local albums) directly into the same playlists and Favorites — with cover art and full persistence across restarts.
+- **macOS Universal Binary (`arm64` + `x86_64`) & Bundle Hardening**: `VOID.app` now ships with an embedded `AppIcon.icns`, `LSMinimumSystemVersion: 11.0`, and strict ad-hoc `codesign` verification for both Apple Silicon and Intel Macs.
+- **Windows Release Hardening**: Embedded PE `VERSIONINFO` metadata, replaced `rundll32.exe` URL launching with native Win32 `ShellExecuteW`, and tuned release symbol settings to reduce false-positive AV warnings.
 
 ---
 
@@ -121,10 +129,17 @@
 
 ### Option 1 — Prebuilt Releases (Windows, Linux & macOS)
 1. Download the archive for your OS from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page:
-   - **Windows x64**: **`VOID-HiFi-v1.2.0-win64.zip`** (standalone `void_hifi.exe`, no installer required)
-   - **Linux x64**: **`VOID-HiFi-v1.2.0-linux-x64.tar.gz`** (`void_hifi` + `.desktop` launcher + icon)
-   - **macOS**: **`VOID-HiFi-v1.2.0-macos.zip`** (`VOID.app` bundle)
+   - **Windows x64**: **`VOID-HiFi-v1.2.1-win64.zip`** (standalone `void_hifi.exe`, no installer required)
+   - **Linux x64**: **`VOID-HiFi-v1.2.1-linux-x64.tar.gz`** (`void_hifi` + `.desktop` launcher + icon)
+   - **macOS (Universal: Apple Silicon + Intel)**: **`VOID-HiFi-v1.2.1-macos.zip`** (`VOID.app` bundle)
 2. Extract and run — no installer required!
+
+> **First-launch notes for unsigned open-source builds:**
+> - **macOS:** Because VOID is not notarized with a paid Apple Developer ID, Gatekeeper may warn *"app is damaged"* or *"unidentified developer"* after downloading via browser. Clear the browser quarantine flag once in Terminal and open normally:
+>   ```bash
+>   xattr -cr ~/Downloads/VOID.app
+>   ```
+> - **Windows:** Unsigned open-source binaries may trigger a Windows SmartScreen prompt on first launch (*More info → Run anyway*). You can also verify the source or build locally in one command via Option 2 below.
 
 ### Option 2 — Build from Source (Windows, Linux & macOS)
 

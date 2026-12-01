@@ -2,6 +2,20 @@
 
 All notable changes to **VOID** are documented in this file.
 
+## [v1.2.1] — 2026-12-01
+
+### Added
+- **Unified Mixed Playlists & Album Saving**:
+  - Save tracks, full albums (`Save Album to Playlist`), or entire loaded feeds (`Save All to Playlist`) from **YouTube Music, Spotify, Яндекс Музыка, Tidal, and Qobuz** into the exact same local user playlists and Favorites (`saved_stream_tracks` persistence with cover art across restarts).
+  - Right-click any local album under **Artists → Albums** to add the whole album to any playlist.
+  - Seamless playback & next-track prefetching for saved `it_` catalog tracks and mixed playlists.
+
+### Fixed & Improved
+- **macOS Release Packaging**: Built **Universal Binary** (`aarch64-apple-darwin` + `x86_64-apple-darwin` via `lipo`), added generated `AppIcon.icns`, `LSMinimumSystemVersion: 11.0`, and `codesign --force --deep --sign -` + `--verify --strict` in `bundle_app.sh`.
+- **Windows Release Hardening**: Embedded full `VERSIONINFO` metadata in `build.rs`, replaced `rundll32.exe` with native Win32 `ShellExecuteW`, and disabled `strip = "symbols"` in release profile to reduce false-positive AV heuristic triggers.
+
+---
+
 ## [v1.2.0] — 2026-12-01
 
 ### Added

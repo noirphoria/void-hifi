@@ -192,6 +192,13 @@ impl Default for UiPreferences {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedStreamTrack {
+    pub track: Track,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub first_launch_completed: bool,
@@ -205,6 +212,7 @@ pub struct AppConfig {
     pub music_folders: Vec<PathBuf>,
     pub favorites: HashSet<PathBuf>,
     pub playlists: Vec<Playlist>,
+    pub saved_stream_tracks: HashMap<PathBuf, SavedStreamTrack>,
     pub volume: f32,
     pub muted: bool,
     pub repeat_mode: RepeatMode,
@@ -253,6 +261,7 @@ impl Default for AppConfig {
             music_folders: Vec::new(),
             favorites: HashSet::new(),
             playlists: Vec::new(),
+            saved_stream_tracks: HashMap::new(),
             volume: 0.75,
             muted: false,
             repeat_mode: RepeatMode::Off,
@@ -335,6 +344,9 @@ impl AppConfig {
                 }
                 cfg.cached_tracks = tracks;
             }
+        }
+        for entry in cfg.saved_stream_tracks.values_mut() {
+            entry.track.normalize_artists();
         }
 
         cfg.sanitize_sidebar_tabs();
@@ -506,6 +518,41 @@ impl AppConfig {
         }
     }
 
+    pub fn remember_stream_track(&mut self, mut track: Track, cover_url: Option<String>) {
+        track.normalize_artists();
+        let path = track.path.clone();
+        let prev_cover = self
+            .saved_stream_tracks
+            .get(&path)
+            .and_then(|e| e.cover_url.clone());
+        self.saved_stream_tracks.insert(
+            path,
+            SavedStreamTrack {
+                track,
+                cover_url: cover_url.or(prev_cover),
+            },
+        );
+        self.save();
+    }
+
+    pub fn remember_stream_tracks_batch(&mut self, items: Vec<(Track, Option<String>)>) {
+        for (mut track, cover_url) in items {
+            track.normalize_artists();
+            let path = track.path.clone();
+            let prev_cover = self
+                .saved_stream_tracks
+                .get(&path)
+                .and_then(|e| e.cover_url.clone());
+            self.saved_stream_tracks.insert(
+                path,
+                SavedStreamTrack {
+                    track,
+                    cover_url: cover_url.or(prev_cover),
+                },
+            );
+        }
+    }
+
     pub fn add_track_to_playlist(&mut self, playlist_id: &str, track_path: PathBuf) {
         if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
             if !pl.tracks.contains(&track_path) {
@@ -513,6 +560,22 @@ impl AppConfig {
                 self.save();
             }
         }
+    }
+
+    pub fn add_tracks_to_playlist(&mut self, playlist_id: &str, track_paths: Vec<PathBuf>) -> usize {
+        let mut added = 0usize;
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            for p in track_paths {
+                if !pl.tracks.contains(&p) {
+                    pl.tracks.push(p);
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.save();
+            }
+        }
+        added
     }
 
     pub fn remove_track_from_playlist(&mut self, playlist_id: &str, track_path: &PathBuf) {
@@ -525,5 +588,72 @@ impl AppConfig {
     pub fn delete_playlist(&mut self, playlist_id: &str) {
         self.playlists.retain(|p| p.id != playlist_id);
         self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stream_track(path: &str, title: &str, artist: &str) -> Track {
+        Track {
+            path: PathBuf::from(path),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            artists: Vec::new(),
+            album: "Test Album".to_string(),
+            genre: "Streaming".to_string(),
+            duration_secs: 180.0,
+            sample_rate: Some(44_100),
+            bit_depth: None,
+            channels: Some(2),
+            bitrate_kbps: Some(256),
+            codec: "Stream".to_string(),
+            is_lossless: false,
+            has_lrc: false,
+        }
+    }
+
+    #[test]
+    fn saved_stream_tracks_roundtrip_and_batch_playlist_deduplicate() {
+        let mut cfg = AppConfig::default();
+        let pl_id = "pl_test".to_string();
+        cfg.playlists.push(Playlist {
+            id: pl_id.clone(),
+            name: "Mix".to_string(),
+            tracks: vec![PathBuf::from("C:/Music/local.flac")],
+            custom_cover: None,
+            description: String::new(),
+        });
+
+        let st1 = sample_stream_track("ytm://abc123", "Track One", "Artist A; Artist B");
+        let st2 = sample_stream_track("spotify://xyz789", "Track Two", "Artist C");
+        cfg.remember_stream_tracks_batch(vec![
+            (st1.clone(), Some("https://img.example/1.jpg".to_string())),
+            (st2.clone(), None),
+        ]);
+
+        let added = cfg.add_tracks_to_playlist(
+            &pl_id,
+            vec![
+                PathBuf::from("C:/Music/local.flac"),
+                st1.path.clone(),
+                st1.path.clone(),
+                st2.path.clone(),
+            ],
+        );
+        assert_eq!(added, 2);
+        assert_eq!(cfg.playlists[0].tracks.len(), 3);
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.saved_stream_tracks.len(), 2);
+        assert_eq!(
+            decoded
+                .saved_stream_tracks
+                .get(&st1.path)
+                .and_then(|s| s.cover_url.as_deref()),
+            Some("https://img.example/1.jpg")
+        );
     }
 }

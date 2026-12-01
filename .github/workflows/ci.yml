@@ -46,7 +46,22 @@ jobs:
         run: cargo test --locked
 
       - name: Build release
+        if: runner.os != 'macOS'
         run: cargo build --release --locked
+
+      - name: Build macOS Universal binary (Apple Silicon + Intel)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal-release
+          lipo -create \
+            target/aarch64-apple-darwin/release/void_hifi \
+            target/x86_64-apple-darwin/release/void_hifi \
+            -output target/universal-release/void_hifi
+          lipo -info target/universal-release/void_hifi
 
       - name: Package Windows release archive
         if: runner.os == 'Windows'
@@ -79,7 +94,7 @@ jobs:
           if [[ "$TAG" != v* ]]; then TAG="dev"; fi
           mkdir -p dist
           chmod +x packaging/macos/bundle_app.sh
-          ./packaging/macos/bundle_app.sh target/release/void_hifi release_bundle/VOID.app
+          ./packaging/macos/bundle_app.sh target/universal-release/void_hifi release_bundle/VOID.app
           ditto -c -k --sequesterRsrc --keepParent release_bundle/VOID.app "dist/VOID-HiFi-${TAG}-macos.zip"
 
       - name: Upload build artifact

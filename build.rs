@@ -166,8 +166,33 @@ fn build_ico_bytes(sizes: &[u32]) -> Vec<u8> {
     ico
 }
 
+fn find_rc_exe() -> Option<PathBuf> {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    let kits_root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let entries = fs::read_dir(&kits_root).ok()?;
+    let mut versions: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    // Sort descending so newest Windows SDK version is picked first.
+    versions.sort();
+    versions.reverse();
+    for ver_dir in versions {
+        for arch in ["x64", "arm64", "x86"] {
+            let candidate = ver_dir.join(arch).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
         return;
@@ -185,8 +210,58 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
     let _ = fs::write(manifest_dir.join("assets").join("void.ico"), &ico_bytes);
 
+    let major: u32 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let minor: u32 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let patch: u32 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ver_comma = format!("{major},{minor},{patch},0");
+    let ver_dot = format!("{major}.{minor}.{patch}.0");
+
     let escaped_ico = ico_path.to_string_lossy().replace('\\', "/");
-    let rc_content = format!("1 ICON \"{escaped_ico}\"\n");
+    // Pure numeric constants (no #include) so both windres and rc.exe work without SDK include paths.
+    // Note: RT_MANIFEST is intentionally omitted because `rfd` already embeds a manifest resource
+    // and duplicate manifests trigger linker warnings on MinGW / CVT1100 errors on MSVC.
+    let rc_content = format!(
+        r#"1 ICON "{escaped_ico}"
+
+1 VERSIONINFO
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "noirphoria\0"
+      VALUE "FileDescription", "VOID Hi-Fi Lossless Audio & Streaming Player\0"
+      VALUE "FileVersion", "{ver_dot}\0"
+      VALUE "InternalName", "void_hifi\0"
+      VALUE "LegalCopyright", "Copyright (c) 2026 noirphoria (MIT License)\0"
+      VALUE "OriginalFilename", "void_hifi.exe\0"
+      VALUE "ProductName", "VOID Hi-Fi Player\0"
+      VALUE "ProductVersion", "{ver_dot}\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"#
+    );
     if fs::write(&rc_path, rc_content).is_err() {
         return;
     }
@@ -194,29 +269,53 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "gnu" {
         let res_obj = out_dir.join("void_app_res.o");
-        if let Ok(status) = Command::new("windres")
+        match Command::new("windres")
             .arg(&rc_path)
             .arg("-O")
             .arg("coff")
             .arg("-o")
             .arg(&res_obj)
-            .status()
+            .output()
         {
-            if status.success() {
+            Ok(out) if out.status.success() => {
                 println!("cargo:rustc-link-arg-bins={}", res_obj.display());
+            }
+            Ok(out) => {
+                println!(
+                    "cargo:warning=windres failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => {
+                println!("cargo:warning=windres invocation failed: {e}");
             }
         }
     } else if target_env == "msvc" {
-        let res_lib = out_dir.join("void_app.res");
-        if let Ok(status) = Command::new("rc.exe")
-            .arg("/fo")
-            .arg(&res_lib)
-            .arg(&rc_path)
-            .status()
-        {
-            if status.success() {
-                println!("cargo:rustc-link-arg-bins={}", res_lib.display());
+        if let Some(rc_bin) = find_rc_exe() {
+            let res_lib = out_dir.join("void_app.res");
+            match Command::new(&rc_bin)
+                .arg("/fo")
+                .arg(&res_lib)
+                .arg(&rc_path)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    println!("cargo:rustc-link-arg-bins={}", res_lib.display());
+                }
+                Ok(out) => {
+                    println!(
+                        "cargo:warning=rc.exe failed ({}): {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(e) => {
+                    println!("cargo:warning=rc.exe invocation failed: {e}");
+                }
             }
+        } else {
+            println!("cargo:warning=rc.exe not found; Windows icon/VERSIONINFO/manifest not embedded");
         }
     }
 }

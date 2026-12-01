@@ -497,6 +497,155 @@ pub fn search_guest_catalog_page(
     Ok((out, has_more))
 }
 
+pub fn parse_itunes_album_lookup_json(
+    val: &serde_json::Value,
+    source_prefix: &str,
+    source_label: &str,
+) -> Vec<(Track, Option<String>)> {
+    let Some(results) = val.get("results").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(u64, u64, Track, Option<String>)> = Vec::new();
+    for item in results {
+        let is_track = item
+            .get("wrapperType")
+            .and_then(|v| v.as_str())
+            .map(|w| w == "track")
+            .unwrap_or(false)
+            || item.get("trackId").is_some();
+        if !is_track {
+            continue;
+        }
+        let Some(track_id) = item.get("trackId").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(title) = item
+            .get("trackName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let artist = item
+            .get("artistName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown Artist")
+            .trim()
+            .to_string();
+        let album = item
+            .get("collectionName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let duration_secs = item
+            .get("trackTimeMillis")
+            .and_then(|v| v.as_f64())
+            .map(|ms| ms / 1000.0)
+            .unwrap_or(0.0);
+        let cover_url = item
+            .get("artworkUrl100")
+            .and_then(|v| v.as_str())
+            .map(|u| u.replace("100x100bb", "600x600bb"));
+        let disc = item.get("discNumber").and_then(|v| v.as_u64()).unwrap_or(1);
+        let num = item.get("trackNumber").and_then(|v| v.as_u64()).unwrap_or(0);
+        let is_lossless = matches!(source_prefix, "tidal://" | "qobuz://");
+
+        let mut track = Track {
+            path: PathBuf::from(format!("{source_prefix}it_{track_id}")),
+            title: title.to_string(),
+            artist,
+            artists: Vec::new(),
+            album,
+            genre: source_label.to_string(),
+            duration_secs,
+            sample_rate: Some(44_100),
+            bit_depth: if is_lossless { Some(16) } else { None },
+            channels: Some(2),
+            bitrate_kbps: if is_lossless { None } else { Some(256) },
+            codec: source_label.to_string(),
+            is_lossless,
+            has_lrc: false,
+        };
+        track.normalize_artists();
+        entries.push((disc, num, track, cover_url));
+    }
+
+    entries.sort_by_key(|(disc, num, _, _)| (*disc, *num));
+    entries
+        .into_iter()
+        .map(|(_, _, track, cover_url)| (track, cover_url))
+        .collect()
+}
+
+pub fn fetch_album_tracks_via_catalog(
+    source_prefix: &str,
+    source_label: &str,
+    album_name: &str,
+    artist_name: &str,
+) -> Result<Vec<(Track, Option<String>)>, String> {
+    let alb = album_name.trim();
+    if alb.is_empty() {
+        return Err("Album name is empty".to_string());
+    }
+    let term = if artist_name.trim().is_empty() {
+        alb.to_string()
+    } else {
+        format!("{} {}", artist_name.trim(), alb)
+    };
+    let search_url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=album&limit=8",
+        url_encode_q(&term),
+    );
+    let search_val = http_request_json("GET", &search_url, &[], None)?;
+    let albums = search_val
+        .get("results")
+        .and_then(|r| r.as_array())
+        .ok_or_else(|| "Album lookup returned no results".to_string())?;
+
+    let alb_lower = alb.to_lowercase();
+    let art_lower = artist_name.trim().to_lowercase();
+    let best_id = albums
+        .iter()
+        .filter_map(|item| {
+            let cid = item.get("collectionId").and_then(|v| v.as_u64())?;
+            let cname = item
+                .get("collectionName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let aname = item
+                .get("artistName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let mut score = 0_i32;
+            if cname == alb_lower {
+                score += 100;
+            } else if cname.contains(&alb_lower) || alb_lower.contains(&cname) {
+                score += 50;
+            }
+            if !art_lower.is_empty() && (aname.contains(&art_lower) || art_lower.contains(&aname)) {
+                score += 40;
+            }
+            Some((score, cid))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, cid)| cid)
+        .ok_or_else(|| format!("Album \"{alb}\" not found"))?;
+
+    let lookup_url = format!(
+        "https://itunes.apple.com/lookup?id={best_id}&entity=song&limit=100"
+    );
+    let lookup_val = http_request_json("GET", &lookup_url, &[], None)?;
+    let tracks = parse_itunes_album_lookup_json(&lookup_val, source_prefix, source_label);
+    if tracks.is_empty() {
+        return Err(format!("No tracks found in album \"{alb}\""));
+    }
+    Ok(tracks)
+}
+
 // ---------------------------------------------------------------------------
 // 1. Яндекс Музыка
 // ---------------------------------------------------------------------------
@@ -1405,5 +1554,25 @@ mod tests {
         let b64 = "eyJ1cmxzIjpbImh0dHBzOi8vc3AtcHItY2YuYXVkaW8udGlkYWwuY29tL3RyYWNrLmZsYWMiXX0=";
         let url = decode_tidal_bts_manifest_url(b64).expect("valid manifest");
         assert_eq!(url, "https://sp-pr-cf.audio.tidal.com/track.flac");
+    }
+
+    #[test]
+    fn parses_itunes_album_lookup_in_disc_track_order() {
+        let payload = serde_json::json!({
+            "results": [
+                { "wrapperType": "collection", "collectionId": 999, "collectionName": "Random Access Memories" },
+                { "wrapperType": "track", "trackId": 103, "trackName": "Touch", "artistName": "Daft Punk", "collectionName": "Random Access Memories", "discNumber": 2, "trackNumber": 1, "trackTimeMillis": 498000, "artworkUrl100": "https://img/100x100bb.jpg" },
+                { "wrapperType": "track", "trackId": 102, "trackName": "The Game of Love", "artistName": "Daft Punk", "collectionName": "Random Access Memories", "discNumber": 1, "trackNumber": 2, "trackTimeMillis": 322000 },
+                { "wrapperType": "track", "trackId": 101, "trackName": "Give Life Back to Music", "artistName": "Daft Punk", "collectionName": "Random Access Memories", "discNumber": 1, "trackNumber": 1, "trackTimeMillis": 275000 }
+            ]
+        });
+        let items = parse_itunes_album_lookup_json(&payload, "tidal://", "Tidal");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].0.title, "Give Life Back to Music");
+        assert_eq!(items[0].0.path, PathBuf::from("tidal://it_101"));
+        assert!(items[0].0.is_lossless);
+        assert_eq!(items[1].0.title, "The Game of Love");
+        assert_eq!(items[2].0.title, "Touch");
+        assert_eq!(items[2].1.as_deref(), Some("https://img/600x600bb.jpg"));
     }
 }

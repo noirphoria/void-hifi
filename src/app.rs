@@ -147,6 +147,11 @@ enum TrackAsyncEvent {
     ErrorReportSent {
         result: Result<(), String>,
     },
+    StreamAlbumSaved {
+        playlist_id: String,
+        album_name: String,
+        result: Result<Vec<(Track, Option<String>)>, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -682,7 +687,7 @@ impl VoidHiFiApp {
             return;
         }
         self.pending_thumbs.insert(track.path.clone());
-        let remote_url = self.ytm_thumb_urls.get(&track.path).cloned();
+        let remote_url = self.remote_thumb_url(&track.path);
         let _ = self.thumb_req_tx.send((track.clone(), remote_url, ctx.clone()));
     }
 
@@ -1063,8 +1068,7 @@ impl VoidHiFiApp {
                 return Some(tex.id());
             }
             if !self.tile_thumbs.contains_key(first_path) {
-                if let Some(first_track) = self.tracks.iter().find(|t| &t.path == first_path).cloned()
-                {
+                if let Some(first_track) = self.resolve_library_or_saved_track(first_path) {
                     self.request_track_thumb(&first_track, ctx);
                 }
             }
@@ -1154,7 +1158,7 @@ impl VoidHiFiApp {
             .ok();
     }
 
-    /// Gently scans uncached library tracks against SpicyLyrics ("СЛ") in the background so `LRC` badges
+    /// Gently scans uncached library tracks against SpicyLyrics in the background so `LRC` badges
     /// and local `spicy_cache/` populate automatically without exceeding API rate limits.
     fn spawn_spicy_library_autoscanner(&mut self, ctx_opt: Option<&Context>) {
         if !self.config.ui_prefs.enable_spicy_lyrics || self.screenshot_rig.is_some() {
@@ -1224,12 +1228,27 @@ impl VoidHiFiApp {
 
         let mut list: Vec<Track> = match &self.nav_tab {
             NavTab::AllTracks => self.tracks.clone(),
-            NavTab::Favorites => self
-                .tracks
-                .iter()
-                .filter(|t| self.config.favorites.contains(&t.path))
-                .cloned()
-                .collect(),
+            NavTab::Favorites => {
+                let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+                let mut favs: Vec<Track> = self
+                    .tracks
+                    .iter()
+                    .filter(|t| self.config.favorites.contains(&t.path))
+                    .inspect(|t| {
+                        seen.insert(t.path.clone());
+                    })
+                    .cloned()
+                    .collect();
+                for path in &self.config.favorites {
+                    if !seen.contains(path) {
+                        if let Some(saved) = self.config.saved_stream_tracks.get(path) {
+                            seen.insert(path.clone());
+                            favs.push(saved.track.clone());
+                        }
+                    }
+                }
+                favs
+            }
             NavTab::Artists => self
                 .tracks
                 .iter()
@@ -1264,7 +1283,7 @@ impl VoidHiFiApp {
                 if let Some(pl) = self.config.playlists.iter().find(|p| &p.id == pl_id) {
                     pl.tracks
                         .iter()
-                        .filter_map(|p| self.tracks.iter().find(|t| &t.path == p).cloned())
+                        .filter_map(|p| self.resolve_library_or_saved_track(p))
                         .collect()
                 } else {
                     Vec::new()
@@ -1333,6 +1352,7 @@ impl VoidHiFiApp {
     fn get_visible_tracks_rc(&mut self) -> std::rc::Rc<Vec<Track>> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.tracks.len().hash(&mut h);
+        self.config.saved_stream_tracks.len().hash(&mut h);
         if let Some(first) = self.tracks.first() {
             first.path.hash(&mut h);
         }
@@ -1417,6 +1437,125 @@ impl VoidHiFiApp {
         self.start_playing_path(path, ctx_opt, skip_dir);
     }
 
+    fn is_virtual_stream_path(path: &std::path::Path) -> bool {
+        is_ytm_virtual_path(path).is_some()
+            || spotify::is_spotify_virtual_path(path).is_some()
+            || providers::parse_provider_virtual_path(path).is_some()
+    }
+
+    fn remote_thumb_url(&self, path: &PathBuf) -> Option<String> {
+        self.ytm_thumb_urls.get(path).cloned().or_else(|| {
+            self.config
+                .saved_stream_tracks
+                .get(path)
+                .and_then(|s| s.cover_url.clone())
+        })
+    }
+
+    fn resolve_library_or_saved_track(&self, path: &PathBuf) -> Option<Track> {
+        self.tracks
+            .iter()
+            .find(|t| &t.path == path)
+            .cloned()
+            .or_else(|| {
+                self.config
+                    .saved_stream_tracks
+                    .get(path)
+                    .map(|s| s.track.clone())
+            })
+            .or_else(|| self.find_track_by_path(path))
+    }
+
+    fn toggle_favorite_path(&mut self, path: &PathBuf) {
+        if !self.config.is_favorite(path) && Self::is_virtual_stream_path(path) {
+            if let Some(trk) = self.find_track_by_path(path) {
+                let cov = self.remote_thumb_url(path);
+                self.config.remember_stream_track(trk, cov);
+            }
+        }
+        self.config.toggle_favorite(path);
+        self.cached_visible_key = 0;
+    }
+
+    fn save_stream_tracks_to_playlist(
+        &mut self,
+        playlist_id_opt: Option<String>,
+        items: Vec<(Track, Option<String>)>,
+        toast_prefix: &str,
+        ctx: &Context,
+    ) -> String {
+        let pl_id = playlist_id_opt.unwrap_or_else(|| self.config.create_playlist(String::new()));
+        if !items.is_empty() {
+            let mut paths = Vec::with_capacity(items.len());
+            for (trk, cov) in &items {
+                if let Some(ref url) = cov {
+                    self.ytm_thumb_urls.insert(trk.path.clone(), url.clone());
+                }
+                paths.push(trk.path.clone());
+            }
+            self.config.remember_stream_tracks_batch(items);
+            self.config.add_tracks_to_playlist(&pl_id, paths);
+            self.cached_visible_key = 0;
+        }
+        let pl_name = self
+            .config
+            .playlists
+            .iter()
+            .find(|p| p.id == pl_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        self.action_toast = Some((format!("{toast_prefix}: {pl_name}"), 2.4));
+        emit_ui_sfx(ctx, UiSoundKind::ToggleOn);
+        ctx.request_repaint();
+        pl_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_stream_album_to_playlist(
+        &mut self,
+        playlist_id_opt: Option<String>,
+        source_prefix: &'static str,
+        source_label: &'static str,
+        album_name: String,
+        artist_name: String,
+        feed_matches: Vec<(Track, Option<String>)>,
+        ctx: &Context,
+    ) {
+        let tr = self.config.language.tr();
+        let pl_id = if feed_matches.is_empty() {
+            playlist_id_opt.unwrap_or_else(|| self.config.create_playlist(String::new()))
+        } else {
+            self.save_stream_tracks_to_playlist(
+                playlist_id_opt,
+                feed_matches.clone(),
+                tr.toast_album_saved,
+                ctx,
+            )
+        };
+        if feed_matches.len() < 2 && !album_name.trim().is_empty() {
+            self.action_toast = Some((format!("{} ({})", tr.toast_album_loading, album_name), 2.5));
+            let tx = self.track_assets_tx.clone();
+            let ctx_wake = ctx.clone();
+            std::thread::Builder::new()
+                .name("void-album-save".to_string())
+                .spawn(move || {
+                    let result = providers::fetch_album_tracks_via_catalog(
+                        source_prefix,
+                        source_label,
+                        &album_name,
+                        &artist_name,
+                    );
+                    let _ = tx.send(TrackAsyncEvent::StreamAlbumSaved {
+                        playlist_id: pl_id,
+                        album_name,
+                        result,
+                    });
+                    ctx_wake.request_repaint();
+                })
+                .ok();
+        }
+    }
+
     fn find_track_by_path(&self, path: &PathBuf) -> Option<Track> {
         if let Some(t) = self.tracks.iter().find(|t| &t.path == path) {
             return Some(t.clone());
@@ -1438,12 +1577,18 @@ impl VoidHiFiApp {
             return Some(t);
         }
         if let Some((prov, id)) = providers::parse_provider_virtual_path(path) {
-            return self
+            if let Some(t) = self
                 .provider_state_ref(prov)
                 .tracks
                 .iter()
                 .find(|pt| pt.id == id)
-                .map(ProviderTrack::to_track);
+                .map(ProviderTrack::to_track)
+            {
+                return Some(t);
+            }
+        }
+        if let Some(saved) = self.config.saved_stream_tracks.get(path) {
+            return Some(saved.track.clone());
         }
         None
     }
@@ -1484,7 +1629,11 @@ impl VoidHiFiApp {
                     t.quality_badge()
                 };
                 let track_web_url = if let Some(vid) = is_ytm_virtual_path(&t.path) {
-                    Some(format!("https://music.youtube.com/watch?v={vid}"))
+                    if vid.starts_with("it_") {
+                        None
+                    } else {
+                        Some(format!("https://music.youtube.com/watch?v={vid}"))
+                    }
                 } else if let Some(sid) = spotify::is_spotify_virtual_path(&t.path) {
                     if sid.starts_with("it_") {
                         None
@@ -1502,7 +1651,7 @@ impl VoidHiFiApp {
                     artist: t.artist.clone(),
                     album: t.album.clone(),
                     source_badge,
-                    cover_url: self.ytm_thumb_urls.get(&t.path).cloned(),
+                    cover_url: self.remote_thumb_url(&t.path),
                     track_web_url,
                     position_secs: self.audio.telemetry.position_secs(),
                     duration_secs: t.duration_secs,
@@ -1543,21 +1692,21 @@ impl VoidHiFiApp {
         if let Some(vid) = is_ytm_virtual_path(next_path) {
             ytmusic::prefetch_stream_audio_url(vid.to_string(), self.config.ytmusic_auth.clone());
         } else if let Some(sp_id) = spotify::is_spotify_virtual_path(next_path) {
-            if let Some(sp) = self.spotify_tracks.iter().find(|s| s.id == sp_id) {
+            if let Some(sp_trk) = self.find_track_by_path(next_path) {
                 spotify::prefetch_spotify_audio_url(
-                    sp.id.clone(),
-                    sp.title.clone(),
-                    sp.artist.clone(),
+                    sp_id.to_string(),
+                    sp_trk.title,
+                    sp_trk.artist,
                     self.config.ytmusic_auth.clone(),
                 );
             }
         } else if let Some((prov, pid)) = providers::parse_provider_virtual_path(next_path) {
-            if let Some(pt) = self.provider_state_ref(prov).tracks.iter().find(|t| t.id == pid) {
+            if let Some(pt_trk) = self.find_track_by_path(next_path) {
                 providers::prefetch_provider_audio_url(
                     prov,
-                    pt.id.clone(),
-                    pt.title.clone(),
-                    pt.artist.clone(),
+                    pid.to_string(),
+                    pt_trk.title,
+                    pt_trk.artist,
                     self.config.yandex_music.clone(),
                     self.config.tidal.clone(),
                     self.config.qobuz.clone(),
@@ -1743,7 +1892,7 @@ impl VoidHiFiApp {
         let data_dir = AppConfig::app_data_dir();
         let track_for_cov = track.clone();
         let track_for_lyr = track.clone();
-        let remote_thumb = self.ytm_thumb_urls.get(&track.path).cloned();
+        let remote_thumb = self.remote_thumb_url(&track.path);
         let ctx_wake_cov = ctx_opt.cloned();
         let ctx_wake_lyr = ctx_opt.cloned();
 
@@ -1751,10 +1900,17 @@ impl VoidHiFiApp {
             let tx_stream = self.track_assets_tx.clone();
             let auth = self.config.ytmusic_auth.clone();
             let ctx_wake_s = ctx_opt.cloned();
+            let yt_title = track.title.clone();
+            let yt_artist = track.artist.clone();
             std::thread::Builder::new()
                 .name("void-ytm-resolve".to_string())
                 .spawn(move || {
-                    let result = ytmusic::resolve_stream_audio_url(&vid, &auth);
+                    let result = ytmusic::resolve_ytm_or_search_audio_url(
+                        &vid,
+                        &yt_title,
+                        &yt_artist,
+                        &auth,
+                    );
                     let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved { ticket, result });
                     if let Some(c) = ctx_wake_s {
                         c.request_repaint();
@@ -2664,6 +2820,29 @@ impl VoidHiFiApp {
                     }
                     updated = true;
                 }
+                TrackAsyncEvent::StreamAlbumSaved {
+                    playlist_id,
+                    album_name,
+                    result,
+                } => {
+                    let tr = self.config.language.tr();
+                    match result {
+                        Ok(items) => {
+                            self.save_stream_tracks_to_playlist(
+                                Some(playlist_id),
+                                items,
+                                tr.toast_album_saved,
+                                ctx,
+                            );
+                        }
+                        Err(err) => {
+                            error_log::record("stream.save_album", &err);
+                            self.action_toast =
+                                Some((format!("{}: {}", album_name, err), 3.2));
+                        }
+                    }
+                    updated = true;
+                }
             }
         }
 
@@ -2726,8 +2905,7 @@ impl VoidHiFiApp {
             match act {
                 TaskbarAction::ToggleFavorite => {
                     if let Some(path) = self.current_track.as_ref().map(|t| t.path.clone()) {
-                        self.config.toggle_favorite(&path);
-                        self.cached_visible_key = 0;
+                        self.toggle_favorite_path(&path);
                     }
                 }
                 TaskbarAction::Prev => {
@@ -4246,8 +4424,7 @@ impl VoidHiFiApp {
                     )
                     .clicked()
                     {
-                        self.config.toggle_favorite(&track.path);
-                        self.cached_visible_key = 0;
+                        self.toggle_favorite_path(&track.path);
                     }
                 } else {
                     ui.add_space(25.0);
@@ -6947,6 +7124,50 @@ impl VoidHiFiApp {
                                 TEXT_SECONDARY,
                             );
 
+                            let album_for_ctx = alb_name.clone();
+                            let sel_key_ctx = sel_key.clone();
+                            aresp.context_menu(|ui| {
+                                ui.menu_button(tr.ctx_add_to_playlist, |ui| {
+                                    let mut pick: Option<Option<String>> = None;
+                                    draw_playlist_picker_submenu(
+                                        ui,
+                                        &self.config.playlists,
+                                        tr.ctx_new_playlist_with_track,
+                                        &mut pick,
+                                    );
+                                    if let Some(target_pl) = pick {
+                                        let album_paths: Vec<PathBuf> = self
+                                            .tracks
+                                            .iter()
+                                            .filter(|t| {
+                                                t.matches_artist_key(&sel_key_ctx)
+                                                    && t.album.trim().eq_ignore_ascii_case(album_for_ctx.trim())
+                                            })
+                                            .map(|t| t.path.clone())
+                                            .collect();
+                                        let pl_id = target_pl.unwrap_or_else(|| {
+                                            self.config.create_playlist(String::new())
+                                        });
+                                        let added =
+                                            self.config.add_tracks_to_playlist(&pl_id, album_paths);
+                                        self.cached_visible_key = 0;
+                                        let pl_name = self
+                                            .config
+                                            .playlists
+                                            .iter()
+                                            .find(|p| p.id == pl_id)
+                                            .map(|p| p.name.clone())
+                                            .unwrap_or_default();
+                                        self.action_toast = Some((
+                                            format!("{}: {} ({added})", tr.toast_album_saved, pl_name),
+                                            2.4,
+                                        ));
+                                        emit_ui_sfx(ui.ctx(), UiSoundKind::ToggleOn);
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+
                             if aresp.clicked() {
                                 self.push_nav_history();
                                 self.selected_artist_album =
@@ -6987,13 +7208,13 @@ impl VoidHiFiApp {
         let bloom = self.current_bloom();
         let blur_amt = self.current_blur_amt();
 
-        // Compute live count & total duration from resolved library tracks
+        // Compute live count & total duration from resolved library + saved streaming tracks
         let mut resolved_tracks: Vec<Track> = Vec::with_capacity(pl.tracks.len());
         let mut total_secs = 0.0_f64;
         for path in &pl.tracks {
-            if let Some(t) = self.tracks.iter().find(|tr_item| &tr_item.path == path) {
+            if let Some(t) = self.resolve_library_or_saved_track(path) {
                 total_secs += t.duration_secs.max(0.0);
-                resolved_tracks.push(t.clone());
+                resolved_tracks.push(t);
             }
         }
         let stats_text = format_playlist_stats(resolved_tracks.len(), total_secs, self.config.language);
@@ -8372,14 +8593,22 @@ impl VoidHiFiApp {
                 ui.close_menu();
             }
         }
-        ui.separator();
-        if ui.button(tr.ctx_attach_lrc).clicked() {
-            *attach_lrc_req = Some(track.path.clone());
-            ui.close_menu();
-        }
-        if ui.button(tr.ctx_show_in_folder).clicked() {
-            reveal_in_explorer(&track.path);
-            ui.close_menu();
+        if !Self::is_virtual_stream_path(&track.path) {
+            ui.separator();
+            if ui.button(tr.ctx_attach_lrc).clicked() {
+                *attach_lrc_req = Some(track.path.clone());
+                ui.close_menu();
+            }
+            if ui.button(tr.ctx_show_in_folder).clicked() {
+                reveal_in_explorer(&track.path);
+                ui.close_menu();
+            }
+        } else {
+            ui.separator();
+            if ui.button(tr.ctx_attach_lrc).clicked() {
+                *attach_lrc_req = Some(track.path.clone());
+                ui.close_menu();
+            }
         }
     }
 
@@ -8404,8 +8633,7 @@ impl VoidHiFiApp {
             self.enqueue_track(q_path, false, visible_tracks, ctx);
         }
         if let Some(fav_path) = fav_toggle_request {
-            self.config.toggle_favorite(&fav_path);
-            self.cached_visible_key = 0;
+            self.toggle_favorite_path(&fav_path);
         }
         if let Some((pl_id, track_path)) = add_to_playlist_req {
             self.config.add_track_to_playlist(&pl_id, track_path);
@@ -9516,8 +9744,7 @@ impl VoidHiFiApp {
                 )
                 .clicked()
                 {
-                    self.config.toggle_favorite(&track.path);
-                    self.cached_visible_key = 0;
+                    self.toggle_favorite_path(&track.path);
                 }
             }
 
@@ -12819,8 +13046,55 @@ impl VoidHiFiApp {
                     }
                 }
 
-                // Play All & Shuffle when tracks are loaded
+                // Save All, Play All & Shuffle when tracks are loaded
                 if track_count > 0 {
+                    let save_all_resp = soft_icon_button_accent(
+                        ui,
+                        "ytm_hero_save_all",
+                        Icon::FolderPlus,
+                        28.0,
+                        13.5,
+                        false,
+                        false,
+                        accent,
+                        bloom,
+                    )
+                    .on_hover_text(tr.ctx_save_all_to_playlist);
+                    let save_all_popup_id = ui.make_persistent_id("ytm_save_all_popup");
+                    if save_all_resp.clicked() {
+                        emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                        ui.memory_mut(|m| m.toggle_popup(save_all_popup_id));
+                    }
+                    let mut save_all_pick: Option<Option<String>> = None;
+                    egui::popup::popup_below_widget(
+                        ui,
+                        save_all_popup_id,
+                        &save_all_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(175.0);
+                            draw_playlist_picker_submenu(
+                                ui,
+                                &self.config.playlists,
+                                tr.ctx_new_playlist_with_track,
+                                &mut save_all_pick,
+                            );
+                        },
+                    );
+                    if let Some(pl_opt) = save_all_pick {
+                        let items: Vec<(Track, Option<String>)> = self
+                            .ytm_tracks
+                            .iter()
+                            .map(|yt| (yt.to_track(), yt.thumbnail_url.clone()))
+                            .collect();
+                        self.save_stream_tracks_to_playlist(
+                            pl_opt,
+                            items,
+                            tr.toast_tracks_saved,
+                            ctx,
+                        );
+                    }
+
                     if soft_icon_button_accent(
                         ui,
                         "ytm_hero_shuffle",
@@ -13189,9 +13463,14 @@ impl VoidHiFiApp {
         let mut play_req: Option<PathBuf> = None;
         let mut play_next_req: Option<PathBuf> = None;
         let mut add_queue_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut save_track_req: Option<(Option<String>, PathBuf)> = None;
+        let mut save_album_req: Option<(Option<String>, String, String)> = None;
         let mut open_browser_vid: Option<String> = None;
         let mut load_more_clicked = false;
         let mut thumbs_to_request: Vec<Track> = Vec::new();
+        let playlists_snap = self.config.playlists.clone();
+        let favs_snap = self.config.favorites.clone();
 
         let scroll_out = ScrollArea::vertical()
             .id_salt(("ytm_rows_scroll", dense_single_line))
@@ -13429,6 +13708,7 @@ impl VoidHiFiApp {
                         play_req = Some(vpath.clone());
                     }
 
+                    let is_fav_row = favs_snap.contains(&vpath);
                     body_resp.context_menu(|ui| {
                         if ui.button(tr.ctx_play).clicked() {
                             play_req = Some(vpath.clone());
@@ -13442,6 +13722,19 @@ impl VoidHiFiApp {
                             add_queue_req = Some(vpath.clone());
                             ui.close_menu();
                         }
+                        ui.separator();
+                        draw_stream_save_menu_items(
+                            ui,
+                            tr,
+                            is_fav_row,
+                            &playlists_snap,
+                            &vpath,
+                            &item.album,
+                            &item.artist,
+                            &mut fav_req,
+                            &mut save_track_req,
+                            &mut save_album_req,
+                        );
                         ui.separator();
                         if ui.button(tr.stream_ctx_open_browser).clicked() {
                             open_browser_vid = Some(item.video_id.clone());
@@ -13497,6 +13790,20 @@ impl VoidHiFiApp {
                                 add_queue_req = Some(vpath.clone());
                                 ui.memory_mut(|m| m.close_popup());
                             }
+                            ui.separator();
+                            draw_stream_save_menu_items(
+                                ui,
+                                tr,
+                                is_fav_row,
+                                &playlists_snap,
+                                &vpath,
+                                &item.album,
+                                &item.artist,
+                                &mut fav_req,
+                                &mut save_track_req,
+                                &mut save_album_req,
+                            );
+                            ui.separator();
                             if ui.button(tr.stream_ctx_open_browser).clicked() {
                                 open_browser_vid = Some(item.video_id.clone());
                                 ui.memory_mut(|m| m.close_popup());
@@ -13523,6 +13830,36 @@ impl VoidHiFiApp {
 
         if let Some(vid) = open_browser_vid {
             updater::open_external_url(&format!("https://music.youtube.com/watch?v={vid}"));
+        }
+        if let Some(p) = fav_req {
+            self.toggle_favorite_path(&p);
+        }
+        if let Some((pl_opt, p)) = save_track_req {
+            if let Some(yt) = self.ytm_tracks.iter().find(|y| y.virtual_path() == p).cloned() {
+                self.save_stream_tracks_to_playlist(
+                    pl_opt,
+                    vec![(yt.to_track(), yt.thumbnail_url)],
+                    tr.toast_added_to_playlist,
+                    ctx,
+                );
+            }
+        }
+        if let Some((pl_opt, alb, art)) = save_album_req {
+            let feed_matches: Vec<(Track, Option<String>)> = self
+                .ytm_tracks
+                .iter()
+                .filter(|y| y.album.trim().eq_ignore_ascii_case(alb.trim()))
+                .map(|y| (y.to_track(), y.thumbnail_url.clone()))
+                .collect();
+            self.save_stream_album_to_playlist(
+                pl_opt,
+                "ytm://",
+                "YouTube Music",
+                alb,
+                art,
+                feed_matches,
+                ctx,
+            );
         }
         if play_req.is_some() || play_next_req.is_some() || add_queue_req.is_some() {
             let vis_tracks: Vec<Track> =
@@ -13566,9 +13903,14 @@ impl VoidHiFiApp {
         let mut play_req: Option<PathBuf> = None;
         let mut play_next_req: Option<PathBuf> = None;
         let mut add_queue_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut save_track_req: Option<(Option<String>, PathBuf)> = None;
+        let mut save_album_req: Option<(Option<String>, String, String)> = None;
         let mut open_browser_vid: Option<String> = None;
         let mut load_more_clicked = false;
         let mut thumbs_to_request: Vec<Track> = Vec::new();
+        let playlists_snap = self.config.playlists.clone();
+        let favs_snap = self.config.favorites.clone();
 
         let scroll_out = ScrollArea::vertical()
             .id_salt("ytm_tiles_scroll")
@@ -13803,6 +14145,7 @@ impl VoidHiFiApp {
                                 stage_sec,
                             );
 
+                            let is_fav_tile = favs_snap.contains(&vpath);
                             card_resp.context_menu(|ui| {
                                 if ui.button(tr.ctx_play).clicked() {
                                     play_req = Some(vpath.clone());
@@ -13816,6 +14159,19 @@ impl VoidHiFiApp {
                                     add_queue_req = Some(vpath.clone());
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                draw_stream_save_menu_items(
+                                    ui,
+                                    tr,
+                                    is_fav_tile,
+                                    &playlists_snap,
+                                    &vpath,
+                                    &item.album,
+                                    &item.artist,
+                                    &mut fav_req,
+                                    &mut save_track_req,
+                                    &mut save_album_req,
+                                );
                                 ui.separator();
                                 if ui.button(tr.stream_ctx_open_browser).clicked() {
                                     open_browser_vid = Some(item.video_id.clone());
@@ -13844,6 +14200,36 @@ impl VoidHiFiApp {
 
         if let Some(vid) = open_browser_vid {
             updater::open_external_url(&format!("https://music.youtube.com/watch?v={vid}"));
+        }
+        if let Some(p) = fav_req {
+            self.toggle_favorite_path(&p);
+        }
+        if let Some((pl_opt, p)) = save_track_req {
+            if let Some(yt) = self.ytm_tracks.iter().find(|y| y.virtual_path() == p).cloned() {
+                self.save_stream_tracks_to_playlist(
+                    pl_opt,
+                    vec![(yt.to_track(), yt.thumbnail_url)],
+                    tr.toast_added_to_playlist,
+                    ctx,
+                );
+            }
+        }
+        if let Some((pl_opt, alb, art)) = save_album_req {
+            let feed_matches: Vec<(Track, Option<String>)> = self
+                .ytm_tracks
+                .iter()
+                .filter(|y| y.album.trim().eq_ignore_ascii_case(alb.trim()))
+                .map(|y| (y.to_track(), y.thumbnail_url.clone()))
+                .collect();
+            self.save_stream_album_to_playlist(
+                pl_opt,
+                "ytm://",
+                "YouTube Music",
+                alb,
+                art,
+                feed_matches,
+                ctx,
+            );
         }
         if play_req.is_some() || play_next_req.is_some() || add_queue_req.is_some() {
             let vis_tracks: Vec<Track> =
@@ -14104,6 +14490,53 @@ impl VoidHiFiApp {
                 }
 
                 if track_count > 0 {
+                    let save_all_resp = soft_icon_button_accent(
+                        ui,
+                        "sp_hero_save_all",
+                        Icon::FolderPlus,
+                        28.0,
+                        13.5,
+                        false,
+                        false,
+                        accent,
+                        bloom,
+                    )
+                    .on_hover_text(tr.ctx_save_all_to_playlist);
+                    let save_all_popup_id = ui.make_persistent_id("sp_save_all_popup");
+                    if save_all_resp.clicked() {
+                        emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                        ui.memory_mut(|m| m.toggle_popup(save_all_popup_id));
+                    }
+                    let mut save_all_pick: Option<Option<String>> = None;
+                    egui::popup::popup_below_widget(
+                        ui,
+                        save_all_popup_id,
+                        &save_all_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(175.0);
+                            draw_playlist_picker_submenu(
+                                ui,
+                                &self.config.playlists,
+                                tr.ctx_new_playlist_with_track,
+                                &mut save_all_pick,
+                            );
+                        },
+                    );
+                    if let Some(pl_opt) = save_all_pick {
+                        let items: Vec<(Track, Option<String>)> = self
+                            .spotify_tracks
+                            .iter()
+                            .map(|sp| (sp.to_track(), sp.cover_url.clone()))
+                            .collect();
+                        self.save_stream_tracks_to_playlist(
+                            pl_opt,
+                            items,
+                            tr.toast_tracks_saved,
+                            ctx,
+                        );
+                    }
+
                     if soft_icon_button_accent(
                         ui,
                         "sp_hero_shuffle",
@@ -14477,9 +14910,14 @@ impl VoidHiFiApp {
         let mut play_req: Option<PathBuf> = None;
         let mut play_next_req: Option<PathBuf> = None;
         let mut add_queue_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut save_track_req: Option<(Option<String>, PathBuf)> = None;
+        let mut save_album_req: Option<(Option<String>, String, String)> = None;
         let mut open_browser_id: Option<String> = None;
         let mut load_more_clicked = false;
         let mut thumbs_to_request: Vec<Track> = Vec::new();
+        let playlists_snap = self.config.playlists.clone();
+        let favs_snap = self.config.favorites.clone();
 
         let scroll_out = ScrollArea::vertical()
             .id_salt(("sp_rows_scroll", dense_single_line))
@@ -14732,6 +15170,19 @@ impl VoidHiFiApp {
                             add_queue_req = Some(vpath.clone());
                             ui.close_menu();
                         }
+                        ui.separator();
+                        draw_stream_save_menu_items(
+                            ui,
+                            tr,
+                            favs_snap.contains(&vpath),
+                            &playlists_snap,
+                            &vpath,
+                            &item.album,
+                            &item.artist,
+                            &mut fav_req,
+                            &mut save_track_req,
+                            &mut save_album_req,
+                        );
                         if !item.id.starts_with("it_") {
                             ui.separator();
                             if ui.button(tr.stream_spotify_ctx_open_browser).clicked() {
@@ -14789,11 +15240,25 @@ impl VoidHiFiApp {
                                 add_queue_req = Some(vpath.clone());
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                            if !item.id.starts_with("it_")
-                                && ui.button(tr.stream_spotify_ctx_open_browser).clicked()
-                            {
-                                open_browser_id = Some(item.id.clone());
-                                ui.memory_mut(|m| m.close_popup());
+                            ui.separator();
+                            draw_stream_save_menu_items(
+                                ui,
+                                tr,
+                                favs_snap.contains(&vpath),
+                                &playlists_snap,
+                                &vpath,
+                                &item.album,
+                                &item.artist,
+                                &mut fav_req,
+                                &mut save_track_req,
+                                &mut save_album_req,
+                            );
+                            if !item.id.starts_with("it_") {
+                                ui.separator();
+                                if ui.button(tr.stream_spotify_ctx_open_browser).clicked() {
+                                    open_browser_id = Some(item.id.clone());
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
                             }
                         },
                     );
@@ -14817,6 +15282,36 @@ impl VoidHiFiApp {
 
         if let Some(id) = open_browser_id {
             updater::open_external_url(&format!("https://open.spotify.com/track/{id}"));
+        }
+        if let Some(p) = fav_req {
+            self.toggle_favorite_path(&p);
+        }
+        if let Some((pl_opt, p)) = save_track_req {
+            if let Some(sp) = self.spotify_tracks.iter().find(|s| s.virtual_path() == p).cloned() {
+                self.save_stream_tracks_to_playlist(
+                    pl_opt,
+                    vec![(sp.to_track(), sp.cover_url)],
+                    tr.toast_added_to_playlist,
+                    ctx,
+                );
+            }
+        }
+        if let Some((pl_opt, alb, art)) = save_album_req {
+            let feed_matches: Vec<(Track, Option<String>)> = self
+                .spotify_tracks
+                .iter()
+                .filter(|s| s.album.trim().eq_ignore_ascii_case(alb.trim()))
+                .map(|s| (s.to_track(), s.cover_url.clone()))
+                .collect();
+            self.save_stream_album_to_playlist(
+                pl_opt,
+                "spotify://",
+                "Spotify",
+                alb,
+                art,
+                feed_matches,
+                ctx,
+            );
         }
         if play_req.is_some() || play_next_req.is_some() || add_queue_req.is_some() {
             let vis_tracks: Vec<Track> =
@@ -14861,9 +15356,14 @@ impl VoidHiFiApp {
         let mut play_req: Option<PathBuf> = None;
         let mut play_next_req: Option<PathBuf> = None;
         let mut add_queue_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut save_track_req: Option<(Option<String>, PathBuf)> = None;
+        let mut save_album_req: Option<(Option<String>, String, String)> = None;
         let mut open_browser_id: Option<String> = None;
         let mut load_more_clicked = false;
         let mut thumbs_to_request: Vec<Track> = Vec::new();
+        let playlists_snap = self.config.playlists.clone();
+        let favs_snap = self.config.favorites.clone();
 
         let scroll_out = ScrollArea::vertical()
             .id_salt("sp_tiles_scroll")
@@ -15111,6 +15611,19 @@ impl VoidHiFiApp {
                                     add_queue_req = Some(vpath.clone());
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                draw_stream_save_menu_items(
+                                    ui,
+                                    tr,
+                                    favs_snap.contains(&vpath),
+                                    &playlists_snap,
+                                    &vpath,
+                                    &item.album,
+                                    &item.artist,
+                                    &mut fav_req,
+                                    &mut save_track_req,
+                                    &mut save_album_req,
+                                );
                                 if !item.id.starts_with("it_") {
                                     ui.separator();
                                     if ui.button(tr.stream_spotify_ctx_open_browser).clicked() {
@@ -15141,6 +15654,36 @@ impl VoidHiFiApp {
 
         if let Some(id) = open_browser_id {
             updater::open_external_url(&format!("https://open.spotify.com/track/{id}"));
+        }
+        if let Some(p) = fav_req {
+            self.toggle_favorite_path(&p);
+        }
+        if let Some((pl_opt, p)) = save_track_req {
+            if let Some(sp) = self.spotify_tracks.iter().find(|s| s.virtual_path() == p).cloned() {
+                self.save_stream_tracks_to_playlist(
+                    pl_opt,
+                    vec![(sp.to_track(), sp.cover_url)],
+                    tr.toast_added_to_playlist,
+                    ctx,
+                );
+            }
+        }
+        if let Some((pl_opt, alb, art)) = save_album_req {
+            let feed_matches: Vec<(Track, Option<String>)> = self
+                .spotify_tracks
+                .iter()
+                .filter(|s| s.album.trim().eq_ignore_ascii_case(alb.trim()))
+                .map(|s| (s.to_track(), s.cover_url.clone()))
+                .collect();
+            self.save_stream_album_to_playlist(
+                pl_opt,
+                "spotify://",
+                "Spotify",
+                alb,
+                art,
+                feed_matches,
+                ctx,
+            );
         }
         if play_req.is_some() || play_next_req.is_some() || add_queue_req.is_some() {
             let vis_tracks: Vec<Track> =
@@ -15429,6 +15972,55 @@ impl VoidHiFiApp {
                 }
 
                 if track_count > 0 {
+                    let save_all_resp = soft_icon_button_accent(
+                        ui,
+                        ("prov_save_all", provider.prefix()),
+                        Icon::FolderPlus,
+                        28.0,
+                        13.5,
+                        false,
+                        false,
+                        accent,
+                        bloom,
+                    )
+                    .on_hover_text(tr.ctx_save_all_to_playlist);
+                    let save_all_popup_id =
+                        ui.make_persistent_id(("prov_save_all_popup", provider.prefix()));
+                    if save_all_resp.clicked() {
+                        emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                        ui.memory_mut(|m| m.toggle_popup(save_all_popup_id));
+                    }
+                    let mut save_all_pick: Option<Option<String>> = None;
+                    egui::popup::popup_below_widget(
+                        ui,
+                        save_all_popup_id,
+                        &save_all_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(175.0);
+                            draw_playlist_picker_submenu(
+                                ui,
+                                &self.config.playlists,
+                                tr.ctx_new_playlist_with_track,
+                                &mut save_all_pick,
+                            );
+                        },
+                    );
+                    if let Some(pl_opt) = save_all_pick {
+                        let items: Vec<(Track, Option<String>)> = self
+                            .provider_state_ref(provider)
+                            .tracks
+                            .iter()
+                            .map(|pt| (pt.to_track(), pt.cover_url.clone()))
+                            .collect();
+                        self.save_stream_tracks_to_playlist(
+                            pl_opt,
+                            items,
+                            tr.toast_tracks_saved,
+                            ctx,
+                        );
+                    }
+
                     if soft_icon_button_accent(
                         ui,
                         ("prov_shuf", provider.prefix()),
@@ -15813,9 +16405,14 @@ impl VoidHiFiApp {
         let mut play_req: Option<PathBuf> = None;
         let mut play_next_req: Option<PathBuf> = None;
         let mut add_queue_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut save_track_req: Option<(Option<String>, PathBuf)> = None;
+        let mut save_album_req: Option<(Option<String>, String, String)> = None;
         let mut open_web_url: Option<String> = None;
         let mut load_more_clicked = false;
         let mut thumbs_to_request: Vec<Track> = Vec::new();
+        let playlists_snap = self.config.playlists.clone();
+        let favs_snap = self.config.favorites.clone();
 
         let scroll_out = ScrollArea::vertical()
             .id_salt(("prov_rows", provider.prefix(), dense_single_line))
@@ -16070,6 +16667,19 @@ impl VoidHiFiApp {
                             add_queue_req = Some(vpath.clone());
                             ui.close_menu();
                         }
+                        ui.separator();
+                        draw_stream_save_menu_items(
+                            ui,
+                            tr,
+                            favs_snap.contains(&vpath),
+                            &playlists_snap,
+                            &vpath,
+                            &item.album,
+                            &item.artist,
+                            &mut fav_req,
+                            &mut save_track_req,
+                            &mut save_album_req,
+                        );
                         if let Some(ref u) = web_u {
                             ui.separator();
                             if ui.button(tr.stream_ctx_open_web).clicked() {
@@ -16127,7 +16737,21 @@ impl VoidHiFiApp {
                                 add_queue_req = Some(vpath.clone());
                                 ui.memory_mut(|m| m.close_popup());
                             }
+                            ui.separator();
+                            draw_stream_save_menu_items(
+                                ui,
+                                tr,
+                                favs_snap.contains(&vpath),
+                                &playlists_snap,
+                                &vpath,
+                                &item.album,
+                                &item.artist,
+                                &mut fav_req,
+                                &mut save_track_req,
+                                &mut save_album_req,
+                            );
                             if let Some(ref u) = web_u {
+                                ui.separator();
                                 if ui.button(tr.stream_ctx_open_web).clicked() {
                                     open_web_url = Some(u.clone());
                                     ui.memory_mut(|m| m.close_popup());
@@ -16155,6 +16779,43 @@ impl VoidHiFiApp {
 
         if let Some(u) = open_web_url {
             updater::open_external_url(&u);
+        }
+        if let Some(p) = fav_req {
+            self.toggle_favorite_path(&p);
+        }
+        if let Some((pl_opt, p)) = save_track_req {
+            if let Some(pt) = self
+                .provider_state_ref(provider)
+                .tracks
+                .iter()
+                .find(|t| t.virtual_path() == p)
+                .cloned()
+            {
+                self.save_stream_tracks_to_playlist(
+                    pl_opt,
+                    vec![(pt.to_track(), pt.cover_url)],
+                    tr.toast_added_to_playlist,
+                    ctx,
+                );
+            }
+        }
+        if let Some((pl_opt, alb, art)) = save_album_req {
+            let feed_matches: Vec<(Track, Option<String>)> = self
+                .provider_state_ref(provider)
+                .tracks
+                .iter()
+                .filter(|t| t.album.trim().eq_ignore_ascii_case(alb.trim()))
+                .map(|t| (t.to_track(), t.cover_url.clone()))
+                .collect();
+            self.save_stream_album_to_playlist(
+                pl_opt,
+                provider.prefix(),
+                provider.display_name(),
+                alb,
+                art,
+                feed_matches,
+                ctx,
+            );
         }
         if play_req.is_some() || play_next_req.is_some() || add_queue_req.is_some() {
             let vis_tracks: Vec<Track> = self
@@ -16213,9 +16874,14 @@ impl VoidHiFiApp {
         let mut play_req: Option<PathBuf> = None;
         let mut play_next_req: Option<PathBuf> = None;
         let mut add_queue_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut save_track_req: Option<(Option<String>, PathBuf)> = None;
+        let mut save_album_req: Option<(Option<String>, String, String)> = None;
         let mut open_web_url: Option<String> = None;
         let mut load_more_clicked = false;
         let mut thumbs_to_request: Vec<Track> = Vec::new();
+        let playlists_snap = self.config.playlists.clone();
+        let favs_snap = self.config.favorites.clone();
 
         let scroll_out = ScrollArea::vertical()
             .id_salt(("prov_tiles", provider.prefix()))
@@ -16465,6 +17131,19 @@ impl VoidHiFiApp {
                                     add_queue_req = Some(vpath.clone());
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                draw_stream_save_menu_items(
+                                    ui,
+                                    tr,
+                                    favs_snap.contains(&vpath),
+                                    &playlists_snap,
+                                    &vpath,
+                                    &item.album,
+                                    &item.artist,
+                                    &mut fav_req,
+                                    &mut save_track_req,
+                                    &mut save_album_req,
+                                );
                                 if let Some(ref u) = web_u {
                                     ui.separator();
                                     if ui.button(tr.stream_ctx_open_web).clicked() {
@@ -16495,6 +17174,43 @@ impl VoidHiFiApp {
 
         if let Some(u) = open_web_url {
             updater::open_external_url(&u);
+        }
+        if let Some(p) = fav_req {
+            self.toggle_favorite_path(&p);
+        }
+        if let Some((pl_opt, p)) = save_track_req {
+            if let Some(pt) = self
+                .provider_state_ref(provider)
+                .tracks
+                .iter()
+                .find(|t| t.virtual_path() == p)
+                .cloned()
+            {
+                self.save_stream_tracks_to_playlist(
+                    pl_opt,
+                    vec![(pt.to_track(), pt.cover_url)],
+                    tr.toast_added_to_playlist,
+                    ctx,
+                );
+            }
+        }
+        if let Some((pl_opt, alb, art)) = save_album_req {
+            let feed_matches: Vec<(Track, Option<String>)> = self
+                .provider_state_ref(provider)
+                .tracks
+                .iter()
+                .filter(|t| t.album.trim().eq_ignore_ascii_case(alb.trim()))
+                .map(|t| (t.to_track(), t.cover_url.clone()))
+                .collect();
+            self.save_stream_album_to_playlist(
+                pl_opt,
+                provider.prefix(),
+                provider.display_name(),
+                alb,
+                art,
+                feed_matches,
+                ctx,
+            );
         }
         if play_req.is_some() || play_next_req.is_some() || add_queue_req.is_some() {
             let vis_tracks: Vec<Track> = self
@@ -18105,8 +18821,7 @@ impl VoidHiFiApp {
                     )
                     .clicked()
                     {
-                        self.config.toggle_favorite(&track.path);
-                        self.cached_visible_key = 0;
+                        self.toggle_favorite_path(&track.path);
                     }
                 }
 
@@ -19543,6 +20258,75 @@ fn paint_splitter_highlight(
         );
     }
     paint_compartment_grip(painter, rect.center(), horizontal, true, accent);
+}
+
+fn draw_playlist_picker_submenu(
+    ui: &mut Ui,
+    playlists: &[crate::models::Playlist],
+    new_label: &str,
+    out_target: &mut Option<Option<String>>,
+) {
+    for pl in playlists {
+        if ui.button(&pl.name).clicked() {
+            *out_target = Some(Some(pl.id.clone()));
+            ui.close_menu();
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+    if !playlists.is_empty() {
+        ui.separator();
+    }
+    if ui.button(new_label).clicked() {
+        *out_target = Some(None);
+        ui.close_menu();
+        ui.memory_mut(|m| m.close_popup());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stream_save_menu_items(
+    ui: &mut Ui,
+    tr: &crate::i18n::Tr,
+    is_fav: bool,
+    playlists: &[crate::models::Playlist],
+    vpath: &PathBuf,
+    album: &str,
+    artist: &str,
+    fav_req: &mut Option<PathBuf>,
+    save_track_req: &mut Option<(Option<String>, PathBuf)>,
+    save_album_req: &mut Option<(Option<String>, String, String)>,
+) {
+    let fav_lbl = if is_fav {
+        tr.ctx_fav_remove
+    } else {
+        tr.ctx_fav_add
+    };
+    if ui.button(fav_lbl).clicked() {
+        *fav_req = Some(vpath.clone());
+        ui.close_menu();
+        ui.memory_mut(|m| m.close_popup());
+    }
+    ui.menu_button(tr.ctx_add_to_playlist, |ui| {
+        let mut pick: Option<Option<String>> = None;
+        draw_playlist_picker_submenu(ui, playlists, tr.ctx_new_playlist_with_track, &mut pick);
+        if let Some(pl_opt) = pick {
+            *save_track_req = Some((pl_opt, vpath.clone()));
+        }
+    });
+    if !album.trim().is_empty() {
+        ui.menu_button(tr.ctx_save_album_to_playlist, |ui| {
+            let mut pick: Option<Option<String>> = None;
+            draw_playlist_picker_submenu(
+                ui,
+                playlists,
+                tr.ctx_new_playlist_with_track,
+                &mut pick,
+            );
+            if let Some(pl_opt) = pick {
+                *save_album_req = Some((pl_opt, album.to_string(), artist.to_string()));
+            }
+        });
+    }
 }
 
 fn paint_inline_tag_rtl(
