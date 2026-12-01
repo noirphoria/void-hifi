@@ -25,7 +25,7 @@ jobs:
             artifact_name: release-windows-x64
           - os: ubuntu-latest
             artifact_name: release-linux-x64
-          - os: macos-latest
+          - os: macos-15-intel
             artifact_name: release-macos
 
     runs-on: ${{ matrix.os }}
