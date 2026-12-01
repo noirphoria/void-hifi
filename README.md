@@ -1,15 +1,43 @@
-# ✦ VOID — Minimalist Hi-Fi Lossless Audio & Streaming Player in Rust
+<p align="center">
+  <img src="assets/void_logo_512.png" width="88" alt="VOID Logo" />
+</p>
+
+<h1 align="center">✦ VOID — Hi-Fi Lossless Audio & Streaming Player</h1>
 
 <p align="center">
+  <a href="https://github.com/noirphoria/void-hifi/releases/latest"><img src="https://img.shields.io/github/v/release/noirphoria/void-hifi?style=flat-square&color=white&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/noirphoria/void-hifi/stargazers"><img src="https://img.shields.io/github/stars/noirphoria/void-hifi?style=flat-square&color=ffd43b" alt="GitHub Stars" /></a>
+  <a href="https://github.com/noirphoria/void-hifi/releases"><img src="https://img.shields.io/github/downloads/noirphoria/void-hifi/total?style=flat-square&color=51cf66" alt="Downloads" /></a>
+  <a href="https://github.com/noirphoria/void-hifi/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/noirphoria/void-hifi/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Language-100%25_Rust-white?style=flat-square&logo=rust&logoColor=black" alt="100% Rust" />
-  <img src="https://img.shields.io/badge/Audio-FLAC_%7C_WAV_%7C_ALAC_%7C_Hi--Res-222228?style=flat-square" alt="Lossless Audio" />
-  <img src="https://img.shields.io/badge/Streaming-YouTube_Music_%7C_Spotify_%7C_Yandex_%7C_Tidal_%7C_Qobuz-1DB954?style=flat-square" alt="Multi-Platform Streaming" />
-  <img src="https://img.shields.io/badge/Shader-OpenGL_3.3_Diffuse_Fluid-4c2a85?style=flat-square" alt="GLSL Shader" />
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-0078D6?style=flat-square" alt="Windows Linux macOS" />
   <img src="https://img.shields.io/badge/License-MIT-success?style=flat-square" alt="MIT License" />
 </p>
 
+<p align="center">
+  <strong><a href="https://github.com/noirphoria/void-hifi/releases/latest">⬇ Download VOID v1.2.0 (Windows · Linux · macOS)</a></strong>
+  &nbsp;•&nbsp;
+  <a href="#-whats-new-in-v120">What's New</a>
+  &nbsp;•&nbsp;
+  <a href="#-why-void">Why VOID?</a>
+  &nbsp;•&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
 **VOID** is a lightweight, frameless **Hi-Fi Lossless desktop audio & streaming player** written in **100% pure Rust**. It combines gap-free local lossless playback and **multi-platform streaming (YouTube Music, Spotify, Yandex Music, Tidal, Qobuz)** with a 10-band Biquad DSP equalizer, acoustic headphone/speaker spatial profiles, upgraded **SpicyLyrics** syllable karaoke + `.LRC` / `.TTML` support, a full-resolution OpenGL `GLSL 330` **Diffuse** liquid cover-art shader, **always-on Discord Rich Presence**, **Listening Statistics**, **Ultra Performance & Adaptive FPS**, **Windows / Linux / macOS** support, and built-in privacy-safe **Error Logging & Diagnostics** — all packed into a fast standalone binary with near-zero CPU usage when minimized.
+
+---
+
+## ⚡ Why VOID?
+
+| | **VOID (Pure Rust)** | **Typical Electron / Web Players** |
+| :--- | :--- | :--- |
+| **Binary / Footprint** | **~10 MB** standalone executable | 250–500+ MB Chromium bundle |
+| **Idle / Minimized CPU** | **~0.0% UI CPU** + Adaptive FPS & Ultra Perf mode | Constant background renderer overhead |
+| **Audio & DSP** | Native `Symphonia` / `cpal` + **10-band Biquad EQ** + Crossfeed/Wide Stage | WebAudio resampling |
+| **Sources** | **Local Lossless** (`FLAC/ALAC/WAV`) + **5 Streaming Services** in one hub | Local-only or single-platform |
+| **Visuals & Lyrics** | Native **OpenGL 3.3 Diffuse** shader + **SpicyLyrics** syllable karaoke | Static CSS or external plugins |
+| **Privacy** | Local-first, opt-out redacted error logs only | Heavy tracking & telemetry |
 
 ---
 
@@ -184,8 +212,10 @@ src/
 ## 💬 Feedback & Discussions
 
 Have feature ideas, audio/UI feedback, or want to share your custom layout setups?
+- Star the repo if you enjoy VOID — it helps more Rust & Hi-Fi enthusiasts discover the project!
 - Join [**GitHub Discussions**](https://github.com/noirphoria/void-hifi/discussions) to leave comments, suggestions, and general feedback.
-- Open an [**Issue**](https://github.com/noirphoria/void-hifi/issues) to report bugs.
+- Open an [**Issue**](https://github.com/noirphoria/void-hifi/issues/new/choose) to report bugs or request features.
+- Read the full version history in [**CHANGELOG.md**](CHANGELOG.md).
 
 ---
 
