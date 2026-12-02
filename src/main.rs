@@ -44,6 +44,20 @@ fn main() -> eframe::Result<()> {
         height: 64,
     });
 
+    #[cfg(target_os = "macos")]
+    let viewport = ViewportBuilder::default()
+        .with_title("VOID")
+        .with_icon(app_icon)
+        .with_decorations(true)
+        .with_transparent(false)
+        .with_fullsize_content_view(true)
+        .with_title_shown(false)
+        .with_titlebar_shown(false)
+        .with_titlebar_buttons_shown(true)
+        .with_inner_size([1120.0, 700.0])
+        .with_min_inner_size([310.0, 330.0]);
+
+    #[cfg(not(target_os = "macos"))]
     let viewport = ViewportBuilder::default()
         .with_title("VOID")
         .with_icon(app_icon)

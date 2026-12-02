@@ -5,7 +5,7 @@
 
 use egui::Context;
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 #[cfg(not(target_os = "windows"))]
 use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(target_os = "windows")]
@@ -23,9 +23,33 @@ pub enum TaskbarAction {
     Play = 5,
     Pause = 6,
     Stop = 7,
+    ShowWindow = 8,
+    QuitApp = 9,
 }
 
 static PENDING_TASKBAR_ACTION: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "windows")]
+static GLOBAL_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
+#[cfg(target_os = "windows")]
+static FORCE_QUIT_FROM_TRAY: AtomicBool = AtomicBool::new(false);
+
+pub fn is_tray_quit_requested() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        FORCE_QUIT_FROM_TRAY.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn set_global_hotkeys_enabled(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    GLOBAL_HOTKEYS_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
+}
 #[cfg(target_os = "windows")]
 static TASKBAR_BUTTON_CREATED_SIG: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
@@ -34,6 +58,27 @@ static LAST_MEDIA_KEY_MS: AtomicU64 = AtomicU64::new(0);
 static WAKE_EGUI_CTX: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static MEDIA_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static HIDDEN_IN_TRAY: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static TRAY_NEEDS_FLUSH: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static AUDIO_IS_PLAYING_HINT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+const TRAY_BG_TIMER_ID: usize = 0x5601;
+
+pub fn is_hidden_in_tray_global() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        HIDDEN_IN_TRAY.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn now_epoch_ms() -> u64 {
@@ -56,6 +101,20 @@ pub fn dispatch_external_action(action: TaskbarAction, is_media_key: bool) {
         LAST_MEDIA_KEY_MS.store(now, Ordering::Relaxed);
     }
     PENDING_TASKBAR_ACTION.store(action as u8, Ordering::Release);
+    if HIDDEN_IN_TRAY.load(Ordering::Acquire) {
+        let raw = MAIN_HWND_RAW.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void),
+                    windows::Win32::UI::WindowsAndMessaging::WM_PAINT,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+        return;
+    }
     if let Some(m) = WAKE_EGUI_CTX.get() {
         if let Ok(guard) = m.lock() {
             if let Some(ref ctx) = *guard {
@@ -74,6 +133,8 @@ pub fn take_taskbar_action() -> Option<TaskbarAction> {
         5 => Some(TaskbarAction::Play),
         6 => Some(TaskbarAction::Pause),
         7 => Some(TaskbarAction::Stop),
+        8 => Some(TaskbarAction::ShowWindow),
+        9 => Some(TaskbarAction::QuitApp),
         _ => None,
     }
 }
@@ -89,10 +150,14 @@ mod win_impl {
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
         SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
     };
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, HDC,
+        BeginPaint, BitBlt, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        CreateRoundRectRgn, DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect,
+        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -103,24 +168,615 @@ mod win_impl {
         ILC_MASK,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
-        VK_MEDIA_STOP,
+        GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+        VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
+        VK_MENU, VK_RIGHT, VK_SPACE,
     };
     use windows::Win32::UI::Shell::{
-        DefSubclassProc, ITaskbarList3, SetWindowSubclass, TaskbarList, THBF_DISABLED,
+        DefSubclassProc, ITaskbarList3, SetWindowSubclass, Shell_NotifyIconW, TaskbarList,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, THBF_DISABLED,
         THBF_ENABLED, THB_BITMAP, THB_FLAGS, THB_TOOLTIP, THBN_CLICKED, THUMBBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible,
-        RegisterWindowMessageW, SendMessageW, SetWindowLongPtrW, GWL_STYLE, HICON, ICONINFO,
-        ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SM_CYSMICON, WM_APPCOMMAND, WM_COMMAND,
-        WM_SETICON, WS_MINIMIZEBOX, WS_SYSMENU,
+        CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+        GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer,
+        LoadCursorW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, GWL_STYLE, HCURSOR, HICON,
+        HMENU, ICONINFO, ICON_BIG, ICON_SMALL, IDC_HAND, SM_CXFULLSCREEN, SM_CXICON, SM_CXSMICON,
+        SM_CYFULLSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_APP,
+        WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON,
+        WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     };
 
     const BTN_FAV: u32 = 1001;
     const BTN_PREV: u32 = 1002;
     const BTN_PLAY: u32 = 1003;
     const BTN_NEXT: u32 = 1004;
+
+    const WM_TRAYICON: u32 = WM_APP + 42;
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const TRAY_UID: u32 = 0x564F;
+
+    #[derive(Clone, Default)]
+    struct TrayUiState {
+        main_hwnd: isize,
+        popup_hwnd: isize,
+        has_track: bool,
+        is_playing: bool,
+        is_ru: bool,
+        title: String,
+        artist: String,
+        hover_item: i32,
+    }
+
+    static TRAY_UI_STATE: OnceLock<Mutex<TrayUiState>> = OnceLock::new();
+    static TRAY_POPUP_CLASS_REG: AtomicBool = AtomicBool::new(false);
+
+    const TRAY_POPUP_W: i32 = 196;
+    const TRAY_POPUP_H: i32 = 146;
+    const ITEM_PREV: i32 = 1;
+    const ITEM_PLAY: i32 = 2;
+    const ITEM_NEXT: i32 = 3;
+    const ITEM_OPEN: i32 = 4;
+    const ITEM_EXIT: i32 = 5;
+
+    fn tray_item_rect(id: i32) -> (i32, i32, i32, i32) {
+        match id {
+            ITEM_PREV => (10, 44, 64, 72),
+            ITEM_PLAY => (70, 44, 126, 72),
+            ITEM_NEXT => (132, 44, 186, 72),
+            ITEM_OPEN => (10, 82, 186, 108),
+            ITEM_EXIT => (10, 112, 186, 138),
+            _ => (0, 0, 0, 0),
+        }
+    }
+
+    fn hit_test_tray_item(x: i32, y: i32) -> i32 {
+        for id in [ITEM_PREV, ITEM_PLAY, ITEM_NEXT, ITEM_OPEN, ITEM_EXIT] {
+            let (l, t, r, b) = tray_item_rect(id);
+            if x >= l && x <= r && y >= t && y <= b {
+                return id;
+            }
+        }
+        -1
+    }
+
+    fn fill_rounded_rect_bgra(
+        pixels: &mut [u8],
+        buf_w: i32,
+        buf_h: i32,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        radius: f32,
+        fill_rgba: [u8; 4],
+        border_rgba: Option<[u8; 4]>,
+    ) {
+        let lf = l as f32;
+        let tf = t as f32;
+        let rf = r as f32;
+        let bf = b as f32;
+        let cx = (lf + rf) * 0.5;
+        let cy = (tf + bf) * 0.5;
+        let hw = ((rf - lf) * 0.5).max(1.0);
+        let hh = ((bf - tf) * 0.5).max(1.0);
+        let rad = radius.min(hw).min(hh);
+        let x0 = l.max(0);
+        let y0 = t.max(0);
+        let x1 = r.min(buf_w);
+        let y1 = b.min(buf_h);
+
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let qx = (px as f32 + 0.5 - cx).abs() - (hw - rad);
+                let qy = (py as f32 + 0.5 - cy).abs() - (hh - rad);
+                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let mut col = fill_rgba;
+                if let Some(bc) = border_rgba {
+                    if dist > -1.15 && dist < 0.35 {
+                        let bt = ((dist + 1.15) / 1.15).clamp(0.0, 1.0);
+                        for c in 0..3 {
+                            col[c] = (col[c] as f32 * (1.0 - bt) + bc[c] as f32 * bt) as u8;
+                        }
+                    }
+                }
+                let idx = ((py * buf_w + px) * 4) as usize;
+                let a = (col[3] as f32 / 255.0) * cov;
+                let inv = 1.0 - a;
+                // BGRA memory order in Win32 32-bit DIB
+                pixels[idx] = (pixels[idx] as f32 * inv + col[2] as f32 * a) as u8;
+                pixels[idx + 1] = (pixels[idx + 1] as f32 * inv + col[1] as f32 * a) as u8;
+                pixels[idx + 2] = (pixels[idx + 2] as f32 * inv + col[0] as f32 * a) as u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+    }
+
+    fn draw_glyph_bgra(
+        pixels: &mut [u8],
+        buf_w: i32,
+        buf_h: i32,
+        glyph: ThumbGlyph,
+        cx: i32,
+        cy: i32,
+        sz: i32,
+        rgb: [u8; 3],
+    ) {
+        let x0 = (cx - sz / 2).max(0);
+        let y0 = (cy - sz / 2).max(0);
+        let x1 = (x0 + sz).min(buf_w);
+        let y1 = (y0 + sz).min(buf_h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let mut cov = 0.0_f32;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let nx = ((px - x0) as f32 + (sx as f32 + 0.5) * 0.25) / (sz as f32) * 2.0
+                            - 1.0;
+                        let ny = ((py - y0) as f32 + (sy as f32 + 0.5) * 0.25) / (sz as f32) * 2.0
+                            - 1.0;
+                        if sample_glyph(glyph, nx, ny) {
+                            cov += 1.0 / 16.0;
+                        }
+                    }
+                }
+                if cov > 0.01 {
+                    let idx = ((py * buf_w + px) * 4) as usize;
+                    let inv = 1.0 - cov;
+                    pixels[idx] = (pixels[idx] as f32 * inv + rgb[2] as f32 * cov) as u8;
+                    pixels[idx + 1] = (pixels[idx + 1] as f32 * inv + rgb[1] as f32 * cov) as u8;
+                    pixels[idx + 2] = (pixels[idx + 2] as f32 * inv + rgb[0] as f32 * cov) as u8;
+                }
+            }
+        }
+    }
+
+    unsafe fn paint_custom_tray_popup(hwnd: HWND, hdc: HDC) {
+        let state = TRAY_UI_STATE
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: TRAY_POPUP_W,
+                biHeight: -TRAY_POPUP_H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: (TRAY_POPUP_W * TRAY_POPUP_H * 4) as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let Ok(hbm) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+            return;
+        };
+        if hbm.is_invalid() || bits_ptr.is_null() {
+            return;
+        }
+        let pixels =
+            std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (TRAY_POPUP_W * TRAY_POPUP_H * 4) as usize);
+
+        // Dark cosmic glass background (#0F1119)
+        for px in pixels.chunks_exact_mut(4) {
+            px[0] = 25; // B
+            px[1] = 17; // G
+            px[2] = 15; // R
+            px[3] = 255;
+        }
+        fill_rounded_rect_bgra(
+            pixels,
+            TRAY_POPUP_W,
+            TRAY_POPUP_H,
+            0,
+            0,
+            TRAY_POPUP_W,
+            TRAY_POPUP_H,
+            11.0,
+            [15, 17, 25, 255],
+            Some([46, 50, 72, 255]),
+        );
+
+        // Status indicator dot in compact header
+        let dot_col = if state.has_track && state.is_playing {
+            [76, 224, 179, 255]
+        } else {
+            [110, 114, 133, 255]
+        };
+        fill_rounded_rect_bgra(pixels, TRAY_POPUP_W, TRAY_POPUP_H, 12, 16, 18, 22, 3.0, dot_col, None);
+
+        // Subtle 1px dividers
+        for y in [37, 77] {
+            for px in 10..(TRAY_POPUP_W - 10) {
+                let idx = ((y * TRAY_POPUP_W + px) * 4) as usize;
+                pixels[idx] = 53;
+                pixels[idx + 1] = 38;
+                pixels[idx + 2] = 35;
+            }
+        }
+
+        // Transport pills
+        for (id, glyph) in [
+            (ITEM_PREV, ThumbGlyph::Prev),
+            (
+                ITEM_PLAY,
+                if state.is_playing {
+                    ThumbGlyph::Pause
+                } else {
+                    ThumbGlyph::Play
+                },
+            ),
+            (ITEM_NEXT, ThumbGlyph::Next),
+        ] {
+            let (l, t, r, b) = tray_item_rect(id);
+            let hov = state.hover_item == id;
+            let fill = if id == ITEM_PLAY {
+                if hov {
+                    [52, 60, 88, 255]
+                } else {
+                    [38, 43, 64, 255]
+                }
+            } else if hov {
+                [42, 47, 68, 255]
+            } else {
+                [25, 28, 40, 255]
+            };
+            let border = if hov {
+                [92, 108, 152, 255]
+            } else {
+                [44, 48, 66, 255]
+            };
+            fill_rounded_rect_bgra(pixels, TRAY_POPUP_W, TRAY_POPUP_H, l, t, r, b, 8.0, fill, Some(border));
+            draw_glyph_bgra(
+                pixels,
+                TRAY_POPUP_W,
+                TRAY_POPUP_H,
+                glyph,
+                (l + r) / 2,
+                (t + b) / 2,
+                12,
+                if hov || id == ITEM_PLAY {
+                    [245, 247, 255]
+                } else {
+                    [200, 205, 220]
+                },
+            );
+        }
+
+        // Open VOID & Exit action pills
+        for id in [ITEM_OPEN, ITEM_EXIT] {
+            let (l, t, r, b) = tray_item_rect(id);
+            let hov = state.hover_item == id;
+            let (fill, border) = if id == ITEM_EXIT {
+                if hov {
+                    ([64, 26, 34, 255], [148, 54, 68, 255])
+                } else {
+                    ([26, 20, 26, 255], [54, 34, 42, 255])
+                }
+            } else if hov {
+                ([38, 43, 64, 255], [84, 96, 134, 255])
+            } else {
+                ([24, 27, 38, 255], [40, 44, 60, 255])
+            };
+            fill_rounded_rect_bgra(pixels, TRAY_POPUP_W, TRAY_POPUP_H, l, t, r, b, 8.0, fill, Some(border));
+        }
+
+        let mem_dc = CreateCompatibleDC(hdc);
+        let old_bm = SelectObject(mem_dc, hbm);
+        let _ = SetBkMode(mem_dc, TRANSPARENT);
+
+        let f_bold = CreateFontW(
+            -12,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            PROOF_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        );
+        let f_reg = CreateFontW(
+            -11,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            PROOF_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        );
+
+        let header_txt = if state.has_track && !state.title.trim().is_empty() {
+            if state.artist.trim().is_empty() {
+                state.title.clone()
+            } else {
+                format!("{} — {}", state.title.trim(), state.artist.trim())
+            }
+        } else {
+            "VOID Hi-Fi".to_string()
+        };
+
+        let old_font = SelectObject(mem_dc, f_bold);
+        let _ = SetTextColor(mem_dc, COLORREF(0x00F4F6FA));
+        let mut r_title = RECT {
+            left: 24,
+            top: 8,
+            right: TRAY_POPUP_W - 10,
+            bottom: 30,
+        };
+        let mut w_title: Vec<u16> = header_txt.encode_utf16().collect();
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_title,
+            &mut r_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let open_lbl = if state.is_ru {
+            "Открыть VOID"
+        } else {
+            "Open VOID"
+        };
+        let (_, ot, _, ob) = tray_item_rect(ITEM_OPEN);
+        let _ = SetTextColor(
+            mem_dc,
+            COLORREF(if state.hover_item == ITEM_OPEN {
+                0x00FFFFFF
+            } else {
+                0x00E4E6EE
+            }),
+        );
+        let mut r_open = RECT {
+            left: 20,
+            top: ot,
+            right: TRAY_POPUP_W - 14,
+            bottom: ob,
+        };
+        let mut w_open: Vec<u16> = open_lbl.encode_utf16().collect();
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_open,
+            &mut r_open,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let exit_lbl = if state.is_ru { "Выход" } else { "Exit" };
+        let (_, et, _, eb) = tray_item_rect(ITEM_EXIT);
+        let _ = SetTextColor(
+            mem_dc,
+            COLORREF(if state.hover_item == ITEM_EXIT {
+                0x00887DFF
+            } else {
+                0x00908AD8
+            }),
+        );
+        let mut r_exit = RECT {
+            left: 20,
+            top: et,
+            right: TRAY_POPUP_W - 14,
+            bottom: eb,
+        };
+        let mut w_exit: Vec<u16> = exit_lbl.encode_utf16().collect();
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_exit,
+            &mut r_exit,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let _ = BitBlt(hdc, 0, 0, TRAY_POPUP_W, TRAY_POPUP_H, mem_dc, 0, 0, SRCCOPY);
+
+        SelectObject(mem_dc, old_font);
+        SelectObject(mem_dc, old_bm);
+        let _ = DeleteObject(f_bold);
+        let _ = DeleteObject(f_reg);
+        let _ = DeleteDC(mem_dc);
+        let _ = DeleteObject(hbm);
+        let _ = hwnd;
+    }
+
+    unsafe extern "system" fn tray_popup_wndproc(
+        hwnd: HWND,
+        u_msg: u32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        match u_msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_invalid() {
+                    paint_custom_tray_popup(hwnd, hdc);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let x = (l_param.0 & 0xFFFF) as i16 as i32;
+                let y = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
+                let hit = hit_test_tray_item(x, y);
+                let mut changed = false;
+                if let Some(m) = TRAY_UI_STATE.get() {
+                    if let Ok(mut g) = m.lock() {
+                        if g.hover_item != hit {
+                            g.hover_item = hit;
+                            changed = true;
+                        }
+                    }
+                }
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE_MSG => {
+                if let Some(m) = TRAY_UI_STATE.get() {
+                    if let Ok(mut g) = m.lock() {
+                        if g.hover_item != -1 {
+                            g.hover_item = -1;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let x = (l_param.0 & 0xFFFF) as i16 as i32;
+                let y = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
+                let hit = hit_test_tray_item(x, y);
+                let main_hwnd = TRAY_UI_STATE
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .map(|g| HWND(g.main_hwnd as *mut c_void))
+                    .unwrap_or_default();
+                match hit {
+                    ITEM_PREV => {
+                        dispatch_external_action(TaskbarAction::Prev, false);
+                    }
+                    ITEM_PLAY => {
+                        if let Some(m) = TRAY_UI_STATE.get() {
+                            if let Ok(mut g) = m.lock() {
+                                g.is_playing = !g.is_playing;
+                            }
+                        }
+                        dispatch_external_action(TaskbarAction::PlayPause, false);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    ITEM_NEXT => {
+                        dispatch_external_action(TaskbarAction::Next, false);
+                    }
+                    ITEM_OPEN => {
+                        let _ = DestroyWindow(hwnd);
+                        if !main_hwnd.is_invalid() {
+                            let _ = ShowWindow(main_hwnd, SW_SHOW);
+                            let _ = ShowWindow(main_hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(main_hwnd);
+                        }
+                        dispatch_external_action(TaskbarAction::ShowWindow, false);
+                    }
+                    ITEM_EXIT => {
+                        let _ = DestroyWindow(hwnd);
+                        FORCE_QUIT_FROM_TRAY.store(true, Ordering::SeqCst);
+                        if !main_hwnd.is_invalid() {
+                            let nid = NOTIFYICONDATAW {
+                                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                                hWnd: main_hwnd,
+                                uID: TRAY_UID,
+                                ..Default::default()
+                            };
+                            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                            dispatch_external_action(TaskbarAction::QuitApp, false);
+                            let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(350));
+                            std::process::exit(0);
+                        });
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if w_param.0 as u16 == VK_ESCAPE.0 {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, u_msg, w_param, l_param),
+        }
+    }
+
+    unsafe fn show_custom_tray_popup(main_hwnd: HWND) {
+        let cls_name = w!("VOID_TRAY_POPUP_CLS");
+        if !TRAY_POPUP_CLASS_REG.swap(true, Ordering::SeqCst) {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_popup_wndproc),
+                lpszClassName: cls_name,
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or(HCURSOR::default()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
+
+        let state_lock = TRAY_UI_STATE.get_or_init(|| Mutex::new(TrayUiState::default()));
+        if let Ok(mut g) = state_lock.lock() {
+            let prev = HWND(g.popup_hwnd as *mut c_void);
+            if !prev.is_invalid() && IsWindow(prev).as_bool() {
+                let _ = DestroyWindow(prev);
+            }
+            g.main_hwnd = main_hwnd.0 as isize;
+            g.hover_item = -1;
+        }
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let scr_w = GetSystemMetrics(SM_CXFULLSCREEN).max(640);
+        let scr_h = GetSystemMetrics(SM_CYFULLSCREEN).max(480);
+        let px = (pt.x - TRAY_POPUP_W / 2).clamp(8, (scr_w - TRAY_POPUP_W - 8).max(8));
+        let py = (pt.y - TRAY_POPUP_H - 12).clamp(8, (scr_h - TRAY_POPUP_H - 8).max(8));
+
+        if let Ok(popup) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls_name,
+            w!(""),
+            WS_POPUP,
+            px,
+            py,
+            TRAY_POPUP_W,
+            TRAY_POPUP_H,
+            None,
+            HMENU::default(),
+            None,
+            None,
+        ) {
+            if let Ok(mut g) = state_lock.lock() {
+                g.popup_hwnd = popup.0 as isize;
+            }
+            let rgn = CreateRoundRectRgn(0, 0, TRAY_POPUP_W + 1, TRAY_POPUP_H + 1, 20, 20);
+            if !rgn.is_invalid() {
+                let _ = SetWindowRgn(popup, rgn, true);
+            }
+            let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+            let _ = SetForegroundWindow(popup);
+            let _ = InvalidateRect(popup, None, false);
+        }
+    }
 
     // ImageList indices
     const IMG_SAVED: u32 = 0;
@@ -153,6 +809,37 @@ mod win_impl {
                     }
                 }
             }
+        } else if u_msg == WM_TRAYICON {
+            let ev = (l_param.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                HIDDEN_IN_TRAY.store(false, Ordering::Release);
+                TRAY_NEEDS_FLUSH.store(false, Ordering::Release);
+                unsafe {
+                    let _ = KillTimer(hwnd, TRAY_BG_TIMER_ID);
+                }
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                dispatch_external_action(TaskbarAction::ShowWindow, false);
+                return LRESULT(0);
+            } else if ev == WM_RBUTTONUP {
+                show_custom_tray_popup(hwnd);
+                return LRESULT(0);
+            }
+        } else if u_msg == WM_TIMER && w_param.0 == TRAY_BG_TIMER_ID {
+            if !IsWindowVisible(hwnd).as_bool() {
+                if TRAY_NEEDS_FLUSH.swap(false, Ordering::AcqRel) {
+                    let _ = SetTimer(hwnd, TRAY_BG_TIMER_ID, 1000, None);
+                    let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+                } else if PENDING_TASKBAR_ACTION.load(Ordering::Acquire) != 0
+                    || AUDIO_IS_PLAYING_HINT.load(Ordering::Relaxed)
+                {
+                    let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+                }
+            } else {
+                let _ = KillTimer(hwnd, TRAY_BG_TIMER_ID);
+            }
+            return LRESULT(0);
         } else if u_msg == WM_COMMAND {
             let notif_code = ((w_param.0 >> 16) & 0xFFFF) as u32;
             let btn_id = (w_param.0 & 0xFFFF) as u32;
@@ -205,6 +892,13 @@ mod win_impl {
                     (VK_MEDIA_PREV_TRACK.0 as i32, TaskbarAction::Prev),
                     (VK_MEDIA_STOP.0 as i32, TaskbarAction::Stop),
                 ];
+                let mut prev_combo = [false; 4];
+                let combos = [
+                    (VK_SPACE.0 as i32, TaskbarAction::PlayPause),
+                    (VK_RIGHT.0 as i32, TaskbarAction::Next),
+                    (VK_LEFT.0 as i32, TaskbarAction::Prev),
+                    (0x4C_i32, TaskbarAction::ToggleFavorite), // 'L'
+                ];
                 loop {
                     for (i, &(vk, act)) in keys.iter().enumerate() {
                         let is_down = unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
@@ -213,7 +907,23 @@ mod win_impl {
                         }
                         prev_down[i] = is_down;
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    if GLOBAL_HOTKEYS_ENABLED.load(Ordering::Relaxed) {
+                        let ctrl =
+                            unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                        let alt =
+                            unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+                        for (i, &(vk, act)) in combos.iter().enumerate() {
+                            let is_down =
+                                ctrl && alt && unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+                            if is_down && !prev_combo[i] {
+                                dispatch_external_action(act, true);
+                            }
+                            prev_combo[i] = is_down;
+                        }
+                    } else {
+                        prev_combo = [false; 4];
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             })
             .ok();
@@ -481,13 +1191,15 @@ mod win_impl {
 
     pub struct WinTaskbarInner {
         taskbar: ITaskbarList3,
-        hwnd: HWND,
+        pub(super) hwnd: HWND,
         himl: HIMAGELIST,
         smtc: Option<SystemMediaTransportControls>,
+        tray_added: bool,
         buttons_added: bool,
         last_retry: Instant,
         last_state: Option<(bool, bool, bool, bool)>,
         last_meta: Option<(String, String)>,
+        last_smtc_status: Option<MediaPlaybackStatus>,
     }
 
     // Only accessed on the main UI thread inside `eframe::App::update`.
@@ -501,6 +1213,7 @@ mod win_impl {
                 _ => return None,
             };
             let hwnd = HWND(raw_hwnd as *mut c_void);
+            MAIN_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
 
             let wake_slot = WAKE_EGUI_CTX.get_or_init(|| Mutex::new(None));
             if let Ok(mut g) = wake_slot.lock() {
@@ -564,15 +1277,34 @@ mod win_impl {
 
                 let smtc = init_smtc_for_hwnd(hwnd);
 
+                let mut tray_added = false;
+                if !sm_ic.is_invalid() {
+                    let mut nid = NOTIFYICONDATAW {
+                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: hwnd,
+                        uID: TRAY_UID,
+                        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                        uCallbackMessage: WM_TRAYICON,
+                        hIcon: sm_ic,
+                        ..Default::default()
+                    };
+                    let tip: Vec<u16> = "VOID Hi-Fi".encode_utf16().collect();
+                    let n = tip.len().min(nid.szTip.len().saturating_sub(1));
+                    nid.szTip[..n].copy_from_slice(&tip[..n]);
+                    tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                }
+
                 Some(Self {
                     taskbar,
                     hwnd,
                     himl,
                     smtc,
+                    tray_added,
                     buttons_added: false,
                     last_retry: Instant::now() - Duration::from_secs(2),
                     last_state: None,
                     last_meta: None,
+                    last_smtc_status: None,
                 })
             }
         }
@@ -586,6 +1318,21 @@ mod win_impl {
             title: &str,
             artist: &str,
         ) {
+            AUDIO_IS_PLAYING_HINT.store(is_playing, Ordering::Relaxed);
+            let state_lock = TRAY_UI_STATE.get_or_init(|| Mutex::new(TrayUiState::default()));
+            if let Ok(mut g) = state_lock.lock() {
+                g.main_hwnd = self.hwnd.0 as isize;
+                g.has_track = has_track;
+                g.is_playing = is_playing;
+                g.is_ru = is_ru;
+                if g.title != title {
+                    g.title = title.to_string();
+                }
+                if g.artist != artist {
+                    g.artist = artist.to_string();
+                }
+            }
+
             // Update Windows SMTC Flyout metadata & playback state!
             if let Some(ref smtc) = self.smtc {
                 let status = if !has_track {
@@ -595,7 +1342,10 @@ mod win_impl {
                 } else {
                     MediaPlaybackStatus::Paused
                 };
-                let _ = smtc.SetPlaybackStatus(status);
+                if self.last_smtc_status != Some(status) {
+                    self.last_smtc_status = Some(status);
+                    let _ = smtc.SetPlaybackStatus(status);
+                }
 
                 let meta_pair = (title.to_string(), artist.to_string());
                 if has_track && self.last_meta.as_ref() != Some(&meta_pair) {
@@ -729,6 +1479,15 @@ mod win_impl {
     impl Drop for WinTaskbarInner {
         fn drop(&mut self) {
             unsafe {
+                if self.tray_added {
+                    let nid = NOTIFYICONDATAW {
+                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: self.hwnd,
+                        uID: TRAY_UID,
+                        ..Default::default()
+                    };
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
                 if !self.himl.is_invalid() {
                     let _ = ImageList_Destroy(self.himl);
                 }
@@ -774,6 +1533,67 @@ impl TaskbarThumbToolbar {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (frame, ctx, has_track, is_playing, is_fav, is_ru, title, artist);
+        }
+    }
+
+    pub fn is_hidden_in_tray(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = self.inner {
+            return HIDDEN_IN_TRAY.load(Ordering::Acquire)
+                || unsafe {
+                    !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(tb.hwnd).as_bool()
+                };
+        }
+        false
+    }
+
+    pub fn hide_to_tray(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = self.inner {
+            HIDDEN_IN_TRAY.store(true, Ordering::Release);
+            TRAY_NEEDS_FLUSH.store(true, Ordering::Release);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    tb.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    tb.hwnd,
+                    TRAY_BG_TIMER_ID,
+                    250,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn show_from_tray(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(ref tb) = self.inner {
+            HIDDEN_IN_TRAY.store(false, Ordering::Release);
+            TRAY_NEEDS_FLUSH.store(false, Ordering::Release);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    tb.hwnd,
+                    TRAY_BG_TIMER_ID,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    tb.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    tb.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(tb.hwnd);
+            }
+            if let Some(m) = WAKE_EGUI_CTX.get() {
+                if let Ok(guard) = m.lock() {
+                    if let Some(ref ctx) = *guard {
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
     }
 }

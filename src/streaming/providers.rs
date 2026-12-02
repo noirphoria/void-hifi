@@ -1,7 +1,5 @@
 use crate::models::{CenterMode, SidebarTabId, Track};
-use crate::streaming::ytmusic::{
-    self, get_cached_stream_url, put_cached_stream_url, YtMusicAuthMode,
-};
+use crate::streaming::ytmusic::{get_cached_stream_url, put_cached_stream_url, YtMusicAuthMode};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +7,22 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PROVIDER_PAGE_SIZE: usize = 50;
+pub const YANDEX_OAUTH_URL: &str =
+    "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+pub const TIDAL_DASHBOARD_URL: &str = "https://developer.tidal.com/dashboard";
+
+fn clean_auth_token(raw: &str) -> &str {
+    let mut t = raw.trim();
+    if let Some((_, after)) = t.split_once("access_token=") {
+        t = after.split(['&', '#']).next().unwrap_or(after).trim();
+    }
+    t.strip_prefix("Bearer ")
+        .or_else(|| t.strip_prefix("bearer "))
+        .or_else(|| t.strip_prefix("OAuth "))
+        .or_else(|| t.strip_prefix("oauth "))
+        .unwrap_or(t)
+        .trim()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamProvider {
@@ -171,6 +185,7 @@ impl YandexMusicConfig {
 #[serde(default)]
 pub struct TidalConfig {
     pub client_id: String,
+    pub client_secret: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub user_id: Option<u64>,
@@ -183,6 +198,7 @@ impl Default for TidalConfig {
     fn default() -> Self {
         Self {
             client_id: String::new(),
+            client_secret: String::new(),
             access_token: String::new(),
             refresh_token: None,
             user_id: None,
@@ -387,7 +403,7 @@ fn http_request_json(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -411,90 +427,43 @@ fn http_request_json(
         .wait_with_output()
         .map_err(|e| format!("HTTP wait error: {e}"))?;
     let full = String::from_utf8(out.stdout).map_err(|_| "HTTP UTF-8 error".to_string())?;
-    let (resp_body, code_str) = full
-        .rsplit_once("\n__PRV_CODE:")
-        .ok_or_else(|| "HTTP response truncated".to_string())?;
+    let (resp_body, code_str) = full.rsplit_once("\n__PRV_CODE:").ok_or_else(|| {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err_txt.is_empty() {
+            "HTTP response truncated".to_string()
+        } else {
+            format!("Network error: {err_txt}")
+        }
+    })?;
     let status: u16 = code_str.trim().parse().unwrap_or(0);
     if !(200..300).contains(&status) {
         let msg = serde_json::from_str::<serde_json::Value>(resp_body)
             .ok()
             .and_then(|v| {
-                v.get("error")
+                let err_str = v
+                    .get("error")
                     .and_then(|e| e.get("message").or(Some(e)))
                     .or_else(|| v.get("message"))
                     .or_else(|| v.get("userMessage"))
                     .and_then(|m| m.as_str())
-                    .map(str::to_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let desc = v
+                    .get("error_description")
+                    .and_then(|d| d.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (err_str, desc) {
+                    (Some(e), Some(d)) if e != d => Some(format!("{e}: {d}")),
+                    (_, Some(d)) => Some(d.to_string()),
+                    (Some(e), None) => Some(e.to_string()),
+                    (None, None) => None,
+                }
             })
             .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(msg);
     }
     serde_json::from_str(resp_body).map_err(|e| format!("JSON parse error: {e}"))
-}
-
-pub fn search_guest_catalog_page(
-    provider: StreamProvider,
-    query: &str,
-    offset: usize,
-    limit: usize,
-) -> Result<(Vec<ProviderTrack>, bool), String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let lim = limit.clamp(1, 50);
-    let url = format!(
-        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit={lim}&offset={offset}",
-        url_encode_q(q),
-    );
-    let val = http_request_json("GET", &url, &[], None)?;
-    let results = val
-        .get("results")
-        .and_then(|r| r.as_array())
-        .ok_or_else(|| "Catalog search results missing".to_string())?;
-
-    let mut out = Vec::with_capacity(results.len());
-    for item in results {
-        let Some(track_id) = item.get("trackId").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        let Some(title) = item.get("trackName").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let artist = item
-            .get("artistName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown Artist")
-            .to_string();
-        let album = item
-            .get("collectionName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let duration_secs = item
-            .get("trackTimeMillis")
-            .and_then(|v| v.as_f64())
-            .map(|ms| ms / 1000.0)
-            .unwrap_or(0.0);
-        let cover_url = item
-            .get("artworkUrl100")
-            .and_then(|v| v.as_str())
-            .map(|u| u.replace("100x100bb", "600x600bb"));
-        out.push(ProviderTrack {
-            provider,
-            id: format!("it_{track_id}"),
-            title: title.trim().to_string(),
-            artist,
-            album,
-            duration_secs,
-            cover_url,
-            is_lossless: matches!(provider, StreamProvider::Tidal | StreamProvider::Qobuz),
-            sample_rate: Some(44_100),
-            bit_depth: None,
-        });
-    }
-    let has_more = results.len() >= lim;
-    Ok((out, has_more))
 }
 
 pub fn parse_itunes_album_lookup_json(
@@ -715,7 +684,7 @@ pub fn parse_yandex_track_obj(obj: &serde_json::Value) -> Option<ProviderTrack> 
 }
 
 pub fn connect_yandex_music(oauth_token: &str) -> Result<(u64, String), String> {
-    let tok = oauth_token.trim();
+    let tok = clean_auth_token(oauth_token);
     if tok.is_empty() {
         return Err("OAuth token is required".to_string());
     }
@@ -723,7 +692,10 @@ pub fn connect_yandex_music(oauth_token: &str) -> Result<(u64, String), String> 
     let val = http_request_json(
         "GET",
         "https://api.music.yandex.net/account/status",
-        &[("Authorization", &auth_hdr)],
+        &[
+            ("Authorization", &auth_hdr),
+            ("X-Yandex-Music-Client", "YandexMusicAndroid/24023621"),
+        ],
         None,
     )?;
     let acc = val
@@ -750,9 +722,17 @@ pub fn fetch_yandex_liked_page(
     limit: usize,
 ) -> Result<(Vec<ProviderTrack>, bool), String> {
     let uid = cfg.uid.ok_or_else(|| "Yandex Music not connected".to_string())?;
-    let auth_hdr = format!("OAuth {}", cfg.oauth_token.trim());
+    let auth_hdr = format!("OAuth {}", clean_auth_token(&cfg.oauth_token));
     let likes_url = format!("https://api.music.yandex.net/users/{uid}/likes/tracks");
-    let val = http_request_json("GET", &likes_url, &[("Authorization", &auth_hdr)], None)?;
+    let val = http_request_json(
+        "GET",
+        &likes_url,
+        &[
+            ("Authorization", &auth_hdr),
+            ("X-Yandex-Music-Client", "YandexMusicAndroid/24023621"),
+        ],
+        None,
+    )?;
     let all_ids: Vec<String> = val
         .get("result")
         .and_then(|r| r.get("library"))
@@ -782,6 +762,7 @@ pub fn fetch_yandex_liked_page(
         "https://api.music.yandex.net/tracks",
         &[
             ("Authorization", &auth_hdr),
+            ("X-Yandex-Music-Client", "YandexMusicAndroid/24023621"),
             ("Content-Type", "application/x-www-form-urlencoded"),
         ],
         Some(&body),
@@ -800,33 +781,45 @@ pub fn search_yandex_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<ProviderTrack>, bool), String> {
-    if !cfg.is_connected() {
-        return search_guest_catalog_page(StreamProvider::YandexMusic, query, offset, limit);
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok((Vec::new(), false));
     }
-    let auth_hdr = format!("OAuth {}", cfg.oauth_token.trim());
     let page = offset / limit.max(1);
     let url = format!(
         "https://api.music.yandex.net/search?type=track&text={}&page={page}&pageSize={}",
-        url_encode_q(query.trim()),
+        url_encode_q(q),
         limit.clamp(1, 50),
     );
-    match http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None) {
-        Ok(val) => {
-            let tracks_obj = val.get("result").and_then(|r| r.get("tracks"));
-            let total = tracks_obj
-                .and_then(|t| t.get("total"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let tracks: Vec<ProviderTrack> = tracks_obj
-                .and_then(|t| t.get("results"))
-                .and_then(|r| r.as_array())
-                .map(|arr| arr.iter().filter_map(parse_yandex_track_obj).collect())
-                .unwrap_or_default();
-            let has_more = offset + tracks.len() < total && !tracks.is_empty();
-            Ok((tracks, has_more))
+    let tok = clean_auth_token(&cfg.oauth_token);
+    let auth_hdr = format!("OAuth {tok}");
+    let headers: Vec<(&str, &str)> = if !tok.is_empty() {
+        vec![
+            ("Authorization", &auth_hdr),
+            ("X-Yandex-Music-Client", "YandexMusicAndroid/24023621"),
+        ]
+    } else {
+        vec![("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")]
+    };
+    let val = http_request_json("GET", &url, &headers, None).map_err(|e| {
+        if !cfg.is_connected() {
+            format!("Yandex Music requires sign-in (OAuth token) to search: {e}")
+        } else {
+            format!("Yandex Music search failed: {e}")
         }
-        Err(_) => search_guest_catalog_page(StreamProvider::YandexMusic, query, offset, limit),
-    }
+    })?;
+    let tracks_obj = val.get("result").and_then(|r| r.get("tracks"));
+    let total = tracks_obj
+        .and_then(|t| t.get("total"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let tracks: Vec<ProviderTrack> = tracks_obj
+        .and_then(|t| t.get("results"))
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(parse_yandex_track_obj).collect())
+        .unwrap_or_default();
+    let has_more = offset + tracks.len() < total && !tracks.is_empty();
+    Ok((tracks, has_more))
 }
 
 pub fn sign_yandex_download_url(host: &str, path: &str, ts: &str, s: &str) -> String {
@@ -839,61 +832,78 @@ pub fn sign_yandex_download_url(host: &str, path: &str, ts: &str, s: &str) -> St
 pub fn resolve_yandex_audio_url(
     cfg: &YandexMusicConfig,
     track_id: &str,
-    title: &str,
-    artist: &str,
-    ytm_auth: &YtMusicAuthMode,
+    _title: &str,
+    _artist: &str,
+    _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
     let cache_key = format!("ym:{track_id}");
     if let Some(cached) = get_cached_stream_url(&cache_key) {
         return Ok(cached);
     }
 
-    if cfg.is_connected() && !track_id.starts_with("it_") {
-        let auth_hdr = format!("OAuth {}", cfg.oauth_token.trim());
-        let info_url = format!("https://api.music.yandex.net/tracks/{track_id}/download-info");
-        if let Ok(info_val) = http_request_json("GET", &info_url, &[("Authorization", &auth_hdr)], None)
-        {
-            if let Some(arr) = info_val.get("result").and_then(|r| r.as_array()) {
-                let best = arr
-                    .iter()
-                    .max_by_key(|d| {
-                        let codec = d.get("codec").and_then(|c| c.as_str()).unwrap_or("");
-                        let br = d
-                            .get("bitrateInKbps")
-                            .and_then(|b| b.as_u64())
-                            .unwrap_or(0);
-                        let codec_score = if cfg.prefer_lossless && codec == "flac" {
-                            10_000
-                        } else if codec == "mp3" {
-                            500
-                        } else {
-                            100
-                        };
-                        codec_score + br
-                    });
-                if let Some(dl_url) = best
-                    .and_then(|b| b.get("downloadInfoUrl"))
-                    .and_then(|u| u.as_str())
-                {
-                    let json_dl = format!("{dl_url}&format=json");
-                    if let Ok(dval) = http_request_json("GET", &json_dl, &[], None) {
-                        if let (Some(host), Some(path), Some(ts), Some(s)) = (
-                            dval.get("host").and_then(|v| v.as_str()),
-                            dval.get("path").and_then(|v| v.as_str()),
-                            dval.get("ts").and_then(|v| v.as_str()),
-                            dval.get("s").and_then(|v| v.as_str()),
-                        ) {
-                            let direct = sign_yandex_download_url(host, path, ts, s);
-                            put_cached_stream_url(&cache_key, &direct);
-                            return Ok(direct);
-                        }
-                    }
-                }
-            }
-        }
+    if !cfg.is_connected() || track_id.starts_with("it_") {
+        return Err(
+            "Yandex Music playback requires signing in with your OAuth token.".to_string(),
+        );
     }
 
-    resolve_via_ytm_song(&cache_key, title, artist, ytm_auth)
+    let auth_hdr = format!("OAuth {}", clean_auth_token(&cfg.oauth_token));
+    let info_url = format!("https://api.music.yandex.net/tracks/{track_id}/download-info");
+    let info_val = http_request_json(
+        "GET",
+        &info_url,
+        &[
+            ("Authorization", &auth_hdr),
+            ("X-Yandex-Music-Client", "YandexMusicAndroid/24023621"),
+        ],
+        None,
+    )?;
+    let arr = info_val
+        .get("result")
+        .and_then(|r| r.as_array())
+        .ok_or_else(|| {
+            "Yandex Music did not return download info (check OAuth token or subscription)."
+                .to_string()
+        })?;
+    let best = arr
+        .iter()
+        .max_by_key(|d| {
+            let codec = d.get("codec").and_then(|c| c.as_str()).unwrap_or("");
+            let br = d
+                .get("bitrateInKbps")
+                .and_then(|b| b.as_u64())
+                .unwrap_or(0);
+            let codec_score = if cfg.prefer_lossless && codec == "flac" {
+                10_000
+            } else if codec == "mp3" {
+                500
+            } else {
+                100
+            };
+            codec_score + br
+        })
+        .ok_or_else(|| "No audio formats returned by Yandex Music.".to_string())?;
+    let dl_url = best
+        .get("downloadInfoUrl")
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| "Yandex Music downloadInfoUrl missing.".to_string())?;
+    let json_dl = format!("{dl_url}&format=json");
+    let dval = http_request_json("GET", &json_dl, &[], None)?;
+    if let (Some(host), Some(path), Some(ts), Some(s)) = (
+        dval.get("host").and_then(|v| v.as_str()),
+        dval.get("path").and_then(|v| v.as_str()),
+        dval.get("ts").and_then(|v| v.as_str()),
+        dval.get("s").and_then(|v| v.as_str()),
+    ) {
+        let direct = sign_yandex_download_url(host, path, ts, s);
+        put_cached_stream_url(&cache_key, &direct);
+        return Ok(direct);
+    }
+
+    Err(
+        "Yandex Music did not return a playable stream (active Yandex Plus subscription / valid OAuth token required)."
+            .to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -965,7 +975,7 @@ pub fn parse_tidal_track_obj(obj: &serde_json::Value) -> Option<ProviderTrack> {
 }
 
 pub fn connect_tidal_token(access_token: &str) -> Result<(u64, String, String), String> {
-    let tok = access_token.trim();
+    let tok = clean_auth_token(access_token);
     if tok.is_empty() {
         return Err("Tidal access token is required".to_string());
     }
@@ -995,8 +1005,10 @@ pub fn connect_tidal_token(access_token: &str) -> Result<(u64, String, String), 
 
 pub fn run_tidal_device_oauth(
     client_id: &str,
+    client_secret: &str,
 ) -> Result<(String, Option<String>, u64, String, String), String> {
     let cid = client_id.trim();
+    let csec = client_secret.trim();
     if cid.is_empty() {
         return Err("Tidal Client ID is required".to_string());
     }
@@ -1015,9 +1027,18 @@ pub fn run_tidal_device_oauth(
     let verify_url = dev
         .get("verificationUriComplete")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "Tidal verificationUriComplete missing".to_string())?;
+        .map(str::to_string)
+        .or_else(|| {
+            let base = dev.get("verificationUri").and_then(|v| v.as_str())?;
+            if let Some(uc) = dev.get("userCode").and_then(|v| v.as_str()) {
+                Some(format!("{base}?user_code={}", url_encode_q(uc)))
+            } else {
+                Some(base.to_string())
+            }
+        })
+        .ok_or_else(|| "Tidal verificationUri missing".to_string())?;
     let full_url = if verify_url.starts_with("http") {
-        verify_url.to_string()
+        verify_url
     } else {
         format!("https://{verify_url}")
     };
@@ -1027,24 +1048,36 @@ pub fn run_tidal_device_oauth(
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(interval));
-        let tok_body = format!(
+        let mut tok_body = format!(
             "client_id={}&device_code={}&grant_type=urn:ietf:params:oauth:grant-type:device_code&scope=r_usr+w_usr",
             url_encode_q(cid),
             url_encode_q(&device_code),
         );
-        if let Ok(tok_val) = http_request_json(
+        if !csec.is_empty() {
+            tok_body.push_str(&format!("&client_secret={}", url_encode_q(csec)));
+        }
+        match http_request_json(
             "POST",
             "https://auth.tidal.com/v1/oauth2/token",
             &[("Content-Type", "application/x-www-form-urlencoded")],
             Some(&tok_body),
         ) {
-            if let Some(access) = tok_val.get("access_token").and_then(|v| v.as_str()) {
-                let refresh = tok_val
-                    .get("refresh_token")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let (uid, cc, name) = connect_tidal_token(access)?;
-                return Ok((access.to_string(), refresh, uid, cc, name));
+            Ok(tok_val) => {
+                if let Some(access) = tok_val.get("access_token").and_then(|v| v.as_str()) {
+                    let refresh = tok_val
+                        .get("refresh_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let (uid, cc, name) = connect_tidal_token(access)?;
+                    return Ok((access.to_string(), refresh, uid, cc, name));
+                }
+            }
+            Err(err) => {
+                let lower = err.to_lowercase();
+                if lower.contains("authorization_pending") || lower.contains("slow_down") {
+                    continue;
+                }
+                return Err(format!("Tidal OAuth error: {err}"));
             }
         }
     }
@@ -1087,32 +1120,36 @@ pub fn search_tidal_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<ProviderTrack>, bool), String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok((Vec::new(), false));
+    }
     if !cfg.is_connected() {
-        return search_guest_catalog_page(StreamProvider::Tidal, query, offset, limit);
+        return Err(
+            "Tidal search is unavailable without signing in (Bearer Token / OAuth required)."
+                .to_string(),
+        );
     }
     let lim = limit.clamp(1, 50);
-    let auth_hdr = format!("Bearer {}", cfg.access_token.trim());
+    let auth_hdr = format!("Bearer {}", clean_auth_token(&cfg.access_token));
     let url = format!(
         "https://api.tidal.com/v1/search/tracks?query={}&limit={lim}&offset={offset}&countryCode={}",
-        url_encode_q(query.trim()),
+        url_encode_q(q),
         url_encode_q(&cfg.country_code),
     );
-    match http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None) {
-        Ok(val) => {
-            let total = val
-                .get("totalNumberOfItems")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let items: Vec<ProviderTrack> = val
-                .get("items")
-                .and_then(|i| i.as_array())
-                .map(|arr| arr.iter().filter_map(parse_tidal_track_obj).collect())
-                .unwrap_or_default();
-            let has_more = offset + items.len() < total && !items.is_empty();
-            Ok((items, has_more))
-        }
-        Err(_) => search_guest_catalog_page(StreamProvider::Tidal, query, offset, limit),
-    }
+    let val = http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None)
+        .map_err(|e| format!("Tidal search failed: {e}"))?;
+    let total = val
+        .get("totalNumberOfItems")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let items: Vec<ProviderTrack> = val
+        .get("items")
+        .and_then(|i| i.as_array())
+        .map(|arr| arr.iter().filter_map(parse_tidal_track_obj).collect())
+        .unwrap_or_default();
+    let has_more = offset + items.len() < total && !items.is_empty();
+    Ok((items, has_more))
 }
 
 pub fn decode_tidal_bts_manifest_url(manifest_b64: &str) -> Result<String, String> {
@@ -1131,36 +1168,39 @@ pub fn decode_tidal_bts_manifest_url(manifest_b64: &str) -> Result<String, Strin
 pub fn resolve_tidal_audio_url(
     cfg: &TidalConfig,
     track_id: &str,
-    title: &str,
-    artist: &str,
-    ytm_auth: &YtMusicAuthMode,
+    _title: &str,
+    _artist: &str,
+    _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
     let cache_key = format!("tidal:{track_id}");
     if let Some(cached) = get_cached_stream_url(&cache_key) {
         return Ok(cached);
     }
 
-    if cfg.is_connected() && !track_id.starts_with("it_") {
-        let auth_hdr = format!("Bearer {}", cfg.access_token.trim());
-        let quality = if cfg.quality.trim().is_empty() {
-            "LOSSLESS"
-        } else {
-            cfg.quality.trim()
-        };
-        let url = format!(
-            "https://api.tidal.com/v1/tracks/{track_id}/playbackinfopostpaywall?audioquality={quality}&playbackmode=STREAM&assetpresentation=FULL"
-        );
-        if let Ok(val) = http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None) {
-            if let Some(manifest) = val.get("manifest").and_then(|m| m.as_str()) {
-                if let Ok(direct) = decode_tidal_bts_manifest_url(manifest) {
-                    put_cached_stream_url(&cache_key, &direct);
-                    return Ok(direct);
-                }
-            }
-        }
+    if !cfg.is_connected() || track_id.starts_with("it_") {
+        return Err("Tidal playback requires signing in (Bearer Token / OAuth).".to_string());
     }
 
-    resolve_via_ytm_song(&cache_key, title, artist, ytm_auth)
+    let auth_hdr = format!("Bearer {}", clean_auth_token(&cfg.access_token));
+    let quality = if cfg.quality.trim().is_empty() {
+        "LOSSLESS"
+    } else {
+        cfg.quality.trim()
+    };
+    let url = format!(
+        "https://api.tidal.com/v1/tracks/{track_id}/playbackinfopostpaywall?audioquality={quality}&playbackmode=STREAM&assetpresentation=FULL"
+    );
+    let val = http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None)?;
+    let manifest = val
+        .get("manifest")
+        .and_then(|m| m.as_str())
+        .ok_or_else(|| "Tidal manifest missing in response.".to_string())?;
+    let direct = decode_tidal_bts_manifest_url(manifest).map_err(|_| {
+        "Tidal stream manifest could not be decoded (active subscription or non-DRM BTS stream required)."
+            .to_string()
+    })?;
+    put_cached_stream_url(&cache_key, &direct);
+    Ok(direct)
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,15 +1346,22 @@ pub fn search_qobuz_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<ProviderTrack>, bool), String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok((Vec::new(), false));
+    }
     if !cfg.is_connected() {
-        return search_guest_catalog_page(StreamProvider::Qobuz, query, offset, limit);
+        return Err(
+            "Qobuz search is unavailable without signing in (App ID + Qobuz account required)."
+                .to_string(),
+        );
     }
     let lim = limit.clamp(1, 50);
     let url = format!(
         "https://www.qobuz.com/api.json/0.2/track/search?query={}&limit={lim}&offset={offset}",
-        url_encode_q(query.trim()),
+        url_encode_q(q),
     );
-    match http_request_json(
+    let val = http_request_json(
         "GET",
         &url,
         &[
@@ -1322,23 +1369,20 @@ pub fn search_qobuz_page(
             ("X-User-Auth-Token", cfg.user_auth_token.trim()),
         ],
         None,
-    ) {
-        Ok(val) => {
-            let tracks_obj = val.get("tracks");
-            let total = tracks_obj
-                .and_then(|t| t.get("total"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let items: Vec<ProviderTrack> = tracks_obj
-                .and_then(|t| t.get("items"))
-                .and_then(|i| i.as_array())
-                .map(|arr| arr.iter().filter_map(parse_qobuz_track_obj).collect())
-                .unwrap_or_default();
-            let has_more = offset + items.len() < total && !items.is_empty();
-            Ok((items, has_more))
-        }
-        Err(_) => search_guest_catalog_page(StreamProvider::Qobuz, query, offset, limit),
-    }
+    )
+    .map_err(|e| format!("Qobuz search failed: {e}"))?;
+    let tracks_obj = val.get("tracks");
+    let total = tracks_obj
+        .and_then(|t| t.get("total"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let items: Vec<ProviderTrack> = tracks_obj
+        .and_then(|t| t.get("items"))
+        .and_then(|i| i.as_array())
+        .map(|arr| arr.iter().filter_map(parse_qobuz_track_obj).collect())
+        .unwrap_or_default();
+    let has_more = offset + items.len() < total && !items.is_empty();
+    Ok((items, has_more))
 }
 
 pub fn sign_qobuz_get_file_url(
@@ -1356,73 +1400,55 @@ pub fn sign_qobuz_get_file_url(
 pub fn resolve_qobuz_audio_url(
     cfg: &QobuzConfig,
     track_id: &str,
-    title: &str,
-    artist: &str,
-    ytm_auth: &YtMusicAuthMode,
+    _title: &str,
+    _artist: &str,
+    _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
     let cache_key = format!("qobuz:{track_id}");
     if let Some(cached) = get_cached_stream_url(&cache_key) {
         return Ok(cached);
     }
 
-    if cfg.is_connected() && !cfg.app_secret.trim().is_empty() && !track_id.starts_with("it_") {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let sig = sign_qobuz_get_file_url(track_id, cfg.format_id, ts, cfg.app_secret.trim());
-        let url = format!(
-            "https://www.qobuz.com/api.json/0.2/track/getFileUrl?track_id={track_id}&format_id={}&intent=stream&request_ts={ts}&request_sig={sig}",
-            cfg.format_id
-        );
-        if let Ok(val) = http_request_json(
-            "GET",
-            &url,
-            &[
-                ("X-App-Id", cfg.app_id.trim()),
-                ("X-User-Auth-Token", cfg.user_auth_token.trim()),
-            ],
-            None,
-        ) {
-            if let Some(direct) = val
-                .get("url")
-                .and_then(|u| u.as_str())
-                .filter(|u| u.starts_with("http"))
-            {
-                put_cached_stream_url(&cache_key, direct);
-                return Ok(direct.to_string());
-            }
-        }
+    if !cfg.is_connected() || track_id.starts_with("it_") {
+        return Err("Qobuz playback requires signing in (App ID + User Auth Token).".to_string());
+    }
+    if cfg.app_secret.trim().is_empty() {
+        return Err("Qobuz playback requires an App Secret to sign stream requests.".to_string());
     }
 
-    resolve_via_ytm_song(&cache_key, title, artist, ytm_auth)
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let sig = sign_qobuz_get_file_url(track_id, cfg.format_id, ts, cfg.app_secret.trim());
+    let url = format!(
+        "https://www.qobuz.com/api.json/0.2/track/getFileUrl?track_id={track_id}&format_id={}&intent=stream&request_ts={ts}&request_sig={sig}",
+        cfg.format_id
+    );
+    let val = http_request_json(
+        "GET",
+        &url,
+        &[
+            ("X-App-Id", cfg.app_id.trim()),
+            ("X-User-Auth-Token", cfg.user_auth_token.trim()),
+        ],
+        None,
+    )?;
+    if let Some(direct) = val
+        .get("url")
+        .and_then(|u| u.as_str())
+        .filter(|u| u.starts_with("http"))
+    {
+        put_cached_stream_url(&cache_key, direct);
+        return Ok(direct.to_string());
+    }
+
+    Err("Qobuz did not return a playable stream URL (check App Secret / subscription).".to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Unified Stream Resolver & Prefetch
 // ---------------------------------------------------------------------------
-
-fn resolve_via_ytm_song(
-    cache_key: &str,
-    title: &str,
-    artist: &str,
-    ytm_auth: &YtMusicAuthMode,
-) -> Result<String, String> {
-    let query = format!("{} {}", artist.trim(), title.trim())
-        .trim()
-        .to_string();
-    if query.is_empty() {
-        return Err("Empty track query".to_string());
-    }
-    let page = ytmusic::search_ytmusic_songs_batch(&query, None, 5, ytm_auth, 1)?;
-    let first = page
-        .tracks
-        .first()
-        .ok_or_else(|| format!("No playable stream found for {query}"))?;
-    let url = ytmusic::resolve_stream_audio_url(&first.video_id, ytm_auth)?;
-    put_cached_stream_url(cache_key, &url);
-    Ok(url)
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_provider_audio_url(
@@ -1464,13 +1490,17 @@ pub fn prefetch_provider_audio_url(
         StreamProvider::Tidal => format!("tidal:{track_id}"),
         StreamProvider::Qobuz => format!("qobuz:{track_id}"),
     };
-    if track_id.is_empty() || get_cached_stream_url(&key).is_some() {
+    if track_id.is_empty() {
+        return;
+    }
+    if let Some(url) = get_cached_stream_url(&key) {
+        crate::audio::engine::prefetch_http_stream_to_cache(url);
         return;
     }
     std::thread::Builder::new()
         .name("void-provider-prefetch".to_string())
         .spawn(move || {
-            let _ = resolve_provider_audio_url(
+            if let Ok(url) = resolve_provider_audio_url(
                 provider,
                 &track_id,
                 &title,
@@ -1479,7 +1509,9 @@ pub fn prefetch_provider_audio_url(
                 &tidal_cfg,
                 &qobuz_cfg,
                 &ytm_auth,
-            );
+            ) {
+                crate::audio::engine::prefetch_http_stream_to_cache(url);
+            }
         })
         .ok();
 }
@@ -1574,5 +1606,17 @@ mod tests {
         assert_eq!(items[1].0.title, "The Game of Love");
         assert_eq!(items[2].0.title, "Touch");
         assert_eq!(items[2].1.as_deref(), Some("https://img/600x600bb.jpg"));
+    }
+
+    #[test]
+    fn strips_auth_prefixes_and_rejects_unauthenticated_provider_search() {
+        assert_eq!(clean_auth_token("  Bearer abc123  "), "abc123");
+        assert_eq!(clean_auth_token("OAuth y0_tok"), "y0_tok");
+        assert_eq!(
+            clean_auth_token("https://music.yandex.ru/#access_token=y0_AgAAA123&token_type=bearer&expires_in=31536000"),
+            "y0_AgAAA123"
+        );
+        assert!(search_tidal_page(&TidalConfig::default(), "daft punk", 0, 10).is_err());
+        assert!(search_qobuz_page(&QobuzConfig::default(), "daft punk", 0, 10).is_err());
     }
 }

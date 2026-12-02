@@ -1,5 +1,6 @@
 pub mod diffuse;
 pub mod icons;
+pub mod spicy_karaoke;
 pub mod visualizer;
 
 use crate::audio::engine::UiSoundKind;
@@ -96,6 +97,10 @@ pub fn configure_soft_monochrome_theme(ctx: &Context, font_choice: FontChoice) {
     style.spacing.item_spacing = Vec2::new(6.0, 5.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     ctx.set_style(style);
+}
+
+pub fn spicy_bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("spicy_bold".into()))
 }
 
 pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
@@ -224,6 +229,36 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         prop.push("Ubuntu-Light".to_owned());
         prop.push("NotoEmoji-Regular".to_owned());
     }
+
+    let mut spicy_bold_chain: Vec<String> = Vec::new();
+    if let Some(bold_bytes) = try_load_first(&[
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]) {
+        fonts.font_data.insert(
+            "spicy_bold_primary".to_owned(),
+            Arc::new(FontData::from_owned(bold_bytes)),
+        );
+        spicy_bold_chain.push("spicy_bold_primary".to_owned());
+    }
+    if choice != FontChoice::NothingDot && fonts.font_data.contains_key("selected_primary") {
+        spicy_bold_chain.push("selected_primary".to_owned());
+    }
+    if fonts.font_data.contains_key("fallback_segoe") {
+        spicy_bold_chain.push("fallback_segoe".to_owned());
+    }
+    if fonts.font_data.contains_key("fallback_symbols") {
+        spicy_bold_chain.push("fallback_symbols".to_owned());
+    }
+    spicy_bold_chain.push("Ubuntu-Light".to_owned());
+    spicy_bold_chain.push("NotoEmoji-Regular".to_owned());
+    fonts
+        .families
+        .insert(FontFamily::Name("spicy_bold".into()), spicy_bold_chain);
 
     if let Some(mono_bytes) = try_load_first(&[
         r"C:\Windows\Fonts\CascadiaCode.ttf",
@@ -667,7 +702,7 @@ pub fn soft_param_row(
     bloom: BloomCtx,
 ) -> bool {
     let mut changed = false;
-    let desired = Vec2::new(ui.available_width().min(620.0), 42.0);
+    let desired = Vec2::new(ui.available_width().clamp(180.0, 620.0), 42.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
     // Split rect into: Left label+toggle click zone, Middle custom slider (if any), Right toggle capsule
@@ -880,7 +915,7 @@ pub fn soft_param_row_deferred(
     let mut toggle_changed = false;
     let mut committed = false;
 
-    let desired = Vec2::new(ui.available_width().min(620.0), 42.0);
+    let desired = Vec2::new(ui.available_width().clamp(180.0, 620.0), 42.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
     let sw_w = 36.0;
@@ -1281,7 +1316,7 @@ pub fn soft_dual_range_row(
     accent: Color32,
 ) -> bool {
     let mut changed = false;
-    let desired = Vec2::new(ui.available_width().min(620.0), 42.0);
+    let desired = Vec2::new(ui.available_width().clamp(180.0, 620.0), 42.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let sl_w = (rect.width() * 0.34).clamp(76.0, 198.0);
     let sl_rect = Rect::from_min_max(

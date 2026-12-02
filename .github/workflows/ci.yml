@@ -36,6 +36,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
       - name: Install Linux audio & windowing dev dependencies
         if: runner.os == 'Linux'
         run: |
@@ -47,11 +52,17 @@ jobs:
 
       - name: Build release
         if: runner.os != 'macOS'
+        env:
+          VOID_GOOGLE_CLIENT_SECRET: ${{ secrets.VOID_GOOGLE_CLIENT_SECRET }}
+          VOID_ERROR_WEBHOOK_URL: ${{ secrets.VOID_ERROR_WEBHOOK_URL }}
         run: cargo build --release --locked
 
       - name: Build macOS Universal binary (Apple Silicon + Intel)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          VOID_GOOGLE_CLIENT_SECRET: ${{ secrets.VOID_GOOGLE_CLIENT_SECRET }}
+          VOID_ERROR_WEBHOOK_URL: ${{ secrets.VOID_ERROR_WEBHOOK_URL }}
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin

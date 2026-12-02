@@ -42,13 +42,36 @@ impl Default for ErrorLogState {
         Self {
             enabled: true,
             auto_send: true,
-            webhook_url: String::new(),
+            webhook_url: built_in_webhook_url().unwrap_or_default().to_string(),
             entries: VecDeque::with_capacity(MAX_MEMORY_ENTRIES),
             loaded_from_disk: false,
             last_sent_fingerprints: HashMap::new(),
             session_auto_sent: 0,
         }
     }
+}
+
+pub fn built_in_webhook_url() -> Option<&'static str> {
+    option_env!("VOID_ERROR_WEBHOOK_URL")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn effective_webhook_url(user_url: &str) -> Option<String> {
+    let trimmed = user_url.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        built_in_webhook_url().map(str::to_string)
+    }
+}
+
+pub fn has_active_webhook() -> bool {
+    state()
+        .lock()
+        .ok()
+        .map(|st| !st.webhook_url.trim().is_empty())
+        .unwrap_or_else(|| built_in_webhook_url().is_some())
 }
 
 static ERROR_LOG: OnceLock<Mutex<ErrorLogState>> = OnceLock::new();
@@ -489,7 +512,7 @@ pub fn configure(enabled: bool, auto_send: bool, webhook_url: String) {
         load_tail_from_disk_locked(&mut st);
         st.enabled = enabled;
         st.auto_send = auto_send;
-        st.webhook_url = webhook_url.trim().to_string();
+        st.webhook_url = effective_webhook_url(&webhook_url).unwrap_or_default();
     }
 }
 
@@ -640,14 +663,13 @@ pub fn build_github_issue_url(app_version: &str) -> String {
 }
 
 pub fn send_report_now(app_version: &str, webhook_url: &str) -> Result<(), String> {
-    let url = webhook_url.trim();
-    if url.is_empty() {
+    let Some(url) = effective_webhook_url(webhook_url) else {
         return Err("Webhook URL is empty".to_string());
-    }
+    };
     let report = build_diagnostic_report(app_version);
     let md = format!("**VOID Diagnostic Report**\n```\n{}\n```", report.trim());
-    let payload = format_webhook_payload(url, app_version, &md);
-    post_webhook_blocking(url, &payload, 10)
+    let payload = format_webhook_payload(&url, app_version, &md);
+    post_webhook_blocking(&url, &payload, 10)
 }
 
 fn percent_encode_query(s: &str) -> String {
@@ -696,5 +718,13 @@ mod tests {
     fn formats_utc_timestamp_cleanly() {
         let ts = format_utc_timestamp(1_700_000_000);
         assert_eq!(ts, "2023-11-14 22:13:20Z");
+    }
+
+    #[test]
+    fn resolves_effective_webhook_url() {
+        assert_eq!(
+            effective_webhook_url(" https://discord.com/api/webhooks/1/2 ").as_deref(),
+            Some("https://discord.com/api/webhooks/1/2")
+        );
     }
 }

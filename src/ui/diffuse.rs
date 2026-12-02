@@ -365,6 +365,15 @@ struct GlFluidProgram {
 
 static GL_FLUID_CACHE: OnceLock<Mutex<Option<Option<GlFluidProgram>>>> = OnceLock::new();
 
+struct GlSpicyBgProgram {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    tex: glow::Texture,
+    uploaded_gen: u64,
+}
+
+static GL_SPICY_BG_CACHE: OnceLock<Mutex<Option<Option<GlSpicyBgProgram>>>> = OnceLock::new();
+
 const FLUID_VERT_SRC: &str = r#"#version 330 core
 void main() {
     vec2 pos = vec2(
@@ -550,6 +559,213 @@ unsafe fn compile_gl_fluid(gl: &glow::Context) -> Option<GlFluidProgram> {
     Some(GlFluidProgram { program, vao })
 }
 
+const SPICY_BG_FRAG_SRC: &str = r#"#version 330 core
+precision highp float;
+
+uniform sampler2D u_cover_tex;
+uniform vec2 u_screen_px;
+uniform vec4 u_shell_px;
+uniform float u_rounding_px;
+uniform float u_time;
+uniform float u_bass;
+uniform float u_rms;
+
+out vec4 out_color;
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+vec2 rot2(vec2 p, float a) {
+    float c = cos(a);
+    float s = sin(a);
+    return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+void main() {
+    vec2 frag_px = vec2(gl_FragCoord.x, u_screen_px.y - gl_FragCoord.y);
+    vec2 center_px = 0.5 * (u_shell_px.xy + u_shell_px.zw);
+    vec2 half_px = max(0.5 * (u_shell_px.zw - u_shell_px.xy), vec2(1.0));
+
+    float dist = sdRoundedBox(frag_px - center_px, half_px, u_rounding_px);
+    float mask = smoothstep(0.75, -0.75, dist);
+    if (mask <= 0.002) {
+        discard;
+    }
+
+    vec2 uv = (frag_px - u_shell_px.xy) / max(u_shell_px.zw - u_shell_px.xy, vec2(1.0));
+    float aspect = half_px.x / max(half_px.y, 1.0);
+    vec2 centered = vec2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    float t = u_time * 0.55;
+    float pulse = 1.0 + max(u_bass, 0.0) * 0.045;
+
+    // 3 overlapping counter-rotating blurred cover layers (SpicyLyrics DynamicBackground feel)
+    vec2 uv1 = rot2(centered * 0.62 / pulse, t * 0.085) + 0.5;
+    vec2 uv2 = rot2((centered - vec2(0.18, -0.14)) * 0.52, -t * 0.068) + 0.5 + vec2(0.12 * sin(t * 0.14), 0.10 * cos(t * 0.11));
+    vec2 uv3 = rot2((centered + vec2(-0.16, 0.16)) * 0.44, t * 0.052 + 1.1) + 0.5 + vec2(-0.10 * cos(t * 0.12), 0.12 * sin(t * 0.15));
+
+    vec3 c1 = texture(u_cover_tex, uv1).rgb;
+    vec3 c2 = texture(u_cover_tex, uv2).rgb;
+    vec3 c3 = texture(u_cover_tex, uv3).rgb;
+
+    vec3 col = c1 * 0.42 + c2 * 0.34 + c3 * 0.24;
+
+    // Boost chromatic richness and apply smooth S-curve contrast
+    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = clamp(mix(vec3(lum), col, 1.42), 0.0, 1.0);
+    col = col * col * (3.0 - 2.0 * col);
+
+    // Soft luminance ceiling (~0.40) so bright album covers remain velvety beneath crisp white lyrics
+    float l_post = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float ceiling = 0.40 + u_rms * 0.04;
+    if (l_post > ceiling) {
+        col *= ceiling / max(l_post, 0.001);
+    }
+
+    // Gentle radial depth vignette + subtle reactive warmth
+    float vig = 1.0 - dot(uv - 0.5, uv - 0.5) * 0.34;
+    col = clamp(col * vig * (0.86 + u_bass * 0.14) + vec3(0.018, 0.020, 0.028), vec3(0.02), vec3(0.76));
+
+    // Sub-LSB dithering to eliminate banding
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    col += (ign - 0.5) * (1.3 / 255.0);
+
+    out_color = vec4(clamp(col, 0.0, 1.0), mask);
+}
+"#;
+
+unsafe fn compile_gl_spicy_bg(gl: &glow::Context) -> Option<GlSpicyBgProgram> {
+    use glow::HasContext as _;
+    let program = gl.create_program().ok()?;
+    let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
+    gl.shader_source(vs, FLUID_VERT_SRC);
+    gl.compile_shader(vs);
+    if !gl.get_shader_compile_status(vs) {
+        gl.delete_shader(vs);
+        gl.delete_program(program);
+        return None;
+    }
+
+    let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+    gl.shader_source(fs, SPICY_BG_FRAG_SRC);
+    gl.compile_shader(fs);
+    if !gl.get_shader_compile_status(fs) {
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        gl.delete_program(program);
+        return None;
+    }
+
+    gl.attach_shader(program, vs);
+    gl.attach_shader(program, fs);
+    gl.link_program(program);
+    gl.detach_shader(program, vs);
+    gl.detach_shader(program, fs);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+
+    if !gl.get_program_link_status(program) {
+        gl.delete_program(program);
+        return None;
+    }
+
+    let vao = match gl.create_vertex_array() {
+        Ok(v) => v,
+        Err(_) => {
+            gl.delete_program(program);
+            return None;
+        }
+    };
+    let tex = match gl.create_texture() {
+        Ok(t) => t,
+        Err(_) => {
+            gl.delete_vertex_array(vao);
+            gl.delete_program(program);
+            return None;
+        }
+    };
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::MIRRORED_REPEAT as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::MIRRORED_REPEAT as i32);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+
+    Some(GlSpicyBgProgram {
+        program,
+        vao,
+        tex,
+        uploaded_gen: 0,
+    })
+}
+
+fn downsample_and_blur_cover(src_w: usize, src_h: usize, rgba: &[u8], dst_sz: usize) -> Vec<u8> {
+    let mut buf = vec![0.0_f32; dst_sz * dst_sz * 4];
+    for dy in 0..dst_sz {
+        let sy = ((dy * src_h) / dst_sz).min(src_h.saturating_sub(1));
+        for dx in 0..dst_sz {
+            let sx = ((dx * src_w) / dst_sz).min(src_w.saturating_sub(1));
+            let s_idx = (sy * src_w + sx) * 4;
+            let d_idx = (dy * dst_sz + dx) * 4;
+            if s_idx + 3 < rgba.len() {
+                buf[d_idx] = rgba[s_idx] as f32;
+                buf[d_idx + 1] = rgba[s_idx + 1] as f32;
+                buf[d_idx + 2] = rgba[s_idx + 2] as f32;
+                buf[d_idx + 3] = 255.0;
+            }
+        }
+    }
+
+    let mut tmp = vec![0.0_f32; dst_sz * dst_sz * 4];
+    let radius = 6_isize;
+    for _pass in 0..2 {
+        // Horizontal blur
+        for y in 0..dst_sz {
+            for x in 0..dst_sz {
+                let mut acc = [0.0_f32; 3];
+                let mut cnt = 0.0_f32;
+                for k in -radius..=radius {
+                    let sx = (x as isize + k).clamp(0, dst_sz as isize - 1) as usize;
+                    let idx = (y * dst_sz + sx) * 4;
+                    acc[0] += buf[idx];
+                    acc[1] += buf[idx + 1];
+                    acc[2] += buf[idx + 2];
+                    cnt += 1.0;
+                }
+                let out_idx = (y * dst_sz + x) * 4;
+                tmp[out_idx] = acc[0] / cnt;
+                tmp[out_idx + 1] = acc[1] / cnt;
+                tmp[out_idx + 2] = acc[2] / cnt;
+                tmp[out_idx + 3] = 255.0;
+            }
+        }
+        // Vertical blur
+        for y in 0..dst_sz {
+            for x in 0..dst_sz {
+                let mut acc = [0.0_f32; 3];
+                let mut cnt = 0.0_f32;
+                for k in -radius..=radius {
+                    let sy = (y as isize + k).clamp(0, dst_sz as isize - 1) as usize;
+                    let idx = (sy * dst_sz + x) * 4;
+                    acc[0] += tmp[idx];
+                    acc[1] += tmp[idx + 1];
+                    acc[2] += tmp[idx + 2];
+                    cnt += 1.0;
+                }
+                let out_idx = (y * dst_sz + x) * 4;
+                buf[out_idx] = acc[0] / cnt;
+                buf[out_idx + 1] = acc[1] / cnt;
+                buf[out_idx + 2] = acc[2] / cnt;
+                buf[out_idx + 3] = 255.0;
+            }
+        }
+    }
+
+    buf.into_iter().map(|v| v.clamp(0.0, 255.0) as u8).collect()
+}
+
 #[derive(Clone, Copy)]
 struct GpuFluidUniforms {
     palette: CoverPalette,
@@ -577,6 +793,8 @@ pub struct DiffuseEngine {
     bounce_vel: f32,
     preview_palette: Option<(CoverPalette, f32)>,
     last_uniforms: GpuFluidUniforms,
+    spicy_cover_rgba: Option<(usize, usize, Arc<Vec<u8>>, u64)>,
+    spicy_cover_gen: u64,
 }
 
 impl DiffuseEngine {
@@ -605,7 +823,24 @@ impl DiffuseEngine {
                 fluted: false,
                 perf: false,
             },
+            spicy_cover_rgba: None,
+            spicy_cover_gen: 0,
         }
+    }
+
+    pub fn set_cover_art_rgba(&mut self, w: usize, h: usize, rgba: &[u8]) {
+        if w == 0 || h == 0 || rgba.len() < 4 {
+            self.spicy_cover_rgba = None;
+            return;
+        }
+        let dst = 72_usize;
+        let blurred = downsample_and_blur_cover(w, h, rgba, dst);
+        self.spicy_cover_gen = self.spicy_cover_gen.wrapping_add(1).max(1);
+        self.spicy_cover_rgba = Some((dst, dst, Arc::new(blurred), self.spicy_cover_gen));
+    }
+
+    pub fn clear_cover_art(&mut self) {
+        self.spicy_cover_rgba = None;
     }
 
     pub fn ensure_bloom_texture(&mut self, ctx: &Context) -> TextureId {
@@ -902,6 +1137,107 @@ impl DiffuseEngine {
 
     pub fn bloom_tex_id(&self) -> Option<TextureId> {
         self.bloom_tex.as_ref().map(|t| t.id())
+    }
+
+    /// Renders SpicyLyrics-authentic counter-rotating blurred album cover art shader when cover art is available,
+    /// falling back gracefully to Diffuse fluid if no cover art is loaded.
+    pub fn paint_spicy_cover_background(&self, painter: &Painter, shell_rect: Rect, rounding: f32) {
+        let Some((w, h, ref bytes_arc, gen)) = self.spicy_cover_rgba else {
+            self.paint_background(painter, shell_rect, rounding, true, false, 0.0);
+            return;
+        };
+        let bytes_arc = Arc::clone(bytes_arc);
+        let time = self.time_accum;
+        let bass = self.smooth_bass;
+        let rms = self.smooth_rms;
+
+        let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
+            let gl: &Arc<glow::Context> = glow_painter.gl();
+            let cache_mutex = GL_SPICY_BG_CACHE.get_or_init(|| Mutex::new(None));
+            let Ok(mut guard) = cache_mutex.lock() else {
+                return;
+            };
+            if guard.is_none() {
+                *guard = Some(unsafe { compile_gl_spicy_bg(gl) });
+            }
+            let Some(Some(ref mut prog)) = *guard else {
+                return;
+            };
+
+            let ppp = info.pixels_per_point;
+            let screen_w = info.screen_size_px[0] as f32;
+            let screen_h = info.screen_size_px[1] as f32;
+            let shell_px = [
+                shell_rect.left() * ppp,
+                shell_rect.top() * ppp,
+                shell_rect.right() * ppp,
+                shell_rect.bottom() * ppp,
+            ];
+            let round_px = rounding * ppp;
+
+            unsafe {
+                use glow::HasContext as _;
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(prog.tex));
+                if prog.uploaded_gen != gen {
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&bytes_arc)),
+                    );
+                    prog.uploaded_gen = gen;
+                }
+
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.use_program(Some(prog.program));
+                gl.bind_vertex_array(Some(prog.vao));
+
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_cover_tex") {
+                    gl.uniform_1_i32(Some(&loc), 0);
+                }
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_screen_px") {
+                    gl.uniform_2_f32(Some(&loc), screen_w, screen_h);
+                }
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_shell_px") {
+                    gl.uniform_4_f32(
+                        Some(&loc),
+                        shell_px[0],
+                        shell_px[1],
+                        shell_px[2],
+                        shell_px[3],
+                    );
+                }
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_rounding_px") {
+                    gl.uniform_1_f32(Some(&loc), round_px);
+                }
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_time") {
+                    gl.uniform_1_f32(Some(&loc), time);
+                }
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_bass") {
+                    gl.uniform_1_f32(Some(&loc), bass);
+                }
+                if let Some(loc) = gl.get_uniform_location(prog.program, "u_rms") {
+                    gl.uniform_1_f32(Some(&loc), rms);
+                }
+
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+        });
+
+        painter.add(egui::PaintCallback {
+            rect: shell_rect,
+            callback: Arc::new(cb),
+        });
     }
 }
 

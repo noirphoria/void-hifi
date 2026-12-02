@@ -56,6 +56,8 @@ pub enum Icon {
     Tidal,
     Qobuz,
     Discord,
+    NavBack,
+    NavForward,
 }
 
 /// Renders crisp, soft anti-aliased minimalist vector icons independent of font glyphs.
@@ -727,6 +729,28 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
                 Pos2::new(center.x + r * 0.24, center.y),
                 (r * 0.13).max(1.5),
                 color,
+            );
+        }
+        Icon::NavBack => {
+            let tip = Pos2::new(center.x - r * 0.26, center.y);
+            painter.line_segment(
+                [Pos2::new(center.x + r * 0.22, center.y - r * 0.44), tip],
+                stroke,
+            );
+            painter.line_segment(
+                [tip, Pos2::new(center.x + r * 0.22, center.y + r * 0.44)],
+                stroke,
+            );
+        }
+        Icon::NavForward => {
+            let tip = Pos2::new(center.x + r * 0.26, center.y);
+            painter.line_segment(
+                [Pos2::new(center.x - r * 0.22, center.y - r * 0.44), tip],
+                stroke,
+            );
+            painter.line_segment(
+                [tip, Pos2::new(center.x - r * 0.22, center.y + r * 0.44)],
+                stroke,
             );
         }
     }

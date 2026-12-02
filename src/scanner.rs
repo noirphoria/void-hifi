@@ -3,8 +3,11 @@ use crate::lyrics::{
     extract_embedded_lyrics_from_tagged, has_cached_spicy_lyrics, has_sidecar_lrc,
 };
 use crate::models::{parse_and_format_artists, Track};
+use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::tag::{Accessor, ItemKey};
+use lofty::picture::{Picture, PictureType};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey, Tag};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -285,7 +288,7 @@ struct FfprobeMeta {
 }
 
 fn ffprobe_metadata(path: &Path) -> Option<FfprobeMeta> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(crate::streaming::ytmusic::resolve_cli_binary("ffprobe"));
     cmd.args([
         "-v",
         "quiet",
@@ -419,6 +422,48 @@ pub fn load_track_artwork_rgba(track: &Track) -> Option<(usize, usize, Vec<u8>)>
     load_track_artwork_rgba_sized(track, 512)
 }
 
+pub fn write_track_tags_and_cover(
+    path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    year: Option<u32>,
+    cover_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    let mut tagged_file = Probe::open(path)
+        .map_err(|e| format!("Failed to open file: {e}"))?
+        .read()
+        .map_err(|e| format!("Failed to read audio tags: {e}"))?;
+
+    let primary_type = tagged_file.primary_tag_type();
+    if tagged_file.primary_tag().is_none() {
+        tagged_file.insert_tag(Tag::new(primary_type));
+    }
+
+    if let Some(tag) = tagged_file.primary_tag_mut() {
+        tag.set_title(title.trim().to_string());
+        tag.set_artist(artist.trim().to_string());
+        tag.set_album(album.trim().to_string());
+        tag.set_genre(genre.trim().to_string());
+        if let Some(y) = year {
+            tag.set_year(y);
+        }
+        if let Some(bytes) = cover_bytes {
+            let mut cursor = std::io::Cursor::new(bytes);
+            if let Ok(mut pic) = Picture::from_reader(&mut cursor) {
+                pic.set_pic_type(PictureType::CoverFront);
+                tag.remove_picture_type(PictureType::CoverFront);
+                tag.push_picture(pic);
+            }
+        }
+    }
+
+    tagged_file
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| format!("Failed to save tags: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +491,33 @@ mod tests {
         assert!(flac.is_hires());
         assert!(flac.has_lrc);
         assert_eq!(flac.genre, "Synthwave");
+    }
+
+    #[test]
+    fn writes_and_reads_tags_on_temp_copy() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("sample_library")
+            .join("01_pulsar_horizon.flac");
+        if !sample.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("void_test_tag_edit.flac");
+        let _ = fs::copy(&sample, &tmp);
+        let res = write_track_tags_and_cover(
+            &tmp,
+            "Edited Title",
+            "Edited Artist",
+            "Edited Album",
+            "Electronic",
+            Some(2026),
+            None,
+        );
+        assert!(res.is_ok(), "write_track_tags_and_cover failed: {res:?}");
+        let inspected = inspect_single_file(&tmp).expect("inspect edited flac");
+        assert_eq!(inspected.title, "Edited Title");
+        assert_eq!(inspected.artist, "Edited Artist");
+        assert_eq!(inspected.album, "Edited Album");
+        assert_eq!(inspected.genre, "Electronic");
+        let _ = fs::remove_file(&tmp);
     }
 }

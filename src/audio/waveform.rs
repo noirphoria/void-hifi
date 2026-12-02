@@ -270,7 +270,7 @@ fn extract_via_ffmpeg(
     gen_ref: &AtomicU64,
     my_gen: u64,
 ) -> Option<[f32; WAVEFORM_BINS]> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(crate::streaming::ytmusic::resolve_cli_binary("ffmpeg"));
     cmd.args([
         "-nostdin",
         "-hide_banner",

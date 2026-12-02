@@ -107,14 +107,20 @@ impl LyricsDocument {
         }
         let adj = (playback_secs - self.user_offset_secs).max(0.0);
         let first_start = self.lines[0].time_secs;
-        if first_start >= 4.0 && adj < first_start - 0.08 {
+        if first_start >= 2.5 && adj < first_start - 0.08 {
             return Some((0, 0.0, first_start - 0.12));
         }
         for i in 0..self.lines.len().saturating_sub(1) {
             let prev = &self.lines[i];
             let next = &self.lines[i + 1];
-            if prev.has_explicit_end && next.time_secs - prev.end_secs >= 4.5 {
-                let gap_s = prev.end_secs + 0.30;
+            if prev.has_explicit_end && next.time_secs - prev.end_secs >= 3.8 {
+                let gap_s = prev.end_secs + 0.28;
+                let gap_e = next.time_secs - 0.12;
+                if adj >= gap_s && adj < gap_e && gap_e > gap_s + 0.5 {
+                    return Some((i + 1, gap_s, gap_e));
+                }
+            } else if !prev.has_explicit_end && next.time_secs - prev.time_secs >= 7.5 {
+                let gap_s = prev.time_secs + 3.2;
                 let gap_e = next.time_secs - 0.12;
                 if adj >= gap_s && adj < gap_e && gap_e > gap_s + 0.5 {
                     return Some((i + 1, gap_s, gap_e));
@@ -989,7 +995,7 @@ fn extract_track_isrc(track_path: &Path) -> Option<String> {
 
 /// Synthesizes smooth proportional word-by-word spans for line-synced lyrics that lack syllable tags,
 /// ensuring progressive word-by-word karaoke fill works across 100% of synced tracks!
-fn synthesize_proportional_word_spans(
+pub fn synthesize_proportional_word_spans(
     text: &str,
     line_start_secs: f64,
     next_line_secs: f64,
@@ -1803,7 +1809,7 @@ pub fn extract_embedded_lyrics_from_file(track_path: &Path) -> Option<String> {
     }
 
     // Fallback via ffprobe ONLY for exotic/video containers that lofty could not parse
-    let mut cmd = std::process::Command::new("ffprobe");
+    let mut cmd = std::process::Command::new(crate::streaming::ytmusic::resolve_cli_binary("ffprobe"));
     cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(track_path)
         .stdout(std::process::Stdio::piped())

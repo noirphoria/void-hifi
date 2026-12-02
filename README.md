@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/noirphoria/void-hifi/releases/latest">⬇ Download VOID v1.2.1 (Windows · Linux · macOS)</a></strong>
+  <strong><a href="https://github.com/noirphoria/void-hifi/releases/latest">⬇ Download VOID v1.2.5 (Windows · Linux · macOS)</a></strong>
   &nbsp;•&nbsp;
-  <a href="#-whats-new-in-v120">What's New</a>
+  <a href="#-whats-new-in-v125">What's New</a>
   &nbsp;•&nbsp;
   <a href="#-why-void">Why VOID?</a>
   &nbsp;•&nbsp;
@@ -41,27 +41,23 @@
 
 ---
 
-## 🆕 What's New in v1.2.1
+## 🆕 What's New in v1.2.5
 
-- **Mixed Local + Streaming Playlists & Favorites**: Save individual tracks, full albums, or entire streaming feeds from **YouTube Music, Spotify, Яндекс Музыка, Tidal, and Qobuz** (as well as local albums) directly into the same playlists and Favorites — with cover art and full persistence across restarts.
-- **macOS Universal Binary (`arm64` + `x86_64`) & Bundle Hardening**: `VOID.app` now ships with an embedded `AppIcon.icns`, `LSMinimumSystemVersion: 11.0`, and strict ad-hoc `codesign` verification for both Apple Silicon and Intel Macs.
-- **Windows Release Hardening**: Embedded PE `VERSIONINFO` metadata, replaced `rundll32.exe` URL launching with native Win32 `ShellExecuteW`, and tuned release symbol settings to reduce false-positive AV warnings.
-
----
-
-## 🆕 What's New in v1.2.0
-
-- **Multi-Platform Streaming Hub**
-  - **YouTube Music**: Fast native InnerTube audio resolver (`~160 ms`), official **Songs-only** search, 50-track infinite pagination, Guest mode, and one-click session auto-connect (including Zen, Firefox, Chrome, Edge, Brave, Opera, Vivaldi, or `cookies.txt`).
-  - **Spotify**: RFC 7636 PKCE OAuth2 login, Liked Songs, Search, `open.spotify.com/...` track/album/playlist links, and Guest mode.
-  - **Яндекс Музыка, Tidal & Qobuz**: Token/OAuth/Device Flow & email login, Hi-Res FLAC playback (Tidal/Qobuz), and Guest search.
-  - **Unified Streaming UI**: `List | Tiles | Compact` views, cover art toggle, infinite scroll pagination, and **pinnable / reorderable / hideable** sidebar tabs.
-- **Always-On Discord Rich Presence**: Native IPC integration (`Windows` Named Pipe / `Unix` socket) displaying current track, artist, source/quality badge, cover art with `void_logo` badge, live timestamps, and clickable links.
-- **Upgraded SpicyLyrics Karaoke & Search**: Smoother letter-by-letter animation and refined bloom, automatic YouTube title noise cleanup (`(Music Video)`, `[HD]`, etc.), bidirectional Cyrillic ↔ Latin matching, and direct Spotify Track ID fast-path lookup.
-- **Listening Statistics Tab**: Tracks total listening time, play counts, and top tracks, artists, albums, and genres.
-- **Queue, UX & Fullscreen Improvements**: Right-click **Play Next** & **Add to Queue**, **Confirmation Modals** for destructive resets/deletions, **3-second auto-hiding cursor** in Fullscreen, and `Maximized → Fullscreen` (`F11`/`Esc`) fix.
-- **Ultra Performance, Adaptive FPS & Auto-Updater**: One-click **Ultra Performance Mode**, automatic **Adaptive FPS** throttling on static screens, and built-in **GitHub Releases Update Checker**.
-- **Cross-Platform Port & Diagnostics**: Linux (MPRIS) and macOS (MediaPlayer/NowPlaying) support with GitHub Actions CI, plus privacy-safe **Error Logging & Diagnostics** (enabled by default, toggleable in Settings, with automatic token/username redaction, 1-click GitHub Issue reporting, and optional Webhook support).
+- **🎙️ Overhauled SpicyLyrics Karaoke (OpenGL 3.3 GPU Pipeline)**
+  - **5-Pass GPU Depth-of-Field & Letter Glow**: True 13-tap separable Gaussian depth-of-field blur on inactive lines (snapping instantly to crisp focus on hover), letter-exact additive GPU glow hugging every glyph contour, bold display typography, and a dynamic counter-rotating blurred album cover-art background shader in borderless `wide_home` layout.
+  - **Center-Anchored Cascade & Word Bounce**: Active lyrics anchor cleanly at the vertical center (including first & last lines) with staggered cascade wave scrolling, zero line-wrap jumps, and springy SpicyLyrics active-word bounce-up & settle-back motion.
+  - **Smart Matching**: Automatic YouTube title noise cleanup (`(Music Video)`, `[HD]`, etc.), bidirectional Cyrillic ↔ Latin lookup, and direct Spotify Track ID resolution.
+- **🍎 Native macOS Experience & Cross-Platform Controls**
+  - **macOS Native Chrome & Shortcuts**: Native top-left traffic-light buttons (`● ● ●`) with full-size transparent titlebar, native Spaces fullscreen, squircle corners, and edge resizing, plus top-bar **Back / Forward** (`‹` `›`) navigation buttons and full `⌘` shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌃⌘F`, `⌘,`, `⌘B`, `⌘[`, `⌘]`, `⌘←/→`, `⌘↑/↓`, `⌘F`).
+  - **Universal Packaging**: macOS Universal Binary (`arm64` + `x86_64`) with embedded `AppIcon.icns`, strict ad-hoc signing, and automatic discovery of Homebrew (`/opt/homebrew/bin`), MacPorts, `pipx`, WinGet, and Scoop tools.
+- **⚡ Near-Zero CPU in Tray & Virtualized Queue**
+  - **~0.0% Tray Idle CPU**: Fixed Windows hidden-in-tray `winit` event-loop spin via native Win32 `WM_TIMER` + `WM_PAINT` wakeup, redesigned compact dark tray popup (`196×146`) with working Quit while hidden, and zero-allocation audio output callbacks.
+  - **Redesigned Queue & Smooth Drag-and-Drop**: Virtualized `ScrollArea::show_rows` queue rendering (eliminating CPU spikes on large queues), smooth glide animations when reordering queues, playlists, and sidebar tabs, clickable artist/title navigation, and optional Sleep Timer.
+- **🌐 Multi-Platform Streaming Hub & Mixed Playlists**
+  - **5 Streaming Services in One Hub**: Unified support for **YouTube Music** (official Sign in with Google OAuth2 PKCE + `cookies.txt` `SAPISIDHASH` + zero-`ffmpeg` pure-Rust `Symphonia` HTTP streaming + Guest mode), **Spotify** (PKCE OAuth2 + direct links), **Яндекс Музыка**, **Tidal** (Device Flow / Hi-Res FLAC), and **Qobuz** — with clear auth status feedback and no silent cross-provider fallbacks.
+  - **Unified Local + Streaming Playlists & Favorites**: Save tracks, full albums, or entire streaming feeds into the same playlists and Favorites with persistent cover art and atomic OS-standard config storage (`%APPDATA%` / Application Support / XDG).
+- **📊 Discord Rich Presence, Listening Stats, Audio DSP & Diagnostics**
+  - Always-on native **Discord Rich Presence**, **Listening Statistics** tab, **Gapless Playback**, **Crossfade**, **ReplayGain / Loudness Normalization**, **Ultra Performance & Adaptive FPS** modes, built-in **GitHub Releases Auto-Updater**, and privacy-safe **Error Logging & Auto-Reporting** with automatic token/path redaction.
 
 ---
 
@@ -129,10 +125,15 @@
 
 ### Option 1 — Prebuilt Releases (Windows, Linux & macOS)
 1. Download the archive for your OS from the [**Releases**](https://github.com/noirphoria/void-hifi/releases) page:
-   - **Windows x64**: **`VOID-HiFi-v1.2.1-win64.zip`** (standalone `void_hifi.exe`, no installer required)
-   - **Linux x64**: **`VOID-HiFi-v1.2.1-linux-x64.tar.gz`** (`void_hifi` + `.desktop` launcher + icon)
-   - **macOS (Universal: Apple Silicon + Intel)**: **`VOID-HiFi-v1.2.1-macos.zip`** (`VOID.app` bundle)
+   - **Windows x64**: **`VOID-HiFi-v1.2.5-win64.zip`** (standalone `void_hifi.exe`, no installer required)
+   - **Linux x64**: **`VOID-HiFi-v1.2.5-linux-x64.tar.gz`** (`void_hifi` + `.desktop` launcher + icon)
+   - **macOS (Universal: Apple Silicon + Intel)**: **`VOID-HiFi-v1.2.5-macos.zip`** (`VOID.app` bundle)
 2. Extract and run — no installer required!
+
+**One-line macOS Terminal install (bypasses browser quarantine automatically):**
+```bash
+curl -L -o /tmp/VOID.zip "https://github.com/noirphoria/void-hifi/releases/download/v1.2.5/VOID-HiFi-v1.2.5-macos.zip" && rm -rf /Applications/VOID.app && ditto -xk /tmp/VOID.zip /Applications && xattr -cr /Applications/VOID.app && rm -f /tmp/VOID.zip && open /Applications/VOID.app
+```
 
 > **First-launch notes for unsigned open-source builds:**
 > - **macOS:** Because VOID is not notarized with a paid Apple Developer ID, Gatekeeper may warn *"app is damaged"* or *"unidentified developer"* after downloading via browser. Clear the browser quarantine flag once in Terminal and open normally:

@@ -232,12 +232,20 @@ pub enum SortField {
     Quality,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SmartPlaylistKind {
+    RecentlyPlayed,
+    TopPlayed,
+    LosslessHiRes,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NavTab {
     AllTracks,
     Favorites,
     Artists,
     Genres,
+    Smart(SmartPlaylistKind),
     Playlist(String),
 }
 

@@ -89,6 +89,7 @@ pub struct UiPreferences {
     pub visualizer_height: f32,
     pub visualizer_sensitivity: f32,
     pub show_seek_dot: bool,
+    pub show_sleep_timer_btn: bool,
     pub enable_dynamic_cover_border: bool,
 
     pub enable_custom_bg: bool,
@@ -157,6 +158,7 @@ impl Default for UiPreferences {
             visualizer_height: 0.70,
             visualizer_sensitivity: 1.0,
             show_seek_dot: true,
+            show_sleep_timer_btn: false,
             enable_dynamic_cover_border: false,
 
             enable_custom_bg: false,
@@ -225,6 +227,10 @@ pub struct AppConfig {
     pub eq_preamp_db: f32,
     pub eq_bands_db: [f32; EQ_BANDS],
     pub acoustic_mode: OutputAcousticMode,
+    #[serde(default)]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub normalize_loudness: bool,
     pub cover_dock_lifted: bool,
     pub always_on_top: bool,
     pub output_device_name: Option<String>,
@@ -241,6 +247,12 @@ pub struct AppConfig {
     pub enable_error_logging: bool,
     pub auto_send_error_reports: bool,
     pub error_report_webhook_url: String,
+    #[serde(default = "default_true")]
+    pub resume_last_session: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
 
     /// Kept separate on disk (`library_cache.json`) so `settings.json` saves instantaneously!
     #[serde(skip)]
@@ -274,6 +286,8 @@ impl Default for AppConfig {
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; EQ_BANDS],
             acoustic_mode: OutputAcousticMode::Direct,
+            crossfade_secs: 0.0,
+            normalize_loudness: false,
             cover_dock_lifted: false,
             always_on_top: false,
             output_device_name: None,
@@ -296,6 +310,9 @@ impl Default for AppConfig {
             enable_error_logging: true,
             auto_send_error_reports: true,
             error_report_webhook_url: String::new(),
+            resume_last_session: true,
+            minimize_to_tray: true,
+            global_hotkeys_enabled: true,
             cached_tracks: Vec::new(),
         }
     }
@@ -303,12 +320,21 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn app_data_dir() -> PathBuf {
-        let base = dirs::config_dir()
-            .or_else(dirs::data_local_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let dir = base.join("VoidHiFiPlayer");
-        let _ = fs::create_dir_all(&dir);
-        dir
+        #[cfg(test)]
+        {
+            let dir = std::env::temp_dir().join("void_hifi_unit_tests");
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+        #[cfg(not(test))]
+        {
+            let base = dirs::config_dir()
+                .or_else(dirs::data_local_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let dir = base.join("VoidHiFiPlayer");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        }
     }
 
     pub fn settings_path() -> PathBuf {
@@ -321,10 +347,27 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::settings_path();
+        let bak_path = path.with_extension("json.bak");
         let mut cfg = if let Ok(bytes) = fs::read(&path) {
-            serde_json::from_slice::<Self>(&bytes).unwrap_or_default()
+            match serde_json::from_slice::<Self>(&bytes) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    crate::error_log::record(
+                        "config.load",
+                        &format!("Failed to parse settings_v2.json: {err}"),
+                    );
+                    let _ = fs::write(path.with_extension("json.corrupt.bak"), &bytes);
+                    fs::read(&bak_path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+                        .unwrap_or_default()
+                }
+            }
         } else {
-            Self::default()
+            fs::read(&bak_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+                .unwrap_or_default()
         };
 
         cfg.ui_scale = cfg.ui_scale.clamp(0.75, 1.35);
@@ -336,6 +379,7 @@ impl AppConfig {
         for b in cfg.eq_bands_db.iter_mut() {
             *b = b.clamp(-12.0, 12.0);
         }
+        cfg.crossfade_secs = cfg.crossfade_secs.clamp(0.0, 10.0);
 
         if let Ok(cache_bytes) = fs::read(Self::library_cache_path()) {
             if let Ok(mut tracks) = serde_json::from_slice::<Vec<Track>>(&cache_bytes) {
@@ -379,6 +423,7 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn move_sidebar_tab(&mut self, id: SidebarTabId, delta: isize) -> bool {
         let Some(idx) = self.sidebar_tabs.iter().position(|e| e.id == id) else {
             return false;
@@ -388,6 +433,46 @@ impl AppConfig {
             return false;
         }
         self.sidebar_tabs.swap(idx, target as usize);
+        self.save();
+        true
+    }
+
+    pub fn reorder_sidebar_tab(&mut self, from_id: SidebarTabId, to_id: SidebarTabId) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let Some(from_idx) = self.sidebar_tabs.iter().position(|e| e.id == from_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.sidebar_tabs.iter().position(|e| e.id == to_id) else {
+            return false;
+        };
+        let item = self.sidebar_tabs.remove(from_idx);
+        self.sidebar_tabs.insert(to_idx, item);
+        self.save();
+        true
+    }
+
+    pub fn reorder_playlist_track(
+        &mut self,
+        playlist_id: &str,
+        from_path: &PathBuf,
+        to_path: &PathBuf,
+    ) -> bool {
+        if from_path == to_path {
+            return false;
+        }
+        let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) else {
+            return false;
+        };
+        let Some(from_idx) = pl.tracks.iter().position(|p| p == from_path) else {
+            return false;
+        };
+        let Some(to_idx) = pl.tracks.iter().position(|p| p == to_path) else {
+            return false;
+        };
+        let item = pl.tracks.remove(from_idx);
+        pl.tracks.insert(to_idx, item);
         self.save();
         true
     }
@@ -425,9 +510,15 @@ impl AppConfig {
     pub fn save(&self) {
         let path = Self::settings_path();
         if let Ok(json) = serde_json::to_vec_pretty(self) {
+            if path.exists() {
+                let _ = fs::copy(&path, path.with_extension("json.bak"));
+            }
             let tmp = path.with_extension("json.tmp");
             if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::write(&path, &json);
+                    let _ = fs::remove_file(&tmp);
+                }
             } else {
                 let _ = fs::write(&path, &json);
             }
@@ -591,6 +682,47 @@ impl AppConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SessionState {
+    pub last_track_path: Option<PathBuf>,
+    pub last_position_secs: f64,
+    pub queue_paths: Vec<PathBuf>,
+    pub current_queue_idx: Option<usize>,
+}
+
+impl SessionState {
+    pub fn session_path() -> PathBuf {
+        AppConfig::app_data_dir().join("session_state.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::session_path();
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(st) = serde_json::from_slice::<Self>(&bytes) {
+                return st;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::session_path();
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
+            } else {
+                let _ = fs::write(&path, &json);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +786,36 @@ mod tests {
                 .get(&st1.path)
                 .and_then(|s| s.cover_url.as_deref()),
             Some("https://img.example/1.jpg")
+        );
+    }
+
+    #[test]
+    fn session_state_roundtrip_and_tab_reorder() {
+        let mut cfg = AppConfig::default();
+        let first = cfg.sidebar_tabs[0].id;
+        let second = cfg.sidebar_tabs[1].id;
+        assert!(cfg.reorder_sidebar_tab(first, second));
+        assert_eq!(cfg.sidebar_tabs[1].id, first);
+
+        let st = SessionState {
+            last_track_path: Some(PathBuf::from("C:/Music/test.flac")),
+            last_position_secs: 42.5,
+            queue_paths: vec![PathBuf::from("C:/Music/test.flac")],
+            current_queue_idx: Some(0),
+        };
+        let json = serde_json::to_string(&st).expect("serialize session");
+        let parsed: SessionState = serde_json::from_str(&json).expect("deserialize session");
+        assert_eq!(parsed.last_position_secs, 42.5);
+        assert_eq!(parsed.current_queue_idx, Some(0));
+    }
+
+    #[test]
+    fn test_app_data_dir_is_isolated_from_real_appdata() {
+        let dir = AppConfig::app_data_dir();
+        assert!(dir.starts_with(std::env::temp_dir()));
+        assert_ne!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("VoidHiFiPlayer")
         );
     }
 }

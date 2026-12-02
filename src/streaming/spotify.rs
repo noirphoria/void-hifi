@@ -1,7 +1,5 @@
 use crate::models::Track;
-use crate::streaming::ytmusic::{
-    self, get_cached_stream_url, put_cached_stream_url, YtMusicAuthMode,
-};
+use crate::streaming::ytmusic::YtMusicAuthMode;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -393,7 +391,7 @@ fn spotify_http_get(url: &str, bearer_token: Option<&str>) -> Result<String, Str
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -403,7 +401,12 @@ fn spotify_http_get(url: &str, bearer_token: Option<&str>) -> Result<String, Str
     let mut child = cmd.spawn().map_err(|e| format!("Spotify curl error: {e}"))?;
     if let Some(tok) = bearer_token {
         if let Some(mut stdin) = child.stdin.take() {
-            let escaped = tok.trim().replace('\\', "\\\\").replace('"', "\\\"");
+            let clean = tok
+                .trim()
+                .strip_prefix("Bearer ")
+                .or_else(|| tok.trim().strip_prefix("bearer "))
+                .unwrap_or(tok.trim());
+            let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
             let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
         }
     }
@@ -411,9 +414,14 @@ fn spotify_http_get(url: &str, bearer_token: Option<&str>) -> Result<String, Str
         .wait_with_output()
         .map_err(|e| format!("Spotify wait error: {e}"))?;
     let full = String::from_utf8(out.stdout).map_err(|_| "Spotify UTF-8 error".to_string())?;
-    let (body, code_str) = full
-        .rsplit_once("\n__SP_CODE:")
-        .ok_or_else(|| "Spotify HTTP response truncated".to_string())?;
+    let (body, code_str) = full.rsplit_once("\n__SP_CODE:").ok_or_else(|| {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err_txt.is_empty() {
+            "Spotify HTTP response truncated".to_string()
+        } else {
+            format!("Spotify network error: {err_txt}")
+        }
+    })?;
     let status: u16 = code_str.trim().parse().unwrap_or(0);
     if !(200..300).contains(&status) {
         let api_msg = serde_json::from_str::<serde_json::Value>(body)
@@ -446,7 +454,7 @@ fn spotify_token_post(form_body: &str) -> Result<serde_json::Value, String> {
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -463,6 +471,14 @@ fn spotify_token_post(form_body: &str) -> Result<serde_json::Value, String> {
         .wait_with_output()
         .map_err(|e| format!("Spotify token wait error: {e}"))?;
     let text = String::from_utf8(out.stdout).map_err(|_| "Spotify token UTF-8 error".to_string())?;
+    if text.trim().is_empty() {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err_txt.is_empty() {
+            "Spotify token endpoint returned empty response".to_string()
+        } else {
+            format!("Spotify token network error: {err_txt}")
+        });
+    }
     let val: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Spotify token JSON error: {e}"))?;
     if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
@@ -523,6 +539,13 @@ pub fn run_pkce_oauth_login(client_id: &str, redirect_uri: &str) -> Result<Spoti
                 let req = String::from_utf8_lossy(&buf[..n]);
                 if let Some(first_line) = req.lines().next() {
                     if let Some(path_part) = first_line.split_whitespace().nth(1) {
+                        if path_part.starts_with("/favicon.ico") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                            continue;
+                        }
                         if let Some((_, query)) = path_part.split_once('?') {
                             for pair in query.split('&') {
                                 if let Some((k, v)) = pair.split_once('=') {
@@ -536,6 +559,13 @@ pub fn run_pkce_oauth_login(client_id: &str, redirect_uri: &str) -> Result<Spoti
                             }
                         }
                     }
+                }
+                if code_opt.is_none() && err_opt.is_none() {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                    continue;
                 }
                 let html = if err_opt.is_some() {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style='background:#0b0b0f;color:#f2f2f7;font-family:sans-serif;text-align:center;padding-top:18vh'><h2>VOID Hi-Fi</h2><p>Spotify authorization cancelled or failed. You can close this tab.</p></body></html>"
@@ -884,120 +914,24 @@ pub fn fetch_spotify_embed_tracks(kind: &str, id: &str) -> Result<Vec<SpotifyTra
     parse_spotify_embed_html(&html)
 }
 
-pub fn search_spotify_guest_page(
-    query: &str,
-    offset: usize,
-    limit: usize,
-) -> Result<(Vec<SpotifyTrack>, bool), String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let lim = limit.clamp(1, 50);
-    let url = format!(
-        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit={lim}&offset={offset}",
-        url_encode_query(q),
-    );
-    let body = spotify_http_get(&url, None)?;
-    let val: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Catalog search JSON error: {e}"))?;
-    let results = val
-        .get("results")
-        .and_then(|r| r.as_array())
-        .ok_or_else(|| "Catalog search results missing".to_string())?;
-
-    let mut out = Vec::with_capacity(results.len());
-    for item in results {
-        let Some(track_id) = item.get("trackId").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        let Some(title) = item.get("trackName").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let artist = item
-            .get("artistName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown Artist")
-            .to_string();
-        let album = item
-            .get("collectionName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let duration_secs = item
-            .get("trackTimeMillis")
-            .and_then(|v| v.as_f64())
-            .map(|ms| ms / 1000.0)
-            .unwrap_or(0.0);
-        let cover_url = item
-            .get("artworkUrl100")
-            .and_then(|v| v.as_str())
-            .map(|u| u.replace("100x100bb", "600x600bb"));
-        let explicit = item
-            .get("trackExplicitness")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s == "explicit");
-        let id = format!("it_{track_id}");
-        out.push(SpotifyTrack {
-            uri: format!("spotify:track:{id}"),
-            id,
-            title: title.trim().to_string(),
-            artist,
-            album,
-            duration_secs,
-            isrc: None,
-            cover_url,
-            explicit,
-        });
-    }
-    let has_more = results.len() >= lim;
-    Ok((out, has_more))
-}
-
 pub fn resolve_spotify_audio_url(
-    track_id: &str,
-    title: &str,
-    artist: &str,
-    ytm_auth: &YtMusicAuthMode,
+    _track_id: &str,
+    _title: &str,
+    _artist: &str,
+    _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
-    let cache_key = format!("sp:{track_id}");
-    if let Some(cached) = get_cached_stream_url(&cache_key) {
-        return Ok(cached);
-    }
-
-    let query = format!("{} {}", artist.trim(), title.trim())
-        .trim()
-        .to_string();
-    if query.is_empty() {
-        return Err("Empty Spotify track query".to_string());
-    }
-
-    let page = ytmusic::search_ytmusic_songs_batch(&query, None, 5, ytm_auth, 1)?;
-    let first = page
-        .tracks
-        .first()
-        .ok_or_else(|| format!("No playable stream found for {query}"))?;
-    let url = ytmusic::resolve_stream_audio_url(&first.video_id, ytm_auth)?;
-    put_cached_stream_url(&cache_key, &url);
-    Ok(url)
+    Err(
+        "Direct playback from Spotify servers is unavailable (Spotify audio streams are DRM-protected). Use YouTube Music, Yandex Music, Tidal, or Qobuz for direct streaming."
+            .to_string(),
+    )
 }
 
 pub fn prefetch_spotify_audio_url(
-    track_id: String,
-    title: String,
-    artist: String,
-    ytm_auth: YtMusicAuthMode,
+    _track_id: String,
+    _title: String,
+    _artist: String,
+    _ytm_auth: YtMusicAuthMode,
 ) {
-    let cache_key = format!("sp:{track_id}");
-    if track_id.is_empty() || get_cached_stream_url(&cache_key).is_some() {
-        return;
-    }
-    std::thread::Builder::new()
-        .name("void-spotify-prefetch".to_string())
-        .spawn(move || {
-            let _ = resolve_spotify_audio_url(&track_id, &title, &artist, &ytm_auth);
-        })
-        .ok();
 }
 
 fn parse_spotify_track_obj(obj: &serde_json::Value) -> Option<SpotifyTrack> {

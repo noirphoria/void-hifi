@@ -2,6 +2,37 @@
 
 All notable changes to **VOID** are documented in this file.
 
+## [v1.2.5] — 2026-12-02
+
+### Added
+- **Overhauled SpicyLyrics Karaoke (`OpenGL 3.3` GPU Pipeline)**:
+  - 5-pass GPU separable Gaussian depth-of-field blur on inactive lines (instant focus on hover), letter-exact additive GPU glow, bold display typography (`spicy_bold`), and counter-rotating blurred album cover-art shader in borderless `wide_home` layout.
+  - Center-anchored vertical alignment (including first & last lines), staggered cascade wave scrolling with zero line-wrap jumps, and springy SpicyLyrics active-word bounce-up & settle-back animation.
+- **Native macOS Window Chrome & Navigation**:
+  - Native top-left traffic-light buttons (`● ● ●`) with full-size transparent titlebar, native Spaces fullscreen, squircle corners, and edge resizing.
+  - Top-bar **Back / Forward** navigation buttons (`‹` `›`) and native `⌘` shortcuts (`⌘Q`, `⌘W`, `⌘M`, `⌃⌘F`, `⌘,`, `⌘B`, `⌘[`, `⌘]`, `⌘←/→`, `⌘↑/↓`, `⌘1/2`, `⌘F`).
+
+### Fixed & Improved
+- **~0.0% Tray Idle CPU & Virtualized Queue**:
+  - Eliminated Windows `SW_HIDE` `winit` `ControlFlow::Poll` spin via Win32 `WM_TIMER` + `WM_PAINT` wakeup, shrunk custom dark tray popup (`196×146`), fixed Quit while hidden, and removed per-callback audio allocations.
+  - Virtualized Queue Drawer (`ScrollArea::show_rows`) to eliminate CPU spikes on large queues, added smooth drag-and-drop glide reordering, clickable artist/title navigation, and optional Sleep Timer.
+- **Streaming Auth & Persistence**: Fixed provider authentication & search isolation across YouTube Music, Spotify, Яндекс Музыка, Tidal, and Qobuz, and isolated unit tests from overwriting real user settings in `%APPDATA%`.
+
+---
+
+## [v1.2.2] — 2026-12-02
+
+### Added
+- **Sign in with Google (OAuth 2.0 PKCE + YouTube Data API v3)**: Official browser-based Google login for YouTube Music Liked Tracks across Windows, macOS, and Linux without needing `yt-dlp` or browser cookie extraction.
+- **Native `cookies.txt` InnerTube Auth**: Pure-Rust `SAPISIDHASH` authentication with direct `cookies.txt` import on the main login row and Safari browser support on macOS.
+
+### Fixed & Improved
+- **Zero-`ffmpeg` Streaming Playback (macOS / Linux / Windows)**: Added a native `curl` + `Symphonia` HTTP stream decoder (`void_stream_cache`) and prioritized Symphonia-native M4A/AAC streams (including InnerTube iOS client fallback) when `ffmpeg` is not installed.
+- **Cross-Platform Tool Discovery**: Automatically resolves `ffmpeg`, `ffprobe`, and `yt-dlp` from `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `~/.local/bin`, and `~/Library/Python/*/bin` when launched from macOS Finder/Dock or Linux desktop launchers.
+- **Audio & Diagnostics**: Updated signal telemetry labels to report `CoreAudio` on macOS and `ALSA/Pulse` on Linux, and surfaced playback errors directly as UI toasts.
+
+---
+
 ## [v1.2.1] — 2026-12-01
 
 ### Added
