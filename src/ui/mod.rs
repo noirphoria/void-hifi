@@ -1,6 +1,8 @@
 pub mod diffuse;
 pub mod icons;
+pub mod redesign;
 pub mod spicy_karaoke;
+pub mod thumb_atlas;
 pub mod visualizer;
 
 use crate::audio::engine::UiSoundKind;
@@ -17,19 +19,64 @@ use std::sync::Arc;
 
 const NDOT_FONT_BYTES: &[u8] = include_bytes!("../../assets/ndot_nothing.ttf");
 
-pub const BG_SHELL: Color32 = Color32::from_rgb(9, 9, 11);
+pub const BG_SHELL: Color32 = Color32::from_rgb(7, 7, 13);
 pub const BG_ELEVATED: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 215);
 pub const BG_HOVER_SOFT: Color32 = Color32::from_rgb(28, 28, 33);
 pub const BG_ACTIVE_SOFT: Color32 = Color32::from_rgb(38, 38, 44);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);
-pub const BORDER_SOFT: Color32 = Color32::from_rgba_premultiplied(34, 34, 34, 34);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
+pub const BORDER_SOFT: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
 
 pub const PURE_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
 pub const PEARL_WHITE: Color32 = Color32::from_rgb(236, 236, 240);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(230, 230, 235);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 154, 162);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(96, 96, 104);
+
+const PANEL_OPACITY_MEM_KEY: &str = "void_panel_opacity";
+
+pub fn set_panel_opacity(ctx: &Context, op: f32) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_OPACITY_MEM_KEY), op.clamp(0.0, 1.0)));
+}
+
+pub fn current_panel_opacity(ctx: &Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::new(PANEL_OPACITY_MEM_KEY)))
+        .unwrap_or(0.90)
+        .clamp(0.0, 1.0)
+}
+
+#[inline]
+pub fn panel_surface_alpha(op: f32) -> u8 {
+    (op.clamp(0.0, 1.0) * 236.0).round().clamp(0.0, 236.0) as u8
+}
+
+#[inline]
+pub fn panel_border_alpha(op: f32, hover_t: f32) -> u8 {
+    (16.0 + op.clamp(0.0, 1.0) * 14.0 + hover_t * 20.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn paint_smoked_glass_row_frame(painter: &Painter, rect: Rect, rounding: u8, hover_t: f32) {
+    let op = current_panel_opacity(painter.ctx());
+    let base_a = panel_surface_alpha(op) as f32;
+    let lift_a = hover_t * 20.0 * op.max(0.25);
+    let fill_a = (base_a + lift_a).round().clamp(0.0, 245.0) as u8;
+    if fill_a > 0 {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(rounding),
+            Color32::from_rgba_unmultiplied(15, 16, 26, fill_a),
+        );
+    }
+    let brd_a = panel_border_alpha(op, hover_t);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(rounding),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, brd_a)),
+        egui::StrokeKind::Inside,
+    );
+}
 
 #[derive(Clone, Copy)]
 pub struct BloomCtx {
@@ -96,6 +143,17 @@ pub fn configure_soft_monochrome_theme(ctx: &Context, font_choice: FontChoice) {
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(6.0, 5.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    let mut sc = egui::style::ScrollStyle::floating();
+    sc.bar_width = 5.0;
+    sc.floating_width = 3.0;
+    sc.floating_allocated_width = 0.0;
+    sc.bar_outer_margin = 0.5;
+    sc.bar_inner_margin = 2.0;
+    sc.dormant_handle_opacity = 0.24;
+    sc.active_handle_opacity = 0.85;
+    sc.dormant_background_opacity = 0.0;
+    sc.active_background_opacity = 0.14;
+    style.spacing.scroll = sc;
     ctx.set_style(style);
 }
 
@@ -103,8 +161,17 @@ pub fn spicy_bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("spicy_bold".into()))
 }
 
+pub fn ui_semibold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("ui_semibold".into()))
+}
+
 pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
     let mut fonts = FontDefinitions::default();
+    fonts.font_data.remove("Hack");
+    fonts.font_data.remove("Ubuntu-Light");
+    for chain in fonts.families.values_mut() {
+        chain.retain(|name| name != "Hack" && name != "Ubuntu-Light");
+    }
     fonts.font_data.insert(
         "ndot_nothing".to_owned(),
         Arc::new(FontData::from_static(NDOT_FONT_BYTES)),
@@ -119,7 +186,7 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         None
     };
 
-    // Universal crisp Cyrillic + Latin + Unicode symbol fallbacks so NO font ever shows missing glyph boxes!
+    // Universal crisp Cyrillic + Latin fallback (loaded once, reused for SoftSans)
     if let Some(base_bytes) = try_load_first(&[
         r"C:\Windows\Fonts\segoeui.ttf",
         "/System/Library/Fonts/SFNS.ttf",
@@ -133,26 +200,38 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
             Arc::new(FontData::from_owned(base_bytes)),
         );
     }
-    if let Some(sym_bytes) = try_load_first(&[
-        r"C:\Windows\Fonts\seguisym.ttf",
-        "/System/Library/Fonts/Apple Symbols.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+
+    // Monospace font (loaded once, reused when TechnicalMono is selected)
+    if let Some(mono_bytes) = try_load_first(&[
+        r"C:\Windows\Fonts\CascadiaCode.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
     ]) {
         fonts.font_data.insert(
-            "fallback_symbols".to_owned(),
-            Arc::new(FontData::from_owned(sym_bytes)),
+            "soft_mono".to_owned(),
+            Arc::new(FontData::from_owned(mono_bytes)),
         );
     }
 
     let primary_bytes_opt: Option<Vec<u8>> = match choice {
-        FontChoice::SoftSans => try_load_first(&[
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ]),
+        FontChoice::SoftSans => {
+            if fonts.font_data.contains_key("fallback_segoe") {
+                None
+            } else {
+                try_load_first(&[
+                    r"C:\Windows\Fonts\arial.ttf",
+                    "/System/Library/Fonts/SFNS.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                ])
+            }
+        }
         FontChoice::LightSans => try_load_first(&[
             r"C:\Windows\Fonts\segoeuil.ttf",
             r"C:\Windows\Fonts\segoeuisl.ttf",
@@ -169,7 +248,6 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         ]),
         FontChoice::HumanistSans => try_load_first(&[
             r"C:\Windows\Fonts\calibri.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
             "/System/Library/Fonts/Supplemental/GillSans.ttc",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ]),
@@ -181,13 +259,11 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         ]),
         FontChoice::ClassicTrebuchet => try_load_first(&[
             r"C:\Windows\Fonts\trebuc.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
             "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf",
         ]),
         FontChoice::ElegantCandara => try_load_first(&[
             r"C:\Windows\Fonts\Candara.ttf",
             r"C:\Windows\Fonts\corbel.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
             "/System/Library/Fonts/Optima.ttc",
         ]),
         FontChoice::EditorialSerif => try_load_first(&[
@@ -198,20 +274,16 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
             "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         ]),
-        FontChoice::TechnicalMono => try_load_first(&[
-            r"C:\Windows\Fonts\CascadiaCode.ttf",
-            r"C:\Windows\Fonts\CascadiaMono.ttf",
-            r"C:\Windows\Fonts\consola.ttf",
-            "/System/Library/Fonts/Menlo.ttc",
-            "/System/Library/Fonts/SFNSMono.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        ]),
+        FontChoice::TechnicalMono => None,
     };
 
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
         prop.clear();
         if choice == FontChoice::NothingDot {
             prop.push("ndot_nothing".to_owned());
+        } else if choice == FontChoice::TechnicalMono && fonts.font_data.contains_key("soft_mono")
+        {
+            prop.push("soft_mono".to_owned());
         } else if let Some(bytes) = primary_bytes_opt {
             fonts.font_data.insert(
                 "selected_primary".to_owned(),
@@ -222,11 +294,7 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         if fonts.font_data.contains_key("fallback_segoe") {
             prop.push("fallback_segoe".to_owned());
         }
-        if fonts.font_data.contains_key("fallback_symbols") {
-            prop.push("fallback_symbols".to_owned());
-        }
-        // Keep egui's built-in Ubuntu/NotoEmoji at the tail for rare math/emoji symbols
-        prop.push("Ubuntu-Light".to_owned());
+        prop.push("emoji-icon-font".to_owned());
         prop.push("NotoEmoji-Regular".to_owned());
     }
 
@@ -251,38 +319,49 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
     if fonts.font_data.contains_key("fallback_segoe") {
         spicy_bold_chain.push("fallback_segoe".to_owned());
     }
-    if fonts.font_data.contains_key("fallback_symbols") {
-        spicy_bold_chain.push("fallback_symbols".to_owned());
-    }
-    spicy_bold_chain.push("Ubuntu-Light".to_owned());
+    spicy_bold_chain.push("emoji-icon-font".to_owned());
     spicy_bold_chain.push("NotoEmoji-Regular".to_owned());
     fonts
         .families
         .insert(FontFamily::Name("spicy_bold".into()), spicy_bold_chain);
 
-    if let Some(mono_bytes) = try_load_first(&[
-        r"C:\Windows\Fonts\CascadiaCode.ttf",
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+    let mut semibold_chain: Vec<String> = Vec::new();
+    if let Some(sb_bytes) = try_load_first(&[
+        r"C:\Windows\Fonts\seguisb.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ]) {
         fonts.font_data.insert(
-            "soft_mono".to_owned(),
-            Arc::new(FontData::from_owned(mono_bytes)),
+            "ui_semibold_primary".to_owned(),
+            Arc::new(FontData::from_owned(sb_bytes)),
         );
-        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-            mono.insert(0, "soft_mono".to_owned());
-            if fonts.font_data.contains_key("fallback_segoe") {
-                mono.push("fallback_segoe".to_owned());
-            }
-            if fonts.font_data.contains_key("fallback_symbols") {
-                mono.push("fallback_symbols".to_owned());
-            }
+        semibold_chain.push("ui_semibold_primary".to_owned());
+    } else if fonts.font_data.contains_key("spicy_bold_primary") {
+        semibold_chain.push("spicy_bold_primary".to_owned());
+    }
+    if choice != FontChoice::NothingDot && fonts.font_data.contains_key("selected_primary") {
+        semibold_chain.push("selected_primary".to_owned());
+    }
+    if fonts.font_data.contains_key("fallback_segoe") {
+        semibold_chain.push("fallback_segoe".to_owned());
+    }
+    semibold_chain.push("emoji-icon-font".to_owned());
+    semibold_chain.push("NotoEmoji-Regular".to_owned());
+    fonts
+        .families
+        .insert(FontFamily::Name("ui_semibold".into()), semibold_chain);
+
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        mono.clear();
+        if fonts.font_data.contains_key("soft_mono") {
+            mono.push("soft_mono".to_owned());
         }
+        if fonts.font_data.contains_key("fallback_segoe") {
+            mono.push("fallback_segoe".to_owned());
+        }
+        mono.push("emoji-icon-font".to_owned());
+        mono.push("NotoEmoji-Regular".to_owned());
     }
 
     ctx.set_fonts(fonts);
@@ -352,11 +431,11 @@ pub fn draw_motion_blurred_text(
     blur_amount: f32,
 ) {
     let speed = velocity.length();
-    if blur_amount > 0.02 && speed > 28.0 {
-        let shutter = clamp_vec_len(velocity * (0.022 * blur_amount), 24.0 * blur_amount);
-        for &(scale, weight) in &[(-0.90_f32, 0.06_f32), (-0.55, 0.11), (-0.25, 0.18)] {
+    if blur_amount > 0.02 && speed > 14.0 {
+        let shutter = clamp_vec_len(velocity * (0.026 * blur_amount), 30.0 * blur_amount);
+        for &(scale, weight) in &[(-0.95_f32, 0.08_f32), (-0.62, 0.14), (-0.34, 0.22), (-0.14, 0.30)] {
             let ghost_pos = pos + shutter * scale;
-            let alpha = ((color.a() as f32) * weight * blur_amount).clamp(2.0, 120.0) as u8;
+            let alpha = ((color.a() as f32) * weight * blur_amount).clamp(4.0, 145.0) as u8;
             painter.text(
                 ghost_pos,
                 align,
@@ -380,16 +459,27 @@ pub fn draw_motion_blurred_rect(
 ) {
     let speed = velocity.length();
     let cr = CornerRadius::same(rounding);
-    if blur_amount > 0.02 && speed > 30.0 {
-        let shutter = clamp_vec_len(velocity * (0.020 * blur_amount), 20.0 * blur_amount);
-        for &(scale, weight) in &[(-0.85_f32, 0.07_f32), (-0.42, 0.14)] {
+    if blur_amount > 0.02 && speed > 14.0 {
+        let shutter = clamp_vec_len(velocity * (0.024 * blur_amount), 28.0 * blur_amount);
+        let base_a = (fill.a().max(68)) as f32;
+        for &(scale, weight) in &[(-0.95_f32, 0.08_f32), (-0.65, 0.14), (-0.38, 0.22), (-0.16, 0.30)] {
             let shifted = rect.translate(shutter * scale);
-            let a = ((fill.a() as f32) * weight * blur_amount) as u8;
-            if a > 2 {
-                painter.rect_filled(
+            let a = (base_a * weight * blur_amount).clamp(3.0, 140.0) as u8;
+            painter.rect_filled(
+                shifted,
+                cr,
+                Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), a),
+            );
+            if stroke.width > 0.0 {
+                let sa = ((stroke.color.a().max(48) as f32) * weight * blur_amount).clamp(2.0, 96.0) as u8;
+                painter.rect_stroke(
                     shifted,
                     cr,
-                    Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), a),
+                    Stroke::new(
+                        stroke.width,
+                        Color32::from_rgba_unmultiplied(stroke.color.r(), stroke.color.g(), stroke.color.b(), sa),
+                    ),
+                    egui::StrokeKind::Inside,
                 );
             }
         }
@@ -437,23 +527,133 @@ pub fn emit_slider_tick(ctx: &Context, norm: f32) {
 }
 
 pub fn emit_scroll_tick(ctx: &Context, scroll_delta_y: f32) {
-    if scroll_delta_y.abs() < 3.0 {
+    if scroll_delta_y.abs() < 2.2 {
         return;
     }
     let now = ctx.input(|i| i.time);
-    let fire = ctx.data_mut(|d| {
-        let id = egui::Id::new("void_sfx_scroll_ts");
-        let prev = d.get_temp::<f64>(id).unwrap_or(0.0);
-        if now - prev > 0.065 {
-            d.insert_temp(id, now);
-            true
+    let kind_opt = ctx.data_mut(|d| {
+        let ts_id = egui::Id::new("void_sfx_scroll_ts");
+        let streak_id = egui::Id::new("void_sfx_scroll_streak");
+        let prev = d.get_temp::<f64>(ts_id).unwrap_or(0.0);
+        let mut streak = d.get_temp::<u32>(streak_id).unwrap_or(0);
+        if now - prev > 0.24 {
+            streak = 0;
+        }
+        let min_gap = if streak >= 3 { 0.048 } else { 0.062 };
+        if now - prev > min_gap {
+            streak = streak.saturating_add(1);
+            d.insert_temp(ts_id, now);
+            d.insert_temp(streak_id, streak);
+            let kind = if scroll_delta_y.abs() >= 68.0 && streak <= 2 {
+                UiSoundKind::ScrollFlick
+            } else if streak >= 3 {
+                match (streak - 3) % 4 {
+                    0 => UiSoundKind::ScrollGlideLow,
+                    1 => UiSoundKind::ScrollGlideMid,
+                    2 => UiSoundKind::ScrollGlideHigh,
+                    _ => UiSoundKind::ScrollGlideMid,
+                }
+            } else {
+                UiSoundKind::ScrollTick
+            };
+            Some(kind)
         } else {
-            false
+            None
         }
     });
-    if fire {
-        emit_ui_sfx(ctx, UiSoundKind::ScrollTick);
+    if let Some(kind) = kind_opt {
+        emit_ui_sfx(ctx, kind);
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct AnchoredMidPan {
+    pub anchor: egui::Pos2,
+    pub layer: Option<egui::LayerId>,
+    pub delta: egui::Vec2,
+}
+
+fn apply_anchored_mid_pan_impl(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash,
+    allow_v: bool,
+    allow_h: bool,
+) {
+    let delta_key = egui::Id::new("void_mid_pan_delta");
+    let target_key = egui::Id::new("void_mid_pan_target_id");
+    let Some(pan) = ui.ctx().data(|d| d.get_temp::<AnchoredMidPan>(delta_key)) else {
+        return;
+    };
+    if pan.delta.length_sq() <= 0.001 {
+        return;
+    }
+    let my_id = egui::Id::new("void_mid_pan_sa").with(salt);
+    let locked = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<egui::Id>>(target_key))
+        .flatten();
+    if let Some(lock_id) = locked {
+        if lock_id != my_id {
+            return;
+        }
+    } else {
+        if let Some(req_layer) = pan.layer {
+            if req_layer.order != egui::Order::Tooltip && ui.layer_id() != req_layer {
+                return;
+            }
+        }
+        if allow_h && !allow_v && pan.delta.x.abs() <= pan.delta.y.abs() {
+            return;
+        }
+        let clip = ui.clip_rect();
+        let max_r = ui.max_rect();
+        let hit_rect = Rect::from_min_max(
+            Pos2::new(
+                if allow_h {
+                    clip.left()
+                } else {
+                    clip.left().max(max_r.left())
+                },
+                if allow_v {
+                    clip.top()
+                } else {
+                    clip.top().max(max_r.top())
+                },
+            ),
+            Pos2::new(
+                if allow_h {
+                    clip.right()
+                } else {
+                    clip.right().min(max_r.right())
+                },
+                if allow_v {
+                    clip.bottom()
+                } else {
+                    clip.bottom().min(max_r.bottom())
+                },
+            ),
+        );
+        if !hit_rect.contains(pan.anchor) {
+            return;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(target_key, Some(my_id)));
+    }
+    let eff_delta = egui::Vec2::new(
+        if allow_h { pan.delta.x } else { 0.0 },
+        if allow_v { pan.delta.y } else { 0.0 },
+    );
+    if eff_delta.length_sq() > 0.0001 {
+        ui.scroll_with_delta_animation(eff_delta, egui::style::ScrollAnimation::none());
+    }
+    ui.ctx().data_mut(|d| d.remove_temp::<AnchoredMidPan>(delta_key));
+}
+
+pub fn apply_anchored_mid_pan(ui: &mut egui::Ui, salt: impl std::hash::Hash) {
+    apply_anchored_mid_pan_impl(ui, salt, true, false);
+}
+
+pub fn apply_anchored_mid_pan_horiz(ui: &mut egui::Ui, salt: impl std::hash::Hash) {
+    apply_anchored_mid_pan_impl(ui, salt, false, true);
 }
 
 pub fn take_pending_ui_sfx(ctx: &Context) -> Option<UiSoundKind> {
@@ -461,17 +661,7 @@ pub fn take_pending_ui_sfx(ctx: &Context) -> Option<UiSoundKind> {
         let id = egui::Id::new("void_pending_ui_sfx");
         let raw = d.get_temp::<u8>(id)?;
         d.remove::<u8>(id);
-        match raw {
-            1 => Some(UiSoundKind::SoftTap),
-            2 => Some(UiSoundKind::ToggleOn),
-            3 => Some(UiSoundKind::ToggleOff),
-            4 => Some(UiSoundKind::TabSwitch),
-            5 => Some(UiSoundKind::SliderTick),
-            6 => Some(UiSoundKind::KeyType),
-            7 => Some(UiSoundKind::KeyBackspace),
-            8 => Some(UiSoundKind::ScrollTick),
-            _ => None,
-        }
+        UiSoundKind::from_u8(raw)
     })
 }
 
@@ -486,7 +676,11 @@ pub fn soft_pill_button_accent(
     accent: Color32,
     bloom: BloomCtx,
 ) -> Response {
-    let font = FontId::proportional(12.0);
+    let font = if active || filled_accent {
+        ui_semibold_font(12.0)
+    } else {
+        FontId::proportional(12.0)
+    };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), PEARL_WHITE);
@@ -498,69 +692,76 @@ pub fn soft_pill_button_accent(
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     let hover_t = ui.ctx().animate_bool_with_time_and_easing(
-        ui.make_persistent_id(id_salt),
+        resp.id.with("hov"),
         resp.hovered(),
+        0.16,
+        egui::emath::easing::cubic_out,
+    );
+    let press_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("prs"),
+        resp.is_pointer_button_down_on(),
+        0.09,
+        egui::emath::easing::cubic_out,
+    );
+    let active_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("act"),
+        active,
         0.18,
         egui::emath::easing::cubic_out,
     );
-    let down = if resp.is_pointer_button_down_on() {
-        0.7
-    } else {
-        0.0
-    };
-    let draw_rect = rect.shrink(down);
-    let r_f32 = (draw_rect.height() * 0.44).clamp(8.0, 16.0);
+    let _ = id_salt;
+    let draw_rect = rect.expand(hover_t * 1.1).shrink(press_t * 1.1);
+    let r_f32 = (draw_rect.height() * 0.48).clamp(8.0, 16.0);
     let rounding = CornerRadius::same(r_f32 as u8);
+    let _ = bloom;
 
-    if bloom.is_on() && (filled_accent || (active && hover_t > 0.05)) {
-        paint_gaussian_bloom(
-            ui.painter(),
-            bloom.tex,
-            draw_rect,
-            accent,
-            bloom.strength
-                * if filled_accent {
-                    0.42 + hover_t * 0.25
-                } else {
-                    hover_t * 0.25
-                },
-        );
-    }
-
+    let op = current_panel_opacity(ui.ctx());
     let (fill, border_col, text_col) = if filled_accent {
-        let boosted = Color32::from_rgb(
-            (accent.r() as f32 + (255.0 - accent.r() as f32) * hover_t * 0.18) as u8,
-            (accent.g() as f32 + (255.0 - accent.g() as f32) * hover_t * 0.18) as u8,
-            (accent.b() as f32 + (255.0 - accent.b() as f32) * hover_t * 0.18) as u8,
-        );
-        (boosted, Color32::TRANSPARENT, contrast_fg(boosted))
-    } else if active {
+        let _ = accent;
         (
             Color32::from_rgba_unmultiplied(
-                accent.r(),
-                accent.g(),
-                accent.b(),
-                (32.0 + hover_t * 20.0) as u8,
+                255,
+                255,
+                255,
+                (238.0 + hover_t * 17.0 - press_t * 22.0).round() as u8,
             ),
-            Color32::from_rgba_unmultiplied(
-                accent.r(),
-                accent.g(),
-                accent.b(),
-                (110.0 + hover_t * 60.0) as u8,
-            ),
-            accent,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+            Color32::from_rgb(12, 12, 20),
         )
     } else {
-        let brd_a = (18.0 + hover_t * 42.0) as u8;
-        let txt_g = (158.0 + hover_t * 82.0) as u8;
+        let fill_a =
+            ((3.0 + op * 14.0) + active_t * (10.0 + op * 14.0) + hover_t * 15.0 - press_t * 6.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+        let brd_a = (12.0 + op * 8.0 + active_t * 20.0 + hover_t * 20.0)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let txt_a = (206.0 + active_t * 36.0 + hover_t * 49.0)
+            .clamp(0.0, 255.0)
+            .round() as u8;
         (
-            Color32::from_rgba_unmultiplied(24, 24, 29, (165.0 + hover_t * 50.0) as u8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
             Color32::from_rgba_unmultiplied(255, 255, 255, brd_a),
-            Color32::from_gray(txt_g),
+            Color32::from_rgba_unmultiplied(255, 255, 255, txt_a),
         )
     };
 
     ui.painter().rect_filled(draw_rect, rounding, fill);
+    if !filled_accent && (active_t > 0.02 || hover_t > 0.02) {
+        let sheen_a = ((active_t * 24.0 + hover_t * 18.0) * 0.7).round() as u8;
+        if sheen_a > 0 {
+            let rim_in = (r_f32 * 0.55).max(5.0);
+            if draw_rect.width() > rim_in * 2.0 + 4.0 {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(draw_rect.left() + rim_in, draw_rect.top() + 1.0),
+                        Pos2::new(draw_rect.right() - rim_in, draw_rect.top() + 1.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, sheen_a)),
+                );
+            }
+        }
+    }
     if border_col.a() > 0 {
         ui.painter().rect_stroke(
             draw_rect,
@@ -583,6 +784,138 @@ pub fn soft_pill_button_accent(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn soft_icon_pill_button_accent(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    icon: Icon,
+    label: &str,
+    min_size: Vec2,
+    active: bool,
+    filled_accent: bool,
+    accent: Color32,
+    bloom: BloomCtx,
+) -> Response {
+    let font = if active || filled_accent {
+        ui_semibold_font(12.0)
+    } else {
+        FontId::proportional(12.0)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), PEARL_WHITE);
+    let icon_sz = (min_size.y * 0.44).clamp(10.5, 14.0);
+    let gap = if label.is_empty() { 0.0 } else { 6.0 };
+    let content_w = icon_sz + gap + galley.size().x;
+    let desired = Vec2::new(
+        (content_w + 20.0).max(min_size.x),
+        (galley.size().y + 10.0).max(min_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let hover_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("hov"),
+        resp.hovered(),
+        0.16,
+        egui::emath::easing::cubic_out,
+    );
+    let press_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("prs"),
+        resp.is_pointer_button_down_on(),
+        0.09,
+        egui::emath::easing::cubic_out,
+    );
+    let active_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("act"),
+        active,
+        0.18,
+        egui::emath::easing::cubic_out,
+    );
+    let _ = id_salt;
+    let draw_rect = rect.expand(hover_t * 1.1).shrink(press_t * 1.1);
+    let r_f32 = (draw_rect.height() * 0.48).clamp(8.0, 16.0);
+    let rounding = CornerRadius::same(r_f32 as u8);
+    let _ = bloom;
+
+    let op = current_panel_opacity(ui.ctx());
+    let (fill, border_col, text_col) = if filled_accent {
+        let _ = accent;
+        (
+            Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (238.0 + hover_t * 17.0 - press_t * 22.0).round() as u8,
+            ),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+            Color32::from_rgb(12, 12, 20),
+        )
+    } else {
+        let fill_a =
+            ((3.0 + op * 14.0) + active_t * (10.0 + op * 14.0) + hover_t * 15.0 - press_t * 6.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+        let brd_a = (12.0 + op * 8.0 + active_t * 20.0 + hover_t * 20.0)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let txt_a = (206.0 + active_t * 36.0 + hover_t * 49.0)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+            Color32::from_rgba_unmultiplied(255, 255, 255, brd_a),
+            Color32::from_rgba_unmultiplied(255, 255, 255, txt_a),
+        )
+    };
+
+    ui.painter().rect_filled(draw_rect, rounding, fill);
+    if !filled_accent && (active_t > 0.02 || hover_t > 0.02) {
+        let sheen_a = ((active_t * 24.0 + hover_t * 18.0) * 0.7).round() as u8;
+        if sheen_a > 0 {
+            let rim_in = (r_f32 * 0.55).max(5.0);
+            if draw_rect.width() > rim_in * 2.0 + 4.0 {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(draw_rect.left() + rim_in, draw_rect.top() + 1.0),
+                        Pos2::new(draw_rect.right() - rim_in, draw_rect.top() + 1.0),
+                    ],
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, sheen_a),
+                    ),
+                );
+            }
+        }
+    }
+    if border_col.a() > 0 {
+        ui.painter().rect_stroke(
+            draw_rect,
+            rounding,
+            Stroke::new(1.0_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let start_x = draw_rect.center().x - content_w * 0.5;
+    let icon_center = Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y);
+    paint_icon(ui.painter(), icon_center, icon_sz, icon, text_col);
+    if !label.is_empty() {
+        let text_x = start_x + icon_sz + gap;
+        ui.painter().text(
+            Pos2::new(text_x, draw_rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            text_col,
+        );
+    }
+    if resp.clicked() {
+        emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn soft_icon_button_accent(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
@@ -598,12 +931,25 @@ pub fn soft_icon_button_accent(
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     let hover_t = ui.ctx().animate_bool_with_time_and_easing(
-        ui.make_persistent_id(id_salt),
+        resp.id.with("hov"),
         resp.hovered(),
+        0.16,
+        egui::emath::easing::cubic_out,
+    );
+    let press_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("prs"),
+        resp.is_pointer_button_down_on(),
+        0.09,
+        egui::emath::easing::cubic_out,
+    );
+    let active_t = ui.ctx().animate_bool_with_time_and_easing(
+        resp.id.with("act"),
+        active,
         0.18,
         egui::emath::easing::cubic_out,
     );
-    let scale = 1.0 + hover_t * 0.04 - if resp.is_pointer_button_down_on() { 0.05 } else { 0.0 };
+    let _ = id_salt;
+    let scale = 1.0 + hover_t * 0.065 - press_t * 0.09;
     let center = rect.center();
     let painter = ui.painter();
 
@@ -615,7 +961,7 @@ pub fn soft_icon_button_accent(
                 bloom.tex,
                 Rect::from_center_size(center, Vec2::splat(rad * 2.0)),
                 accent,
-                bloom.strength * (0.52 + hover_t * 0.35),
+                bloom.strength * (0.48 + hover_t * 0.35 - press_t * 0.15),
             );
         } else if hover_t > 0.01 {
             painter.circle_filled(
@@ -630,56 +976,84 @@ pub fn soft_icon_button_accent(
             );
         }
         painter.circle_filled(center, rad, accent);
+        painter.circle_stroke(
+            center,
+            rad,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + hover_t * 48.0) as u8),
+            ),
+        );
         paint_icon(painter, center, icon_size * scale, icon, contrast_fg(accent));
     } else {
-        let cr = CornerRadius::same((box_size * 0.34) as u8);
-        if active {
+        let cr = CornerRadius::same((box_size * 0.36) as u8);
+        let draw_rect = rect.expand(hover_t * 0.9).shrink(press_t * 1.1);
+        if active_t > 0.01 {
             if bloom.is_on() {
                 paint_gaussian_bloom(
                     painter,
                     bloom.tex,
-                    rect,
+                    draw_rect,
                     accent,
-                    bloom.strength * (0.30 + hover_t * 0.18),
+                    bloom.strength * (0.30 + hover_t * 0.18) * active_t,
                 );
             }
-            // Dark smoked backing guarantees crisp icon contrast even over bright translucent cover shaders!
             painter.rect_filled(
-                rect,
+                draw_rect,
                 cr,
-                Color32::from_rgba_unmultiplied(12, 12, 16, 178),
+                Color32::from_rgba_unmultiplied(12, 12, 16, (176.0 * active_t).round() as u8),
             );
             painter.rect_filled(
-                rect,
+                draw_rect,
                 cr,
                 Color32::from_rgba_unmultiplied(
                     accent.r(),
                     accent.g(),
                     accent.b(),
-                    (36.0 + hover_t * 22.0) as u8,
+                    ((34.0 + hover_t * 22.0) * active_t).round() as u8,
                 ),
             );
             painter.rect_stroke(
-                rect,
+                draw_rect,
                 cr,
                 Stroke::new(
                     1.0_f32,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 135),
+                    Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        (135.0 * active_t).round() as u8,
+                    ),
                 ),
                 egui::StrokeKind::Inside,
             );
-        } else if hover_t > 0.01 {
-            painter.rect_filled(
-                rect,
-                cr,
-                Color32::from_rgba_unmultiplied(255, 255, 255, (hover_t * 18.0) as u8),
+        }
+        if active_t < 0.99 && (hover_t > 0.01 || press_t > 0.01) {
+            let idle_fade = 1.0 - active_t;
+            let rad = (box_size * 0.48) * (1.0 - press_t * 0.06);
+            painter.circle_filled(
+                center,
+                rad,
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    255,
+                    255,
+                    ((hover_t * 24.0 + press_t * 10.0) * idle_fade).round() as u8,
+                ),
             );
         }
-        let icon_col = if active {
-            accent
-        } else {
-            Color32::from_gray((152.0 + hover_t * 92.0) as u8)
-        };
+        let idle_c = Color32::from_rgba_unmultiplied(
+            255,
+            255,
+            255,
+            (188.0 + hover_t * 67.0).clamp(0.0, 255.0).round() as u8,
+        );
+        let icon_col = Color32::from_rgba_unmultiplied(
+            ((idle_c.r() as f32) + ((accent.r() as f32 - idle_c.r() as f32) * active_t)).round() as u8,
+            ((idle_c.g() as f32) + ((accent.g() as f32 - idle_c.g() as f32) * active_t)).round() as u8,
+            ((idle_c.b() as f32) + ((accent.b() as f32 - idle_c.b() as f32) * active_t)).round() as u8,
+            ((idle_c.a() as f32) + ((255.0 - idle_c.a() as f32) * active_t)).round() as u8,
+        );
         paint_icon(painter, center, icon_size * scale, icon, icon_col);
     }
 
@@ -781,19 +1155,9 @@ pub fn soft_param_row(
     );
 
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(255, 255, 255, (13.0 + hover_t * 12.0) as u8),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
+    paint_smoked_glass_row_frame(painter, rect, 14, hover_t);
 
-    let text_col = Color32::from_gray((175.0 + anim_on * 58.0 + hover_t * 12.0).min(244.0) as u8);
+    let text_col = Color32::from_gray((182.0 + anim_on * 58.0 + hover_t * 12.0).min(248.0) as u8);
     let txt_clip = painter.with_clip_rect(label_zone.shrink2(Vec2::new(4.0, 0.0)));
     txt_clip.text(
         Pos2::new(rect.left() + 14.0, rect.center().y),
@@ -829,32 +1193,36 @@ pub fn soft_param_row(
             }
         }
 
+        let sl_hov = ui.ctx().animate_bool_with_time_and_easing(
+            ui.make_persistent_id((&id_salt, "sl_hov")),
+            sl_resp.hovered() || sl_resp.dragged(),
+            0.14,
+            egui::emath::easing::cubic_out,
+        );
         let norm = ((*val_ref - min_v) / (max_v - min_v).max(1e-5)).clamp(0.0, 1.0);
         let sl_cy = sl_rect.center().y;
-        let fill_x = sl_rect.left() + sl_rect.width() * norm;
-        let active_alpha = if *enabled { 1.0 } else { 0.35 };
-        let line_col = Color32::from_rgba_unmultiplied(
-            accent.r(),
-            accent.g(),
-            accent.b(),
-            (235.0 * active_alpha) as u8,
+        let line_h = 3.5 + sl_hov * 1.5;
+        let sl_line = Rect::from_center_size(sl_rect.center(), Vec2::new(sl_rect.width(), line_h));
+        let fill_w = sl_line.width() * norm;
+        let fill_x = sl_line.left() + fill_w;
+        painter.rect_filled(
+            sl_line,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 32),
         );
-
-        painter.line_segment(
-            [Pos2::new(sl_rect.left(), sl_cy), Pos2::new(sl_rect.right(), sl_cy)],
-            Stroke::new(2.2_f32, Color32::from_gray(52)),
-        );
-        if norm > 0.005 {
-            painter.line_segment(
-                [Pos2::new(sl_rect.left(), sl_cy), Pos2::new(fill_x, sl_cy)],
-                Stroke::new(2.2_f32, line_col),
+        if fill_w > 1.0 {
+            let line_col = if *enabled {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 232)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+            };
+            painter.rect_filled(
+                Rect::from_min_size(sl_line.min, Vec2::new(fill_w, line_h)),
+                CornerRadius::same(3),
+                line_col,
             );
         }
-        let dot_r = if sl_resp.hovered() || sl_resp.dragged() {
-            4.2
-        } else {
-            3.0
-        };
+        let dot_r = 3.8 + sl_hov * 2.0;
         painter.circle_filled(
             Pos2::new(fill_x, sl_cy),
             dot_r,
@@ -867,31 +1235,20 @@ pub fn soft_param_row(
             Align2::RIGHT_CENTER,
             format!("{pct}%"),
             FontId::monospace(10.0),
-            if *enabled { TEXT_SECONDARY } else { TEXT_DIM },
+            if *enabled { PEARL_WHITE } else { TEXT_SECONDARY },
         );
     }
 
-    // Toggle Switch Capsule
-    if bloom.is_on() && anim_on > 0.2 {
-        paint_gaussian_bloom(
-            painter,
-            bloom.tex,
-            sw_rect,
-            accent,
-            bloom.strength * anim_on * 0.32,
-        );
-    }
-    let track_col = Color32::from_rgb(
-        (36.0 + (accent.r() as f32 - 36.0) * anim_on) as u8,
-        (36.0 + (accent.g() as f32 - 36.0) * anim_on) as u8,
-        (40.0 + (accent.b() as f32 - 40.0) * anim_on) as u8,
-    );
+    // Apple Pill Toggle Switch Capsule
+    let _ = (accent, bloom);
+    let sw_fill_a = (26.0 + anim_on * 226.0).round() as u8;
+    let track_col = Color32::from_rgba_unmultiplied(255, 255, 255, sw_fill_a);
     painter.rect_filled(sw_rect, CornerRadius::same(10), track_col);
     let knob_x = sw_rect.left() + 9.5 + anim_on * (sw_w - 19.0);
     let knob_col = if anim_on > 0.5 {
-        contrast_fg(accent)
+        Color32::from_rgb(12, 12, 20)
     } else {
-        Color32::from_gray(175)
+        PURE_WHITE
     };
     painter.circle_filled(Pos2::new(knob_x, sw_rect.center().y), 6.8, knob_col);
 
@@ -987,19 +1344,9 @@ pub fn soft_param_row_deferred(
     );
 
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(255, 255, 255, (13.0 + hover_t * 12.0) as u8),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
+    paint_smoked_glass_row_frame(painter, rect, 14, hover_t);
 
-    let text_col = Color32::from_gray((175.0 + anim_on * 58.0 + hover_t * 12.0).min(244.0) as u8);
+    let text_col = Color32::from_gray((182.0 + anim_on * 58.0 + hover_t * 12.0).min(248.0) as u8);
     painter
         .with_clip_rect(label_zone.shrink2(Vec2::new(4.0, 0.0)))
         .text(
@@ -1047,33 +1394,38 @@ pub fn soft_param_row_deferred(
         }
     }
 
+    let dsl_hov = ui.ctx().animate_bool_with_time_and_easing(
+        ui.make_persistent_id((&id_salt, "dsl_hov")),
+        sl_resp.hovered() || sl_resp.dragged(),
+        0.14,
+        egui::emath::easing::cubic_out,
+    );
     let norm = ((*pending_val - min_v) / (max_v - min_v).max(1e-5)).clamp(0.0, 1.0);
     let sl_cy = sl_rect.center().y;
-    let fill_x = sl_rect.left() + sl_rect.width() * norm;
-    let active_alpha = if *enabled { 1.0 } else { 0.35 };
-    let line_col = Color32::from_rgba_unmultiplied(
-        accent.r(),
-        accent.g(),
-        accent.b(),
-        (235.0 * active_alpha) as u8,
+    let line_h = 3.5 + dsl_hov * 1.5;
+    let sl_line = Rect::from_center_size(sl_rect.center(), Vec2::new(sl_rect.width(), line_h));
+    let fill_w = sl_line.width() * norm;
+    let fill_x = sl_line.left() + fill_w;
+    painter.rect_filled(
+        sl_line,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 32),
     );
-    painter.line_segment(
-        [Pos2::new(sl_rect.left(), sl_cy), Pos2::new(sl_rect.right(), sl_cy)],
-        Stroke::new(2.2_f32, Color32::from_gray(52)),
-    );
-    if norm > 0.005 {
-        painter.line_segment(
-            [Pos2::new(sl_rect.left(), sl_cy), Pos2::new(fill_x, sl_cy)],
-            Stroke::new(2.2_f32, line_col),
+    if fill_w > 1.0 {
+        let line_col = if *enabled {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 232)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+        };
+        painter.rect_filled(
+            Rect::from_min_size(sl_line.min, Vec2::new(fill_w, line_h)),
+            CornerRadius::same(3),
+            line_col,
         );
     }
     painter.circle_filled(
         Pos2::new(fill_x, sl_cy),
-        if sl_resp.hovered() || sl_resp.dragged() {
-            4.5
-        } else {
-            3.0
-        },
+        3.8 + dsl_hov * 2.0,
         if *enabled { PURE_WHITE } else { TEXT_DIM },
     );
 
@@ -1084,7 +1436,7 @@ pub fn soft_param_row_deferred(
         format!("{pct}%"),
         FontId::monospace(10.0),
         if sl_resp.dragged() {
-            accent
+            PURE_WHITE
         } else if *enabled {
             TEXT_SECONDARY
         } else {
@@ -1092,26 +1444,15 @@ pub fn soft_param_row_deferred(
         },
     );
 
-    if bloom.is_on() && anim_on > 0.2 {
-        paint_gaussian_bloom(
-            painter,
-            bloom.tex,
-            sw_rect,
-            accent,
-            bloom.strength * anim_on * 0.32,
-        );
-    }
-    let track_col = Color32::from_rgb(
-        (36.0 + (accent.r() as f32 - 36.0) * anim_on) as u8,
-        (36.0 + (accent.g() as f32 - 36.0) * anim_on) as u8,
-        (40.0 + (accent.b() as f32 - 40.0) * anim_on) as u8,
-    );
+    let _ = (accent, bloom);
+    let sw_fill_a = (26.0 + anim_on * 226.0).round() as u8;
+    let track_col = Color32::from_rgba_unmultiplied(255, 255, 255, sw_fill_a);
     painter.rect_filled(sw_rect, CornerRadius::same(10), track_col);
     let knob_x = sw_rect.left() + 9.5 + anim_on * (sw_w - 19.0);
     let d_knob_col = if anim_on > 0.5 {
-        contrast_fg(accent)
+        Color32::from_rgb(12, 12, 20)
     } else {
-        Color32::from_gray(175)
+        PURE_WHITE
     };
     painter.circle_filled(Pos2::new(knob_x, sw_rect.center().y), 6.8, d_knob_col);
 
@@ -1151,144 +1492,6 @@ pub fn handle_frameless_window_resize(ctx: &Context, win_rect: Rect, is_maximize
     }
 }
 
-struct Star3D {
-    x: f32,
-    y: f32,
-    z: f32,
-    base_size: f32,
-    twinkle_phase: f32,
-}
-
-pub struct Starfield3D {
-    stars: Vec<Star3D>,
-    cam_x: f32,
-    cam_y: f32,
-    cam_vx: f32,
-    cam_vy: f32,
-    last_time: f64,
-}
-
-impl Starfield3D {
-    pub fn new() -> Self {
-        let mut stars = Vec::with_capacity(110);
-        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next_unit = || -> f32 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((seed >> 40) as u32 as f32) / ((1u32 << 24) as f32)
-        };
-
-        for _ in 0..110 {
-            stars.push(Star3D {
-                x: (next_unit() * 2.0 - 1.0) * 1.25,
-                y: (next_unit() * 2.0 - 1.0) * 1.25,
-                z: 0.22 + next_unit() * 0.78,
-                base_size: 0.50 + next_unit() * 0.80,
-                twinkle_phase: next_unit() * std::f32::consts::TAU,
-            });
-        }
-
-        Self {
-            stars,
-            cam_x: 0.0,
-            cam_y: 0.0,
-            cam_vx: 0.0,
-            cam_vy: 0.0,
-            last_time: 0.0,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_and_paint(
-        &mut self,
-        painter: &Painter,
-        rect: Rect,
-        pointer_pos: Option<Pos2>,
-        now: f64,
-        audio_rms: f32,
-        intensity: f32,
-        tint: Color32,
-    ) -> bool {
-        let intensity = intensity.clamp(0.05, 1.5);
-        let dt = if self.last_time > 0.0 {
-            (now - self.last_time).clamp(0.001, 0.05) as f32
-        } else {
-            0.016
-        };
-        self.last_time = now;
-
-        let parallax_amt = 0.055 * intensity;
-        let (target_x, target_y) = if let Some(p) = pointer_pos {
-            let nx = ((p.x - rect.center().x) / (rect.width().max(1.0) * 0.5)).clamp(-1.0, 1.0);
-            let ny = ((p.y - rect.center().y) / (rect.height().max(1.0) * 0.5)).clamp(-1.0, 1.0);
-            (nx * parallax_amt, ny * parallax_amt)
-        } else {
-            (0.0, 0.0)
-        };
-
-        let stiffness = 32.0_f32;
-        let damping = 11.5_f32;
-        let fx = (target_x - self.cam_x) * stiffness - self.cam_vx * damping;
-        let fy = (target_y - self.cam_y) * stiffness - self.cam_vy * damping;
-        self.cam_vx += fx * dt;
-        self.cam_vy += fy * dt;
-        self.cam_x += self.cam_vx * dt;
-        self.cam_y += self.cam_vy * dt;
-
-        let cam_speed = (self.cam_vx * self.cam_vx + self.cam_vy * self.cam_vy).sqrt();
-        let z_speed = (0.0030 + audio_rms * 0.006) * intensity;
-        let cx = rect.center().x;
-        let cy = rect.center().y;
-        let half_w = rect.width() * 0.5;
-        let half_h = rect.height() * 0.5;
-        let t = now as f32;
-
-        for star in &mut self.stars {
-            star.z -= z_speed * dt;
-            if star.z < 0.22 {
-                star.z += 0.78;
-            }
-
-            let inv_z = 1.0 / star.z;
-            let proj_x = (star.x - self.cam_x) * inv_z * 0.58;
-            let proj_y = (star.y - self.cam_y) * inv_z * 0.58;
-
-            let sx = cx + proj_x * half_w;
-            let sy = cy + proj_y * half_h;
-            let pos = Pos2::new(sx, sy);
-            if !rect.contains(pos) {
-                continue;
-            }
-
-            let closeness = ((1.0 - star.z) / 0.78).clamp(0.0, 1.0);
-            let twinkle = 0.72 + 0.28 * (t * 0.9 + star.twinkle_phase).sin();
-            let alpha = ((18.0 + closeness * 92.0) * twinkle * intensity).clamp(6.0, 145.0) as u8;
-            let radius = (star.base_size * (0.55 + closeness * 0.70)).clamp(0.45, 1.5);
-            let col = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), alpha);
-
-            if cam_speed > 0.025 {
-                let streak = Vec2::new(self.cam_vx, self.cam_vy) * (inv_z * 3.6);
-                let clamped = clamp_vec_len(streak, 3.8);
-                if clamped.length() > 0.7 {
-                    let trail_alpha = ((alpha as f32) * 0.13).clamp(2.0, 18.0) as u8;
-                    painter.line_segment(
-                        [pos, pos + clamped],
-                        Stroke::new(
-                            radius * 0.70,
-                            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), trail_alpha),
-                        ),
-                    );
-                }
-            }
-
-            painter.circle_filled(pos, radius, col);
-        }
-
-        cam_speed > 0.008
-    }
-}
-
 /// Perceptual relative luminance (0..1) of an sRGB color.
 pub fn rel_luminance(c: Color32) -> f32 {
     (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
@@ -1303,7 +1506,7 @@ pub fn negative_ink(bg_lum: f32) -> Color32 {
     }
 }
 
-/// Settings row with a dual-knob range slider (e.g. Diffuse "Speed (min – max)").
+/// Settings row with a dual-knob range slider (e.g. Diffuse "Speed (min - max)").
 #[allow(clippy::too_many_arguments)]
 pub fn soft_dual_range_row(
     ui: &mut Ui,
@@ -1316,12 +1519,13 @@ pub fn soft_dual_range_row(
     accent: Color32,
 ) -> bool {
     let mut changed = false;
-    let desired = Vec2::new(ui.available_width().clamp(180.0, 620.0), 42.0);
+    let desired = Vec2::new(ui.available_width().max(180.0), 44.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    let sl_w = (rect.width() * 0.34).clamp(76.0, 198.0);
+    let val_w = 72.0_f32;
+    let sl_w = (rect.width() * 0.28).clamp(84.0, 170.0);
     let sl_rect = Rect::from_min_max(
-        Pos2::new(rect.right() - 16.0 - sl_w, rect.center().y - 12.0),
-        Pos2::new(rect.right() - 16.0, rect.center().y + 12.0),
+        Pos2::new(rect.right() - 14.0 - val_w - sl_w, rect.center().y - 12.0),
+        Pos2::new(rect.right() - 14.0 - val_w, rect.center().y + 12.0),
     );
     let drag_id = ui.make_persistent_id((&id_salt, "dual_drag"));
     let knob_id = ui.make_persistent_id((&id_salt, "dual_knob"));
@@ -1330,31 +1534,55 @@ pub fn soft_dual_range_row(
         .on_hover_cursor(CursorIcon::PointingHand);
 
     let span = (hi - lo).max(1e-5);
+    let min_gap = (span * 0.05).max(0.02).min(span * 0.45);
+    *min_v = (*min_v).clamp(lo, (hi - min_gap).max(lo));
+    *max_v = (*max_v).clamp((*min_v + min_gap).min(hi), hi);
+
     let to_x = |v: f32| sl_rect.left() + ((v - lo) / span).clamp(0.0, 1.0) * sl_rect.width();
     let min_x = to_x(*min_v);
     let max_x = to_x(*max_v);
 
-    if let Some(p) = resp.interact_pointer_pos() {
-        if resp.drag_started() || resp.clicked() || resp.is_pointer_button_down_on() {
-            let use_max = if resp.drag_started() || resp.clicked() {
-                let pick = (p.x - max_x).abs() < (p.x - min_x).abs();
+    let ptr_opt = resp
+        .interact_pointer_pos()
+        .or_else(|| {
+            if resp.dragged() {
+                ui.ctx().input(|i| i.pointer.latest_pos())
+            } else {
+                None
+            }
+        });
+
+    let active_drag = resp.drag_started() || resp.dragged() || resp.clicked();
+    if active_drag {
+        if let Some(p) = ptr_opt {
+            let use_max = if resp.drag_started() || (resp.clicked() && !resp.drag_stopped()) {
+                let pick = if p.x >= max_x {
+                    true
+                } else if p.x <= min_x {
+                    false
+                } else {
+                    (p.x - max_x).abs() < (p.x - min_x).abs()
+                };
                 ui.data_mut(|d| d.insert_temp(knob_id, pick));
                 pick
             } else {
                 ui.data(|d| d.get_temp::<bool>(knob_id)).unwrap_or(false)
             };
-            let v = lo + ((p.x - sl_rect.left()) / sl_rect.width()).clamp(0.0, 1.0) * span;
-            let min_gap = span * 0.04;
+            let v = lo + ((p.x - sl_rect.left()) / sl_rect.width().max(1.0)).clamp(0.0, 1.0) * span;
             if use_max {
-                *max_v = v.max(*min_v + min_gap).min(hi);
+                *max_v = v.clamp((*min_v + min_gap).min(hi), hi);
             } else {
-                *min_v = v.min(*max_v - min_gap).max(lo);
+                *min_v = v.clamp(lo, (*max_v - min_gap).max(lo));
             }
-            emit_slider_tick(ui.ctx(), ((p.x - sl_rect.left()) / sl_rect.width()).clamp(0.0, 1.0));
+            emit_slider_tick(
+                ui.ctx(),
+                ((p.x - sl_rect.left()) / sl_rect.width().max(1.0)).clamp(0.0, 1.0),
+            );
             changed = true;
         }
     }
 
+    let active_knob = ui.data(|d| d.get_temp::<bool>(knob_id));
     let hover_t = ui.ctx().animate_bool_with_time_and_easing(
         ui.make_persistent_id((&id_salt, "dual_h")),
         resp.hovered() || resp.dragged(),
@@ -1362,44 +1590,158 @@ pub fn soft_dual_range_row(
         egui::emath::easing::cubic_out,
     );
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(255, 255, 255, (13.0 + hover_t * 12.0) as u8),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
-    painter.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(sl_rect.left() - 8.0, rect.bottom())))
+    paint_smoked_glass_row_frame(painter, rect, 14, hover_t);
+    painter
+        .with_clip_rect(Rect::from_min_max(
+            rect.min,
+            Pos2::new((sl_rect.left() - 8.0).max(rect.left() + 40.0), rect.bottom()),
+        ))
         .text(
             Pos2::new(rect.left() + 14.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(12.8),
-            Color32::from_gray(232),
+            Color32::from_gray((220.0 + hover_t * 28.0).min(248.0) as u8),
         );
 
     let cy = sl_rect.center().y;
     let (min_x, max_x) = (to_x(*min_v), to_x(*max_v));
-    painter.line_segment(
-        [Pos2::new(sl_rect.left(), cy), Pos2::new(sl_rect.right(), cy)],
-        Stroke::new(2.2_f32, Color32::from_gray(52)),
+    let line_h = 3.5 + hover_t * 1.5;
+    let dr_line = Rect::from_center_size(sl_rect.center(), Vec2::new(sl_rect.width(), line_h));
+    painter.rect_filled(
+        dr_line,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 32),
     );
-    painter.line_segment(
-        [Pos2::new(min_x, cy), Pos2::new(max_x, cy)],
-        Stroke::new(3.0_f32, accent),
-    );
-    let kr = 3.2 + hover_t * 1.0;
-    for x in [min_x, max_x] {
+    if max_x > min_x + 1.0 {
         painter.rect_filled(
-            Rect::from_center_size(Pos2::new(x, cy), Vec2::new(kr * 0.9, kr * 4.2)),
-            CornerRadius::same(2),
-            PURE_WHITE,
+            Rect::from_min_max(
+                Pos2::new(min_x, cy - line_h * 0.5),
+                Pos2::new(max_x, cy + line_h * 0.5),
+            ),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 232),
         );
     }
+    let kr = 4.6 + hover_t * 1.4;
+    for (idx, x) in [(false, min_x), (true, max_x)] {
+        let is_active_k = resp.dragged() && active_knob == Some(idx);
+        if is_active_k || hover_t > 0.1 {
+            painter.circle_stroke(
+                Pos2::new(x, cy),
+                kr + 1.8,
+                Stroke::new(
+                    1.2_f32,
+                    Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        if is_active_k { 200 } else { (hover_t * 120.0) as u8 },
+                    ),
+                ),
+            );
+        }
+        painter.circle_filled(Pos2::new(x, cy), kr, PURE_WHITE);
+    }
+
+    painter.text(
+        Pos2::new(rect.right() - 14.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("{:.2}-{:.2}", *min_v, *max_v),
+        FontId::monospace(10.0),
+        Color32::from_rgba_unmultiplied(235, 235, 245, 195),
+    );
+    changed
+}
+
+pub fn soft_slider_row(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    val_ref: &mut f32,
+    min_v: f32,
+    max_v: f32,
+    accent: Color32,
+) -> bool {
+    let h = 44.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let sl_w = (rect.width() * 0.25).clamp(76.0, 140.0);
+    let pct_w = 42.0_f32;
+    let sl_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - pct_w - sl_w * 0.5 - 14.0, rect.center().y),
+        Vec2::new(sl_w, 24.0),
+    );
+    let resp = ui
+        .interact(
+            sl_rect,
+            ui.make_persistent_id((&id_salt, "ssl_drag")),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+
+    let mut changed = false;
+    if resp.clicked() || resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let norm = ((p.x - sl_rect.left()) / sl_rect.width()).clamp(0.0, 1.0);
+            *val_ref = min_v + norm * (max_v - min_v);
+            emit_slider_tick(ui.ctx(), norm);
+            changed = true;
+        }
+    }
+
+    let hover_t = ui.ctx().animate_bool_with_time_and_easing(
+        ui.make_persistent_id((&id_salt, "ssl_h")),
+        resp.hovered() || resp.dragged(),
+        0.16,
+        egui::emath::easing::cubic_out,
+    );
+    let _ = accent;
+    let painter = ui.painter();
+    paint_smoked_glass_row_frame(painter, rect, 14, hover_t);
+
+    painter
+        .with_clip_rect(Rect::from_min_max(
+            rect.min,
+            Pos2::new((sl_rect.left() - 8.0).max(rect.left() + 40.0), rect.bottom()),
+        ))
+        .text(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.8),
+            Color32::from_gray((220.0 + hover_t * 28.0).min(248.0) as u8),
+        );
+
+    let norm = ((*val_ref - min_v) / (max_v - min_v).max(1e-5)).clamp(0.0, 1.0);
+    let cy = sl_rect.center().y;
+    let line_h = 3.5 + hover_t * 1.5;
+    let sl_line = Rect::from_center_size(sl_rect.center(), Vec2::new(sl_rect.width(), line_h));
+    let fill_w = sl_line.width() * norm;
+    let fill_x = sl_line.left() + fill_w;
+    painter.rect_filled(
+        sl_line,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+    );
+    if fill_w > 1.0 {
+        painter.rect_filled(
+            Rect::from_min_size(sl_line.min, Vec2::new(fill_w, line_h)),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+        );
+    }
+    let kr = 4.2 + hover_t * 1.6;
+    painter.circle_filled(Pos2::new(fill_x, cy), kr, PURE_WHITE);
+
+    let pct_val = (val_ref.clamp(min_v, max_v) * 100.0).round() as i32;
+    painter.text(
+        Pos2::new(rect.right() - 14.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("{pct_val}%"),
+        FontId::monospace(10.5),
+        Color32::from_rgba_unmultiplied(235, 235, 245, 195),
+    );
+
     changed
 }
 
@@ -1419,6 +1761,119 @@ mod tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.label("VOID Hi-Fi • Артист ↑ ↓ ← 96kHz/24b");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn anchored_mid_pan_locks_distinct_scroll_areas_in_same_parent() {
+        let ctx = Context::default();
+        let delta_key = egui::Id::new("void_mid_pan_delta");
+        let target_key = egui::Id::new("void_mid_pan_target_id");
+
+        let mut left_offset_y = 0.0_f32;
+        let mut right_offset_y = 0.0_f32;
+
+        // Frames 1-2 inject anchored mid-pan deltas; Frame 3 settles ScrollArea::begin offset commit
+        for (step, (anchor_x, dy)) in [
+            (450.0_f32, -120.0_f32),
+            (450.0_f32, -80.0_f32),
+            (450.0_f32, 0.0_f32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if dy.abs() > 0.001 {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        delta_key,
+                        AnchoredMidPan {
+                            anchor: egui::Pos2::new(anchor_x, 200.0),
+                            layer: None,
+                            delta: egui::Vec2::new(0.0, dy),
+                        },
+                    );
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(step as f64 * 0.016),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(800.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(
+                            egui::Rect::from_min_max(
+                                egui::Pos2::new(0.0, 0.0),
+                                egui::Pos2::new(200.0, 400.0),
+                            ),
+                        ));
+                        let out_l = egui::ScrollArea::vertical()
+                            .id_salt("sb_full_body_scroll")
+                            .show(&mut left_ui, |ui| {
+                                apply_anchored_mid_pan(ui, "sb_full_body_scroll");
+                                ui.allocate_space(egui::Vec2::new(180.0, 2000.0));
+                            });
+                        left_offset_y = out_l.state.offset.y;
+
+                        let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(
+                            egui::Rect::from_min_max(
+                                egui::Pos2::new(220.0, 0.0),
+                                egui::Pos2::new(780.0, 400.0),
+                            ),
+                        ));
+                        let out_r = egui::ScrollArea::vertical()
+                            .id_salt("adaptive_list_scroll")
+                            .show(&mut right_ui, |ui| {
+                                apply_anchored_mid_pan(ui, "adaptive_list_scroll");
+                                ui.allocate_space(egui::Vec2::new(500.0, 2000.0));
+                            });
+                        right_offset_y = out_r.state.offset.y;
+                    });
+                },
+            );
+        }
+
+        // Run one more layout frame so scroll_with_delta_animation applies on ScrollArea end/begin
+        assert!(
+            left_offset_y.abs() < 0.01,
+            "Sidebar must NOT steal mid-pan from right pane (got left={left_offset_y})"
+        );
+        assert!(
+            right_offset_y > 150.0,
+            "Right pane should receive all mid-pan deltas across frames (got right={right_offset_y})"
+        );
+        let locked = ctx.data(|d| d.get_temp::<Option<egui::Id>>(target_key)).flatten();
+        assert_eq!(locked, Some(egui::Id::new("void_mid_pan_sa").with("adaptive_list_scroll")));
+    }
+
+    #[test]
+    fn vector_icons_and_ui_symbols_render_cleanly() {
+        let ctx = Context::default();
+        for fc in FontChoice::ALL {
+            apply_font_choice(&ctx, fc);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("• · ± × … ← → ↑ ↓");
+                    let p = ui.painter();
+                    for ic in [
+                        Icon::Sparkle,
+                        Icon::Check,
+                        Icon::DragGrip,
+                        Icon::Play,
+                        Icon::Pause,
+                        Icon::Shuffle,
+                        Icon::Edit,
+                        Icon::Refresh,
+                        Icon::NavBack,
+                    ] {
+                        paint_icon(p, Pos2::new(32.0, 32.0), 14.0, ic, PURE_WHITE);
+                    }
                 });
             });
         }

@@ -77,6 +77,9 @@ impl YtMusicTrack {
             codec: "YT Music".to_string(),
             is_lossless: false,
             has_lrc: false,
+            file_size: 0,
+            file_mtime_secs: 0,
+            search_blob: String::new(),
         };
         t.normalize_artists();
         t

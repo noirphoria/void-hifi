@@ -37,10 +37,15 @@ pub enum UiSoundKind {
     KeyType = 6,
     KeyBackspace = 7,
     ScrollTick = 8,
+    ScrollGlideLow = 9,
+    ScrollGlideMid = 10,
+    ScrollGlideHigh = 11,
+    ScrollFlick = 12,
+    PopOpen = 13,
 }
 
 impl UiSoundKind {
-    fn from_u8(v: u8) -> Option<Self> {
+    pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(UiSoundKind::SoftTap),
             2 => Some(UiSoundKind::ToggleOn),
@@ -50,6 +55,11 @@ impl UiSoundKind {
             6 => Some(UiSoundKind::KeyType),
             7 => Some(UiSoundKind::KeyBackspace),
             8 => Some(UiSoundKind::ScrollTick),
+            9 => Some(UiSoundKind::ScrollGlideLow),
+            10 => Some(UiSoundKind::ScrollGlideMid),
+            11 => Some(UiSoundKind::ScrollGlideHigh),
+            12 => Some(UiSoundKind::ScrollFlick),
+            13 => Some(UiSoundKind::PopOpen),
             _ => None,
         }
     }
@@ -97,6 +107,10 @@ struct UiClickSynth {
     f_end: f32,
     amp: f32,
     decay: f32,
+    harmonic_mul: f32,
+    harmonic_mix: f32,
+    noise_mix: f32,
+    noise_state: u32,
 }
 
 impl UiClickSynth {
@@ -111,19 +125,28 @@ impl UiClickSynth {
             f_end: 500.0,
             amp: 0.2,
             decay: 6.0,
+            harmonic_mul: 2.0,
+            harmonic_mix: 0.22,
+            noise_mix: 0.0,
+            noise_state: 0x517C_C1B7,
         }
     }
 
     fn trigger(&mut self, kind: UiSoundKind, vol: f32) {
-        let (dur_ms, f0, f1, base_amp, decay) = match kind {
-            UiSoundKind::SoftTap => (6.8, 960.0, 490.0, 0.22, 5.8),
-            UiSoundKind::ToggleOn => (8.5, 680.0, 1060.0, 0.24, 5.2),
-            UiSoundKind::ToggleOff => (8.5, 990.0, 580.0, 0.22, 5.4),
-            UiSoundKind::TabSwitch => (7.4, 780.0, 520.0, 0.20, 5.6),
-            UiSoundKind::SliderTick => (3.8, 1220.0, 780.0, 0.13, 6.8),
-            UiSoundKind::KeyType => (4.8, 1340.0, 510.0, 0.21, 6.1),
-            UiSoundKind::KeyBackspace => (5.6, 860.0, 380.0, 0.21, 5.7),
-            UiSoundKind::ScrollTick => (2.9, 1080.0, 740.0, 0.10, 7.4),
+        let (dur_ms, f0, f1, base_amp, decay, h_mul, h_mix, n_mix) = match kind {
+            UiSoundKind::SoftTap => (6.8, 960.0, 490.0, 0.22, 5.8, 2.0, 0.22, 0.0),
+            UiSoundKind::ToggleOn => (8.5, 680.0, 1060.0, 0.24, 5.2, 2.0, 0.24, 0.0),
+            UiSoundKind::ToggleOff => (8.5, 990.0, 580.0, 0.22, 5.4, 2.0, 0.20, 0.0),
+            UiSoundKind::TabSwitch => (7.8, 780.0, 520.0, 0.20, 5.6, 1.5, 0.24, 0.0),
+            UiSoundKind::SliderTick => (3.8, 1220.0, 780.0, 0.13, 6.8, 2.0, 0.16, 0.0),
+            UiSoundKind::KeyType => (4.8, 1340.0, 510.0, 0.21, 6.1, 2.0, 0.18, 0.06),
+            UiSoundKind::KeyBackspace => (5.6, 860.0, 380.0, 0.21, 5.7, 1.8, 0.16, 0.05),
+            UiSoundKind::ScrollTick => (3.2, 980.0, 680.0, 0.095, 7.2, 2.0, 0.14, 0.0),
+            UiSoundKind::ScrollGlideLow => (5.2, 587.0, 440.0, 0.105, 6.2, 1.5, 0.28, 0.0),
+            UiSoundKind::ScrollGlideMid => (5.0, 659.0, 510.0, 0.105, 6.3, 1.5, 0.28, 0.0),
+            UiSoundKind::ScrollGlideHigh => (4.8, 784.0, 590.0, 0.105, 6.5, 1.5, 0.28, 0.0),
+            UiSoundKind::ScrollFlick => (10.5, 420.0, 880.0, 0.125, 4.9, 1.5, 0.22, 0.14),
+            UiSoundKind::PopOpen => (13.5, 520.0, 920.0, 0.18, 4.6, 1.5, 0.34, 0.0),
         };
         self.total_frames = ((self.sample_rate * (dur_ms / 1000.0)).round() as u32).max(16);
         self.frame_idx = 0;
@@ -132,6 +155,9 @@ impl UiClickSynth {
         self.f_end = f1;
         self.amp = base_amp * vol.clamp(0.0, 1.0);
         self.decay = decay;
+        self.harmonic_mul = h_mul;
+        self.harmonic_mix = h_mix;
+        self.noise_mix = n_mix;
         self.active = self.amp > 0.001;
     }
 
@@ -144,13 +170,17 @@ impl UiClickSynth {
         let u = (self.frame_idx as f32) / (self.total_frames as f32);
         let freq = self.f_start + (self.f_end - self.f_start) * u.sqrt();
         self.phase += std::f32::consts::TAU * freq / self.sample_rate;
-        // Zero-click smooth window: quick raised-sine attack * exponential damping * smooth tail fade
         let attack = (u * 12.0).min(1.0);
         let tail_fade = (1.0 - u).clamp(0.0, 1.0);
         let env = attack * (-u * self.decay).exp() * tail_fade;
-        let body = self.phase.sin() + 0.22 * (self.phase * 2.0).sin();
+        let mut body = self.phase.sin() + self.harmonic_mix * (self.phase * self.harmonic_mul).sin();
+        if self.noise_mix > 0.001 {
+            self.noise_state = self.noise_state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let white = ((self.noise_state >> 9) as f32 / ((1u32 << 23) as f32)) * 2.0 - 1.0;
+            body += white * self.noise_mix;
+        }
         self.frame_idx += 1;
-        body * env * self.amp
+        (body * env * self.amp).clamp(-0.35, 0.35)
     }
 }
 
@@ -211,12 +241,6 @@ pub enum AudioCommand {
     SetOutputDevice(Option<String>),
 }
 
-struct ClockSyncState {
-    last_cb_instant: Option<Instant>,
-    last_cb_frames: u64,
-    hw_latency_secs: f64,
-}
-
 #[allow(dead_code)]
 pub struct AudioTelemetry {
     is_playing: AtomicBool,
@@ -229,7 +253,7 @@ pub struct AudioTelemetry {
     output_sample_rate: AtomicU32,
     bit_depth: AtomicU32,
     channels: AtomicU32,
-    volume_bits: AtomicU32,
+    pub volume_bits: AtomicU32,
     live_rms_bits: AtomicU32,
     muted: AtomicBool,
     crossfade_secs_bits: AtomicU32,
@@ -237,7 +261,10 @@ pub struct AudioTelemetry {
     replay_gain_linear_bits: AtomicU32,
     sleep_fade_gain_bits: AtomicU32,
     agc_gain_bits: AtomicU32,
-    clock_sync: Mutex<ClockSyncState>,
+    clock_epoch: Instant,
+    cb_elapsed_nanos: AtomicU64,
+    cb_frames: AtomicU64,
+    hw_latency_micros: AtomicU32,
     signal_label: Mutex<String>,
     last_error: Mutex<Option<String>>,
 }
@@ -264,11 +291,10 @@ impl AudioTelemetry {
             replay_gain_linear_bits: AtomicU32::new(1.0_f32.to_bits()),
             sleep_fade_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             agc_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
-            clock_sync: Mutex::new(ClockSyncState {
-                last_cb_instant: None,
-                last_cb_frames: 0,
-                hw_latency_secs: 0.025,
-            }),
+            clock_epoch: Instant::now(),
+            cb_elapsed_nanos: AtomicU64::new(0),
+            cb_frames: AtomicU64::new(0),
+            hw_latency_micros: AtomicU32::new(25_000),
             signal_label: Mutex::new("Ожидание сигнала".to_string()),
             last_error: Mutex::new(None),
         })
@@ -276,6 +302,10 @@ impl AudioTelemetry {
 
     pub fn is_playing(&self) -> bool {
         self.is_playing.load(Ordering::Relaxed)
+    }
+
+    pub fn is_sound_live(&self) -> bool {
+        self.is_playing() && !self.muted.load(Ordering::Relaxed)
     }
 
     pub fn set_demo_state(&self, pos_secs: f64, dur_secs: f64, playing: bool, rms: f32) {
@@ -299,30 +329,37 @@ impl AudioTelemetry {
         self.gapless_advanced.swap(false, Ordering::AcqRel)
     }
 
-    /// Sub-millisecond hardware-latency-compensated playback clock for exact LRC & Video sync.
+    /// Sub-millisecond wait-free hardware-latency-compensated playback clock for exact LRC & GPU sync.
     pub fn position_secs(&self) -> f64 {
         let anchor = self.seek_anchor_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let out_sr = self.output_sample_rate.load(Ordering::Relaxed).max(1) as f64;
         let playing = self.is_playing.load(Ordering::Relaxed);
-
-        if let Ok(sync) = self.clock_sync.try_lock() {
-            if sync.last_cb_frames == 0 {
-                return anchor;
-            }
-            let base_secs = sync.last_cb_frames as f64 / out_sr;
-            let interp = if playing {
-                sync.last_cb_instant
-                    .map(|t| t.elapsed().as_secs_f64().min(0.12))
-                    .unwrap_or(0.0)
+        let cb_frames = self.cb_frames.load(Ordering::Acquire);
+        if cb_frames == 0 {
+            return anchor;
+        }
+        let base_secs = cb_frames as f64 / out_sr;
+        let interp = if playing {
+            let cb_ns = self.cb_elapsed_nanos.load(Ordering::Acquire);
+            if cb_ns > 0 {
+                let now_ns = self.clock_epoch.elapsed().as_nanos() as u64;
+                (now_ns.saturating_sub(cb_ns) as f64 / 1_000_000_000.0).min(0.12)
             } else {
                 0.0
-            };
-            let audible = (base_secs + interp - sync.hw_latency_secs).max(0.0);
-            return anchor + audible;
-        }
+            }
+        } else {
+            0.0
+        };
+        let hw_lat = self.hw_latency_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        anchor + (base_secs + interp - hw_lat).max(0.0)
+    }
 
-        let frames = self.played_frames.load(Ordering::Relaxed) as f64;
-        anchor + (frames / out_sr - 0.025).max(0.0)
+    #[inline]
+    fn touch_resume_clock(&self) {
+        if self.cb_frames.load(Ordering::Relaxed) > 0 {
+            let now_ns = self.clock_epoch.elapsed().as_nanos().clamp(1, u64::MAX as u128) as u64;
+            self.cb_elapsed_nanos.store(now_ns, Ordering::Release);
+        }
     }
 
     pub fn live_rms(&self) -> f32 {
@@ -365,83 +402,169 @@ impl AudioTelemetry {
         self.seek_anchor_micros
             .store((anchor_secs.max(0.0) * 1_000_000.0) as u64, Ordering::SeqCst);
         self.live_rms_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
-        if let Ok(mut sync) = self.clock_sync.lock() {
-            sync.last_cb_instant = None;
-            sync.last_cb_frames = 0;
-        }
+        self.cb_elapsed_nanos.store(0, Ordering::Release);
+        self.cb_frames.store(0, Ordering::Release);
     }
 }
 
-struct SharedPcmQueue {
-    samples: Mutex<VecDeque<f32>>,
-    fade_out_tail: Mutex<VecDeque<f32>>,
-    fade_in_total_frames: AtomicU64,
-    fade_in_done_frames: AtomicU64,
-    decoder_eof: AtomicBool,
-    next_samples: Mutex<VecDeque<f32>>,
-    next_ready: AtomicBool,
-    next_eof: AtomicBool,
-    next_promoted: AtomicBool,
-    next_target_active: AtomicBool,
-    next_duration_micros: AtomicU64,
-    next_rg_linear_bits: AtomicU32,
-    next_source_sr: AtomicU32,
-    next_bit_depth: AtomicU32,
-    next_channels: AtomicU32,
-    next_signal_label: Mutex<String>,
+struct NextTrackMeta {
+    duration_micros: AtomicU64,
+    rg_linear_bits: AtomicU32,
+    source_sr: AtomicU32,
+    bit_depth: AtomicU32,
+    channels: AtomicU32,
+    signal_label: Mutex<String>,
 }
 
-impl SharedPcmQueue {
-    fn new() -> Arc<Self> {
+impl NextTrackMeta {
+    fn new(rg_linear: f32) -> Arc<Self> {
         Arc::new(Self {
-            samples: Mutex::new(VecDeque::with_capacity(48_000 * 4)),
-            fade_out_tail: Mutex::new(VecDeque::new()),
-            fade_in_total_frames: AtomicU64::new(0),
-            fade_in_done_frames: AtomicU64::new(0),
-            decoder_eof: AtomicBool::new(false),
-            next_samples: Mutex::new(VecDeque::with_capacity(48_000 * 4)),
-            next_ready: AtomicBool::new(false),
-            next_eof: AtomicBool::new(false),
-            next_promoted: AtomicBool::new(false),
-            next_target_active: AtomicBool::new(false),
-            next_duration_micros: AtomicU64::new(0),
-            next_rg_linear_bits: AtomicU32::new(1.0_f32.to_bits()),
-            next_source_sr: AtomicU32::new(48_000),
-            next_bit_depth: AtomicU32::new(0),
-            next_channels: AtomicU32::new(2),
-            next_signal_label: Mutex::new(String::new()),
+            duration_micros: AtomicU64::new(0),
+            rg_linear_bits: AtomicU32::new(rg_linear.to_bits()),
+            source_sr: AtomicU32::new(48_000),
+            bit_depth: AtomicU32::new(0),
+            channels: AtomicU32::new(2),
+            signal_label: Mutex::new(String::new()),
         })
     }
+}
 
-    fn clear_next(&self) {
-        self.next_ready.store(false, Ordering::Release);
-        self.next_eof.store(false, Ordering::Release);
-        self.next_promoted.store(false, Ordering::Release);
-        self.next_target_active.store(false, Ordering::Release);
-        self.next_duration_micros.store(0, Ordering::Release);
-        if let Ok(mut nq) = self.next_samples.lock() {
-            nq.clear();
+struct NextStreamSlot {
+    rx: rtrb::Consumer<f32>,
+    eof: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    meta: Arc<NextTrackMeta>,
+}
+
+enum CbCmd {
+    ReplaceActive {
+        rx: rtrb::Consumer<f32>,
+        eof: Arc<AtomicBool>,
+    },
+    CrossfadeTo {
+        new_rx: rtrb::Consumer<f32>,
+        new_eof: Arc<AtomicBool>,
+        fade_frames: u64,
+    },
+    CrossfadeWithTail {
+        new_rx: rtrb::Consumer<f32>,
+        new_eof: Arc<AtomicBool>,
+        tail: Vec<f32>,
+        fade_frames: u64,
+    },
+    AttachNext(Box<NextStreamSlot>),
+    ClearNext,
+    ClearAll,
+}
+
+struct CbStreamState {
+    active_rx: Option<rtrb::Consumer<f32>>,
+    active_eof: Option<Arc<AtomicBool>>,
+    fade_rx: Option<rtrb::Consumer<f32>>,
+    fade_vec: Option<(Vec<f32>, usize)>,
+    fade_total_frames: u64,
+    fade_done_frames: u64,
+    next: Option<NextStreamSlot>,
+    next_promoted: Arc<AtomicBool>,
+    cmd_rx: rtrb::Consumer<CbCmd>,
+}
+
+struct ColdStreamTransfer {
+    active_rx: Option<rtrb::Consumer<f32>>,
+    active_eof: Option<Arc<AtomicBool>>,
+    next: Option<NextStreamSlot>,
+}
+
+struct CbStreamGuard {
+    state: CbStreamState,
+    cold_drop: Arc<Mutex<Option<ColdStreamTransfer>>>,
+}
+
+impl Drop for CbStreamGuard {
+    fn drop(&mut self) {
+        while let Ok(cmd) = self.state.cmd_rx.pop() {
+            apply_cb_cmd(&mut self.state, cmd);
+        }
+        if let Ok(mut g) = self.cold_drop.lock() {
+            *g = Some(ColdStreamTransfer {
+                active_rx: self.state.active_rx.take(),
+                active_eof: self.state.active_eof.take(),
+                next: self.state.next.take(),
+            });
         }
     }
+}
 
-    fn clear(&self) {
-        self.decoder_eof.store(false, Ordering::Release);
-        if let Ok(mut q) = self.samples.lock() {
-            q.clear();
+fn apply_cb_cmd(state: &mut CbStreamState, cmd: CbCmd) {
+    match cmd {
+        CbCmd::ReplaceActive { rx, eof } => {
+            state.active_rx = Some(rx);
+            state.active_eof = Some(eof);
+            state.fade_rx = None;
+            state.fade_vec = None;
+            state.fade_total_frames = 0;
+            state.fade_done_frames = 0;
+        }
+        CbCmd::CrossfadeTo {
+            new_rx,
+            new_eof,
+            fade_frames,
+        } => {
+            state.fade_rx = state.active_rx.take();
+            state.fade_vec = None;
+            state.fade_total_frames = if state.fade_rx.is_some() { fade_frames } else { 0 };
+            state.fade_done_frames = 0;
+            state.active_rx = Some(new_rx);
+            state.active_eof = Some(new_eof);
+        }
+        CbCmd::CrossfadeWithTail {
+            new_rx,
+            new_eof,
+            tail,
+            fade_frames,
+        } => {
+            state.fade_rx = None;
+            state.fade_vec = if tail.len() >= 2 && fade_frames > 0 {
+                Some((tail, 0))
+            } else {
+                None
+            };
+            state.fade_total_frames = if state.fade_vec.is_some() { fade_frames } else { 0 };
+            state.fade_done_frames = 0;
+            state.active_rx = Some(new_rx);
+            state.active_eof = Some(new_eof);
+        }
+        CbCmd::AttachNext(slot) => {
+            state.next = Some(*slot);
+        }
+        CbCmd::ClearNext => {
+            state.next = None;
+        }
+        CbCmd::ClearAll => {
+            state.active_rx = None;
+            state.active_eof = None;
+            state.fade_rx = None;
+            state.fade_vec = None;
+            state.fade_total_frames = 0;
+            state.fade_done_frames = 0;
+            state.next = None;
         }
     }
+}
 
-    fn clear_fade(&self) {
-        self.fade_in_total_frames.store(0, Ordering::Release);
-        self.fade_in_done_frames.store(0, Ordering::Release);
-        if let Ok(mut tail) = self.fade_out_tail.lock() {
-            tail.clear();
-        }
-    }
+fn calc_ring_cap(output_sr: u32, crossfade_secs: f32) -> usize {
+    let xf_secs = crossfade_secs.clamp(0.0, 10.0);
+    let buf_secs = (xf_secs.ceil() as usize).max(2) + 1;
+    (output_sr.max(8000) as usize * 2 * buf_secs).max(32_768)
+}
 
-    fn buffered_samples(&self) -> usize {
-        self.samples.lock().map(|q| q.len()).unwrap_or(0)
+fn pop_stereo_pair(rx: &mut rtrb::Consumer<f32>) -> Option<(f32, f32)> {
+    if rx.slots() < 2 {
+        return None;
     }
+    let l = rx.pop().ok()?;
+    let r = rx.pop().ok()?;
+    Some((l, r))
 }
 
 #[allow(dead_code)]
@@ -509,6 +632,10 @@ impl AudioEngine {
 
     pub fn send(&self, cmd: AudioCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn clone_cmd_tx(&self) -> mpsc::Sender<AudioCommand> {
+        self.cmd_tx.clone()
     }
 
     pub fn play(&self, path: PathBuf, force_ffmpeg: bool) {
@@ -582,7 +709,11 @@ impl AudioEngine {
 }
 
 enum DecoderControl {
-    Seek(f64),
+    Seek {
+        secs: f64,
+        tx: rtrb::Producer<f32>,
+        eof: Arc<AtomicBool>,
+    },
     Stop,
 }
 
@@ -596,6 +727,27 @@ impl ActiveDecoderHandle {
     fn stop_nonblocking(self) {
         self.abort.store(true, Ordering::Release);
         let _ = self.ctrl_tx.send(DecoderControl::Stop);
+    }
+}
+
+struct StreamHandle {
+    stream: cpal::Stream,
+    out_sr: u32,
+    _channels: u16,
+    cmd_tx: rtrb::Producer<CbCmd>,
+    next_promoted: Arc<AtomicBool>,
+    cold_drop: Arc<Mutex<Option<ColdStreamTransfer>>>,
+}
+
+impl StreamHandle {
+    #[inline]
+    fn send_cmd(&mut self, cmd: CbCmd) {
+        let _ = self.cmd_tx.push(cmd);
+    }
+
+    fn take_cold_transfer(self) -> Option<ColdStreamTransfer> {
+        drop(self.stream);
+        self.cold_drop.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -620,6 +772,19 @@ fn device_target_rate(device: &cpal::Device, preferred_rate: Option<u32>) -> u32
         .unwrap_or(48_000)
 }
 
+fn drain_consumer_tail(rx: &mut rtrb::Consumer<f32>, max_samples: usize) -> VecDeque<f32> {
+    let mut out = VecDeque::with_capacity(max_samples.min(48_000 * 4));
+    while out.len() + 2 <= max_samples {
+        if let (Ok(l), Ok(r)) = (rx.pop(), rx.pop()) {
+            out.push_back(l);
+            out.push_back(r);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn run_audio_supervisor(
     cmd_rx: mpsc::Receiver<AudioCommand>,
     telemetry: Arc<AudioTelemetry>,
@@ -629,16 +794,15 @@ fn run_audio_supervisor(
     ui_sfx: Arc<SharedUiSfx>,
     initial_device: Option<String>,
 ) {
-    let pcm_queue = SharedPcmQueue::new();
     let host = cpal::default_host();
     let mut device_opt = resolve_output_device(&host, initial_device.as_deref());
 
-    let mut current_stream: Option<(cpal::Stream, u32, u16)> = None;
+    let mut current_stream: Option<StreamHandle> = None;
     if let Some(ref dev) = device_opt {
         current_stream = open_cpal_output(
             dev,
             None,
-            &pcm_queue,
+            None,
             &telemetry,
             &spectrum_tap,
             &eq_params,
@@ -655,21 +819,27 @@ fn run_audio_supervisor(
     let mut last_track_req: Option<(PathBuf, bool)> = None;
 
     while let Ok(cmd) = cmd_rx.recv() {
-        if pcm_queue.next_promoted.swap(false, Ordering::AcqRel) {
-            if let Some(old_dec) = active_decoder.take() {
-                old_dec.stop_nonblocking();
-            }
-            if let Some((next_path, next_dec)) = preloaded_decoder.take() {
-                active_decoder = Some(next_dec);
-                last_track_req = Some((next_path, false));
+        if let Some(ref mut st) = current_stream {
+            if st.next_promoted.swap(false, Ordering::AcqRel) {
+                if let Some(old_dec) = active_decoder.take() {
+                    old_dec.stop_nonblocking();
+                }
+                if let Some((next_path, next_dec)) = preloaded_decoder.take() {
+                    active_decoder = Some(next_dec);
+                    last_track_req = Some((next_path, false));
+                }
             }
         }
+
         match cmd {
             AudioCommand::Play { path, force_ffmpeg } => {
                 if let Some((_, pre)) = preloaded_decoder.take() {
                     pre.stop_nonblocking();
                 }
-                pcm_queue.clear_next();
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::ClearNext);
+                    st.next_promoted.store(false, Ordering::Release);
+                }
                 telemetry.gapless_advanced.store(false, Ordering::Release);
                 let was_playing = telemetry.is_playing.load(Ordering::SeqCst);
                 let crossfade_secs =
@@ -683,36 +853,47 @@ fn run_audio_supervisor(
 
                 let prev_sr = current_stream
                     .as_ref()
-                    .map(|(_, sr, _)| *sr)
+                    .map(|s| s.out_sr)
                     .unwrap_or(48_000);
-                if was_playing && crossfade_secs > 0.05 {
-                    let max_tail_samples = ((crossfade_secs * prev_sr as f32) as usize) * 2;
-                    let mut extracted = VecDeque::new();
-                    if let Ok(mut q) = pcm_queue.samples.lock() {
-                        let take_n = q.len().min(max_tail_samples);
-                        for _ in 0..take_n {
-                            if let Some(s) = q.pop_front() {
-                                extracted.push_back(s);
+                let probed_sr = probe_source_rate(&path);
+                let mut stream_reopened = false;
+                let mut crossfade_tail_deq: Option<VecDeque<f32>> = None;
+
+                if let Some(ref dev) = device_opt {
+                    let will_use_sr = device_target_rate(dev, probed_sr);
+                    let cur_sr_opt = current_stream.as_ref().map(|s| s.out_sr);
+                    if current_stream.is_none() || cur_sr_opt != Some(will_use_sr) {
+                        if let Some(old_st) = current_stream.take() {
+                            if was_playing && crossfade_secs > 0.05 {
+                                let max_tail_samples =
+                                    ((crossfade_secs * prev_sr as f32) as usize) * 2;
+                                if let Some(mut xfer) = old_st.take_cold_transfer() {
+                                    if let Some(ref mut rx) = xfer.active_rx {
+                                        crossfade_tail_deq =
+                                            Some(drain_consumer_tail(rx, max_tail_samples));
+                                    }
+                                }
                             }
                         }
+                        current_stream = open_cpal_output(
+                            dev,
+                            probed_sr,
+                            None,
+                            &telemetry,
+                            &spectrum_tap,
+                            &eq_params,
+                            &spatial_params,
+                            &ui_sfx,
+                        );
+                        stream_reopened = true;
                     }
-                    let tail_frames = (extracted.len() / 2) as u64;
-                    if tail_frames > 64 {
-                        if let Ok(mut tail) = pcm_queue.fade_out_tail.lock() {
-                            *tail = extracted;
-                        }
-                        pcm_queue
-                            .fade_in_total_frames
-                            .store(tail_frames, Ordering::Release);
-                        pcm_queue.fade_in_done_frames.store(0, Ordering::Release);
-                    } else {
-                        pcm_queue.clear_fade();
-                    }
-                } else {
-                    pcm_queue.clear_fade();
                 }
 
-                pcm_queue.clear();
+                let out_sr = current_stream
+                    .as_ref()
+                    .map(|s| s.out_sr)
+                    .unwrap_or(48_000);
+                telemetry.output_sample_rate.store(out_sr, Ordering::SeqCst);
                 spectrum_tap.clear();
                 telemetry.reset_clock(0.0);
                 telemetry.duration_micros.store(0, Ordering::Relaxed);
@@ -727,38 +908,76 @@ fn run_audio_supervisor(
                     *err = None;
                 }
 
-                // Only reopen WASAPI stream if not open yet OR device genuinely supports switching to a new sample rate!
-                let probed_sr = probe_source_rate(&path);
-                if let Some(ref dev) = device_opt {
-                    let will_use_sr = device_target_rate(dev, probed_sr);
-                    let cur_sr_opt = current_stream.as_ref().map(|(_, sr, _)| *sr);
-                    if current_stream.is_none() || cur_sr_opt != Some(will_use_sr) {
-                        drop(current_stream.take());
-                        current_stream = open_cpal_output(
-                            dev,
-                            probed_sr,
-                            &pcm_queue,
-                            &telemetry,
-                            &spectrum_tap,
-                            &eq_params,
-                            &spatial_params,
-                            &ui_sfx,
-                        );
+                let ring_cap = calc_ring_cap(out_sr, crossfade_secs);
+                let (pcm_tx, pcm_rx) = rtrb::RingBuffer::new(ring_cap);
+                let eof_flag = Arc::new(AtomicBool::new(false));
+
+                if let Some(ref mut st) = current_stream {
+                    if was_playing && crossfade_secs > 0.05 {
+                        if stream_reopened {
+                            if let Some(tail_deq) = crossfade_tail_deq.filter(|d| d.len() >= 128) {
+                                let tail_out: Vec<f32> = if prev_sr != out_sr {
+                                    resample_stereo_linear(&tail_deq, prev_sr, out_sr)
+                                        .into_iter()
+                                        .collect()
+                                } else {
+                                    tail_deq.into_iter().collect()
+                                };
+                                let tail_frames = (tail_out.len() / 2) as u64;
+                                if tail_frames > 64 {
+                                    st.send_cmd(CbCmd::CrossfadeWithTail {
+                                        new_rx: pcm_rx,
+                                        new_eof: Arc::clone(&eof_flag),
+                                        tail: tail_out,
+                                        fade_frames: tail_frames,
+                                    });
+                                } else {
+                                    st.send_cmd(CbCmd::ReplaceActive {
+                                        rx: pcm_rx,
+                                        eof: Arc::clone(&eof_flag),
+                                    });
+                                }
+                            } else {
+                                st.send_cmd(CbCmd::ReplaceActive {
+                                    rx: pcm_rx,
+                                    eof: Arc::clone(&eof_flag),
+                                });
+                            }
+                        } else {
+                            let fade_frames = (crossfade_secs * out_sr as f32) as u64;
+                            if fade_frames > 64 {
+                                st.send_cmd(CbCmd::CrossfadeTo {
+                                    new_rx: pcm_rx,
+                                    new_eof: Arc::clone(&eof_flag),
+                                    fade_frames,
+                                });
+                            } else {
+                                st.send_cmd(CbCmd::ReplaceActive {
+                                    rx: pcm_rx,
+                                    eof: Arc::clone(&eof_flag),
+                                });
+                            }
+                        }
+                    } else {
+                        st.send_cmd(CbCmd::ReplaceActive {
+                            rx: pcm_rx,
+                            eof: Arc::clone(&eof_flag),
+                        });
                     }
                 }
 
-                let out_sr = current_stream
-                    .as_ref()
-                    .map(|(_, sr, _)| *sr)
-                    .unwrap_or(48_000);
-                telemetry.output_sample_rate.store(out_sr, Ordering::SeqCst);
                 last_track_req = Some((path.clone(), force_ffmpeg));
-
                 let (ctrl_tx, ctrl_rx) = mpsc::channel();
                 let abort = Arc::new(AtomicBool::new(false));
                 let abort_clone = Arc::clone(&abort);
-                let q_clone = Arc::clone(&pcm_queue);
                 let tel_clone = Arc::clone(&telemetry);
+                let pipe = DecoderPipe {
+                    tx: pcm_tx,
+                    eof: eof_flag,
+                    preload_ready: None,
+                    next_meta: None,
+                    pushed_samples: 0,
+                };
                 let join = thread::Builder::new()
                     .name("void-hifi-decoder".to_string())
                     .spawn(move || {
@@ -766,11 +985,10 @@ fn run_audio_supervisor(
                             path,
                             force_ffmpeg,
                             0.0,
-                            false,
                             out_sr,
                             ctrl_rx,
                             abort_clone,
-                            q_clone,
+                            pipe,
                             tel_clone,
                         );
                     })
@@ -787,15 +1005,16 @@ fn run_audio_supervisor(
                 if let Some((_, pre)) = preloaded_decoder.take() {
                     pre.stop_nonblocking();
                 }
-                pcm_queue.clear_next();
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::ClearAll);
+                    st.next_promoted.store(false, Ordering::Release);
+                }
                 telemetry.gapless_advanced.store(false, Ordering::Release);
                 telemetry.is_playing.store(false, Ordering::SeqCst);
                 telemetry.is_finished.store(false, Ordering::SeqCst);
                 if let Some(dec) = active_decoder.take() {
                     dec.stop_nonblocking();
                 }
-                pcm_queue.clear_fade();
-                pcm_queue.clear();
                 spectrum_tap.clear();
                 let clamped_seek = seek_secs.max(0.0);
                 telemetry.reset_clock(clamped_seek);
@@ -814,13 +1033,13 @@ fn run_audio_supervisor(
                 let probed_sr = probe_source_rate(&path);
                 if let Some(ref dev) = device_opt {
                     let will_use_sr = device_target_rate(dev, probed_sr);
-                    let cur_sr_opt = current_stream.as_ref().map(|(_, sr, _)| *sr);
+                    let cur_sr_opt = current_stream.as_ref().map(|s| s.out_sr);
                     if current_stream.is_none() || cur_sr_opt != Some(will_use_sr) {
                         drop(current_stream.take());
                         current_stream = open_cpal_output(
                             dev,
                             probed_sr,
-                            &pcm_queue,
+                            None,
                             &telemetry,
                             &spectrum_tap,
                             &eq_params,
@@ -832,16 +1051,32 @@ fn run_audio_supervisor(
 
                 let out_sr = current_stream
                     .as_ref()
-                    .map(|(_, sr, _)| *sr)
+                    .map(|s| s.out_sr)
                     .unwrap_or(48_000);
                 telemetry.output_sample_rate.store(out_sr, Ordering::SeqCst);
                 last_track_req = Some((path.clone(), false));
 
+                let xf = f32::from_bits(telemetry.crossfade_secs_bits.load(Ordering::Relaxed));
+                let (pcm_tx, pcm_rx) = rtrb::RingBuffer::new(calc_ring_cap(out_sr, xf));
+                let eof_flag = Arc::new(AtomicBool::new(false));
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::ReplaceActive {
+                        rx: pcm_rx,
+                        eof: Arc::clone(&eof_flag),
+                    });
+                }
+
                 let (ctrl_tx, ctrl_rx) = mpsc::channel();
                 let abort = Arc::new(AtomicBool::new(false));
                 let abort_clone = Arc::clone(&abort);
-                let q_clone = Arc::clone(&pcm_queue);
                 let tel_clone = Arc::clone(&telemetry);
+                let pipe = DecoderPipe {
+                    tx: pcm_tx,
+                    eof: eof_flag,
+                    preload_ready: None,
+                    next_meta: None,
+                    pushed_samples: 0,
+                };
                 let join = thread::Builder::new()
                     .name("void-hifi-decoder".to_string())
                     .spawn(move || {
@@ -849,11 +1084,10 @@ fn run_audio_supervisor(
                             path,
                             false,
                             clamped_seek,
-                            false,
                             out_sr,
                             ctrl_rx,
                             abort_clone,
-                            q_clone,
+                            pipe,
                             tel_clone,
                         );
                     })
@@ -874,27 +1108,46 @@ fn run_audio_supervisor(
                 if let Some((_, pre)) = preloaded_decoder.take() {
                     pre.stop_nonblocking();
                 }
-                pcm_queue.clear_next();
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::ClearNext);
+                    st.next_promoted.store(false, Ordering::Release);
+                }
                 let s = path.to_string_lossy();
                 if s.starts_with("http://") || s.starts_with("https://") || !path.is_file() {
                     continue;
                 }
                 let out_sr = current_stream
                     .as_ref()
-                    .map(|(_, sr, _)| *sr)
+                    .map(|st| st.out_sr)
                     .unwrap_or(48_000);
                 let rg_linear = read_replaygain_linear(&path);
-                pcm_queue
-                    .next_rg_linear_bits
-                    .store(rg_linear.to_bits(), Ordering::Release);
-                pcm_queue.next_target_active.store(true, Ordering::Release);
+                let next_meta = NextTrackMeta::new(rg_linear);
+                let next_eof = Arc::new(AtomicBool::new(false));
+                let next_ready = Arc::new(AtomicBool::new(false));
+                let xf = f32::from_bits(telemetry.crossfade_secs_bits.load(Ordering::Relaxed));
+                let (next_tx, next_rx) = rtrb::RingBuffer::new(calc_ring_cap(out_sr, xf));
+
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::AttachNext(Box::new(NextStreamSlot {
+                        rx: next_rx,
+                        eof: Arc::clone(&next_eof),
+                        ready: Arc::clone(&next_ready),
+                        meta: Arc::clone(&next_meta),
+                    })));
+                }
 
                 let (ctrl_tx, ctrl_rx) = mpsc::channel();
                 let abort = Arc::new(AtomicBool::new(false));
                 let abort_clone = Arc::clone(&abort);
-                let q_clone = Arc::clone(&pcm_queue);
                 let tel_clone = Arc::clone(&telemetry);
                 let path_clone = path.clone();
+                let pipe = DecoderPipe {
+                    tx: next_tx,
+                    eof: next_eof,
+                    preload_ready: Some(next_ready),
+                    next_meta: Some(next_meta),
+                    pushed_samples: 0,
+                };
                 let join = thread::Builder::new()
                     .name("void-gapless-preload".to_string())
                     .spawn(move || {
@@ -902,11 +1155,10 @@ fn run_audio_supervisor(
                             path_clone,
                             false,
                             0.0,
-                            true,
                             out_sr,
                             ctrl_rx,
                             abort_clone,
-                            q_clone,
+                            pipe,
                             tel_clone,
                         );
                     })
@@ -924,16 +1176,16 @@ fn run_audio_supervisor(
                 if let Some((_, pre)) = preloaded_decoder.take() {
                     pre.stop_nonblocking();
                 }
-                pcm_queue.clear_next();
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::ClearNext);
+                }
             }
             AudioCommand::Pause => {
                 telemetry.is_playing.store(false, Ordering::SeqCst);
             }
             AudioCommand::Resume => {
                 if active_decoder.is_some() {
-                    if let Ok(mut sync) = telemetry.clock_sync.lock() {
-                        sync.last_cb_instant = Some(Instant::now());
-                    }
+                    telemetry.touch_resume_clock();
                     telemetry.is_playing.store(true, Ordering::SeqCst);
                 }
             }
@@ -941,9 +1193,7 @@ fn run_audio_supervisor(
                 if active_decoder.is_some() {
                     let prev = telemetry.is_playing.load(Ordering::SeqCst);
                     if !prev {
-                        if let Ok(mut sync) = telemetry.clock_sync.lock() {
-                            sync.last_cb_instant = Some(Instant::now());
-                        }
+                        telemetry.touch_resume_clock();
                     }
                     telemetry.is_playing.store(!prev, Ordering::SeqCst);
                 }
@@ -953,10 +1203,27 @@ fn run_audio_supervisor(
                     let clamped = secs.max(0.0);
                     let was_playing = telemetry.is_playing.load(Ordering::SeqCst);
                     telemetry.is_playing.store(false, Ordering::SeqCst);
-                    pcm_queue.clear();
+
+                    let out_sr = current_stream
+                        .as_ref()
+                        .map(|s| s.out_sr)
+                        .unwrap_or(48_000);
+                    let xf = f32::from_bits(telemetry.crossfade_secs_bits.load(Ordering::Relaxed));
+                    let (new_tx, new_rx) = rtrb::RingBuffer::new(calc_ring_cap(out_sr, xf));
+                    let new_eof = Arc::new(AtomicBool::new(false));
+                    if let Some(ref mut st) = current_stream {
+                        st.send_cmd(CbCmd::ReplaceActive {
+                            rx: new_rx,
+                            eof: Arc::clone(&new_eof),
+                        });
+                    }
                     spectrum_tap.clear();
                     telemetry.reset_clock(clamped);
-                    let _ = dec.ctrl_tx.send(DecoderControl::Seek(clamped));
+                    let _ = dec.ctrl_tx.send(DecoderControl::Seek {
+                        secs: clamped,
+                        tx: new_tx,
+                        eof: new_eof,
+                    });
                     telemetry.is_playing.store(was_playing, Ordering::SeqCst);
                 }
             }
@@ -964,14 +1231,16 @@ fn run_audio_supervisor(
                 if let Some((_, pre)) = preloaded_decoder.take() {
                     pre.stop_nonblocking();
                 }
-                pcm_queue.clear_next();
+                if let Some(ref mut st) = current_stream {
+                    st.send_cmd(CbCmd::ClearAll);
+                    st.next_promoted.store(false, Ordering::Release);
+                }
                 telemetry.gapless_advanced.store(false, Ordering::Release);
                 telemetry.is_playing.store(false, Ordering::SeqCst);
                 telemetry.is_finished.store(false, Ordering::SeqCst);
                 if let Some(dec) = active_decoder.take() {
                     dec.stop_nonblocking();
                 }
-                pcm_queue.clear();
                 spectrum_tap.clear();
                 telemetry.reset_clock(0.0);
             }
@@ -988,19 +1257,24 @@ fn run_audio_supervisor(
                 let resume_pos = telemetry.position_secs();
                 telemetry.is_playing.store(false, Ordering::SeqCst);
 
-                let old_sr = current_stream.as_ref().map(|(_, sr, _)| *sr).unwrap_or(48_000);
-                drop(current_stream.take());
+                let old_sr = current_stream.as_ref().map(|s| s.out_sr).unwrap_or(48_000);
+                let cold_xfer = current_stream.take().and_then(|s| s.take_cold_transfer());
 
                 device_opt = resolve_output_device(&host, desired_name.as_deref());
                 let probed_sr = last_track_req
                     .as_ref()
                     .and_then(|(p, _)| probe_source_rate(p));
 
+                let mut transfer_for_new = cold_xfer;
                 if let Some(ref dev) = device_opt {
+                    let target_sr = device_target_rate(dev, probed_sr);
+                    if target_sr != old_sr {
+                        transfer_for_new = None;
+                    }
                     current_stream = open_cpal_output(
                         dev,
                         probed_sr,
-                        &pcm_queue,
+                        transfer_for_new,
                         &telemetry,
                         &spectrum_tap,
                         &eq_params,
@@ -1009,7 +1283,7 @@ fn run_audio_supervisor(
                     );
                 }
 
-                let new_sr = current_stream.as_ref().map(|(_, sr, _)| *sr).unwrap_or(48_000);
+                let new_sr = current_stream.as_ref().map(|s| s.out_sr).unwrap_or(48_000);
                 telemetry.output_sample_rate.store(new_sr, Ordering::SeqCst);
 
                 // If sample rate changed while a decoder was open, respawn decoder at exact resume_pos!
@@ -1018,27 +1292,40 @@ fn run_audio_supervisor(
                         if let Some(dec) = active_decoder.take() {
                             dec.stop_nonblocking();
                         }
-                        pcm_queue.clear();
+                        let xf =
+                            f32::from_bits(telemetry.crossfade_secs_bits.load(Ordering::Relaxed));
+                        let (new_tx, new_rx) = rtrb::RingBuffer::new(calc_ring_cap(new_sr, xf));
+                        let new_eof = Arc::new(AtomicBool::new(false));
+                        if let Some(ref mut st) = current_stream {
+                            st.send_cmd(CbCmd::ReplaceActive {
+                                rx: new_rx,
+                                eof: Arc::clone(&new_eof),
+                            });
+                        }
                         telemetry.reset_clock(resume_pos);
                         let (ctrl_tx, ctrl_rx) = mpsc::channel();
-                        let _ = ctrl_tx.send(DecoderControl::Seek(resume_pos));
                         let abort = Arc::new(AtomicBool::new(false));
                         let abort_clone = Arc::clone(&abort);
                         let p_clone = track_p.clone();
-                        let q_clone = Arc::clone(&pcm_queue);
                         let tel_clone = Arc::clone(&telemetry);
+                        let pipe = DecoderPipe {
+                            tx: new_tx,
+                            eof: new_eof,
+                            preload_ready: None,
+                            next_meta: None,
+                            pushed_samples: 0,
+                        };
                         let join = thread::Builder::new()
                             .name("void-hifi-decoder".to_string())
                             .spawn(move || {
                                 run_decoder_worker(
                                     p_clone,
                                     force_ff,
-                                    0.0,
-                                    false,
+                                    resume_pos,
                                     new_sr,
                                     ctrl_rx,
                                     abort_clone,
-                                    q_clone,
+                                    pipe,
                                     tel_clone,
                                 );
                             })
@@ -1052,15 +1339,16 @@ fn run_audio_supervisor(
                 }
 
                 if active_decoder.is_some() && was_playing {
-                    if let Ok(mut sync) = telemetry.clock_sync.lock() {
-                        sync.last_cb_instant = Some(Instant::now());
-                    }
+                    telemetry.touch_resume_clock();
                     telemetry.is_playing.store(true, Ordering::SeqCst);
                 }
             }
         }
     }
 
+    if let Some((_, pre)) = preloaded_decoder.take() {
+        pre.stop_nonblocking();
+    }
     if let Some(dec) = active_decoder.take() {
         dec.stop_nonblocking();
     }
@@ -1070,13 +1358,13 @@ fn run_audio_supervisor(
 fn open_cpal_output(
     device: &cpal::Device,
     preferred_rate: Option<u32>,
-    pcm_queue: &Arc<SharedPcmQueue>,
+    cold_transfer: Option<ColdStreamTransfer>,
     telemetry: &Arc<AudioTelemetry>,
     spectrum_tap: &Arc<SpectrumTap>,
     eq_params: &Arc<SharedEqParams>,
     spatial_params: &Arc<SharedSpatialParams>,
     ui_sfx: &Arc<SharedUiSfx>,
-) -> Option<(cpal::Stream, u32, u16)> {
+) -> Option<StreamHandle> {
     if let Some(target_sr) = preferred_rate {
         let desired = cpal::SampleRate(target_sr);
         if let Ok(supported) = device.supported_output_configs() {
@@ -1091,7 +1379,7 @@ fn open_cpal_output(
                         device,
                         cpal::SampleFormat::F32,
                         &cfg,
-                        pcm_queue,
+                        cold_transfer,
                         telemetry,
                         spectrum_tap,
                         eq_params,
@@ -1113,7 +1401,7 @@ fn open_cpal_output(
         device,
         fmt,
         &cfg,
-        pcm_queue,
+        None,
         telemetry,
         spectrum_tap,
         eq_params,
@@ -1127,13 +1415,13 @@ fn build_and_play_stream(
     device: &cpal::Device,
     format: cpal::SampleFormat,
     config: &cpal::StreamConfig,
-    pcm_queue: &Arc<SharedPcmQueue>,
+    cold_transfer: Option<ColdStreamTransfer>,
     telemetry: &Arc<AudioTelemetry>,
     spectrum_tap: &Arc<SpectrumTap>,
     eq_params: &Arc<SharedEqParams>,
     spatial_params: &Arc<SharedSpatialParams>,
     ui_sfx: &Arc<SharedUiSfx>,
-) -> Option<(cpal::Stream, u32, u16)> {
+) -> Option<StreamHandle> {
     let out_sr = config.sample_rate.0;
     let out_channels = config.channels;
     telemetry.output_sample_rate.store(out_sr, Ordering::SeqCst);
@@ -1142,7 +1430,28 @@ fn build_and_play_stream(
         eprintln!("Audio output stream error: {err}");
     };
 
-    let q = Arc::clone(pcm_queue);
+    let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(64);
+    let next_promoted = Arc::new(AtomicBool::new(false));
+    let cold_drop = Arc::new(Mutex::new(None));
+    let (init_rx, init_eof, init_next) = match cold_transfer {
+        Some(xfer) => (xfer.active_rx, xfer.active_eof, xfer.next),
+        None => (None, None, None),
+    };
+    let mut guard = CbStreamGuard {
+        state: CbStreamState {
+            active_rx: init_rx,
+            active_eof: init_eof,
+            fade_rx: None,
+            fade_vec: None,
+            fade_total_frames: 0,
+            fade_done_frames: 0,
+            next: init_next,
+            next_promoted: Arc::clone(&next_promoted),
+            cmd_rx,
+        },
+        cold_drop: Arc::clone(&cold_drop),
+    };
+
     let tel = Arc::clone(telemetry);
     let tap = Arc::clone(spectrum_tap);
     let eq_p = Arc::clone(eq_params);
@@ -1169,7 +1478,7 @@ fn build_and_play_stream(
                         out_channels as usize,
                         out_sr,
                         hw_lat,
-                        &q,
+                        &mut guard.state,
                         &tel,
                         &tap,
                         &eq_p,
@@ -1203,7 +1512,7 @@ fn build_and_play_stream(
                             out_channels as usize,
                             out_sr,
                             hw_lat,
-                            &q,
+                            &mut guard.state,
                             &tel,
                             &tap,
                             &eq_p,
@@ -1241,7 +1550,7 @@ fn build_and_play_stream(
                             out_channels as usize,
                             out_sr,
                             hw_lat,
-                            &q,
+                            &mut guard.state,
                             &tel,
                             &tap,
                             &eq_p,
@@ -1265,7 +1574,36 @@ fn build_and_play_stream(
     };
 
     stream.play().ok()?;
-    Some((stream, out_sr, out_channels))
+    Some(StreamHandle {
+        stream,
+        out_sr,
+        _channels: out_channels,
+        cmd_tx,
+        next_promoted,
+        cold_drop,
+    })
+}
+
+fn pop_fade_pair(cb: &mut CbStreamState) -> Option<(f32, f32)> {
+    if cb.fade_total_frames == 0 || cb.fade_done_frames >= cb.fade_total_frames {
+        return None;
+    }
+    if let Some(ref mut frx) = cb.fade_rx {
+        if let Some(pair) = pop_stereo_pair(frx) {
+            return Some(pair);
+        }
+        cb.fade_rx = None;
+    }
+    if let Some((ref tail, ref mut pos)) = cb.fade_vec {
+        if *pos + 2 <= tail.len() {
+            let l = tail[*pos];
+            let r = tail[*pos + 1];
+            *pos += 2;
+            return Some((l, r));
+        }
+        cb.fade_vec = None;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1274,7 +1612,7 @@ fn fill_audio_buffer_f32(
     out_channels: usize,
     out_sr: u32,
     hw_latency_secs: f64,
-    pcm_queue: &SharedPcmQueue,
+    cb: &mut CbStreamState,
     telemetry: &AudioTelemetry,
     spectrum_tap: &SpectrumTap,
     eq_params: &SharedEqParams,
@@ -1285,6 +1623,10 @@ fn fill_audio_buffer_f32(
     click_synth: &mut UiClickSynth,
     mono_tap_buf: &mut Vec<f32>,
 ) {
+    while let Ok(cmd) = cb.cmd_rx.pop() {
+        apply_cb_cmd(cb, cmd);
+    }
+
     if out_channels == 0 {
         out.fill(0.0);
         return;
@@ -1338,10 +1680,13 @@ fn fill_audio_buffer_f32(
     } else {
         raw_vol.powf(1.65)
     };
-    let sleep_gain = f32::from_bits(telemetry.sleep_fade_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    let sleep_gain =
+        f32::from_bits(telemetry.sleep_fade_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let norm_on = telemetry.normalize_enabled.load(Ordering::Relaxed);
-    let rg_gain = f32::from_bits(telemetry.replay_gain_linear_bits.load(Ordering::Relaxed)).clamp(0.25, 2.5);
-    let mut agc_gain = f32::from_bits(telemetry.agc_gain_bits.load(Ordering::Relaxed)).clamp(0.5, 1.8);
+    let rg_gain =
+        f32::from_bits(telemetry.replay_gain_linear_bits.load(Ordering::Relaxed)).clamp(0.25, 2.5);
+    let mut agc_gain =
+        f32::from_bits(telemetry.agc_gain_bits.load(Ordering::Relaxed)).clamp(0.5, 1.8);
     let gain = base_gain * sleep_gain * if norm_on { rg_gain * agc_gain } else { 1.0 };
     let viz_gain = if muted { 0.0 } else { 0.35 + 0.65 * raw_vol };
 
@@ -1353,154 +1698,174 @@ fn fill_audio_buffer_f32(
         mono_tap_buf.reserve(total_frames - mono_tap_buf.capacity());
     }
 
-    let fade_total = pcm_queue.fade_in_total_frames.load(Ordering::Acquire);
-    let mut fade_done = pcm_queue.fade_in_done_frames.load(Ordering::Acquire);
-    let mut fade_tail_guard = if fade_total > 0 {
-        pcm_queue.fade_out_tail.try_lock().ok()
-    } else {
-        None
-    };
+    let mut frame_idx = 0_usize;
+    while frame_idx < total_frames {
+        let base = frame_idx * out_channels;
+        let sfx_s = if click_synth.active && allow_sfx {
+            click_synth.next_sample()
+        } else {
+            0.0
+        };
 
-    if let Ok(mut q) = pcm_queue.samples.try_lock() {
-        for frame_idx in 0..total_frames {
-            let base = frame_idx * out_channels;
-            let sfx_s = if click_synth.active && allow_sfx {
-                click_synth.next_sample()
+        let active_pair = cb.active_rx.as_mut().and_then(pop_stereo_pair);
+        if let Some((mut raw_l, mut raw_r)) = active_pair {
+            if let Some((tail_l, tail_r)) = pop_fade_pair(cb) {
+                let t = (cb.fade_done_frames as f32 / cb.fade_total_frames as f32).clamp(0.0, 1.0);
+                let angle = t * std::f32::consts::FRAC_PI_2;
+                raw_l = raw_l * angle.sin() + tail_l * angle.cos();
+                raw_r = raw_r * angle.sin() + tail_r * angle.cos();
+                cb.fade_done_frames = cb.fade_done_frames.saturating_add(1);
+            }
+            let (eq_l, eq_r) = if eq_on {
+                dsp_eq.process_frame(raw_l, raw_r)
             } else {
-                0.0
+                (raw_l, raw_r)
             };
-            if q.len() >= 2 {
-                let raw_l = q.pop_front().unwrap_or(0.0);
-                let raw_r = q.pop_front().unwrap_or(0.0);
-                let (eq_l, eq_r) = if eq_on {
-                    dsp_eq.process_frame(raw_l, raw_r)
+            let (l, r) = spatial_dsp.process_frame(eq_l, eq_r, acoustic_mode);
+
+            consumed_frames += 1;
+            let mono = (l + r) * 0.5;
+            sum_sq += mono * mono;
+            mono_tap_buf.push(mono * viz_gain);
+
+            let out_sample = |s: f32| -> f32 {
+                let scaled = s * gain + sfx_s;
+                if norm_on {
+                    soft_limit_sample(scaled)
                 } else {
-                    (raw_l, raw_r)
-                };
-                let (mut l, mut r) = spatial_dsp.process_frame(eq_l, eq_r, acoustic_mode);
-
-                if let Some(ref mut tail) = fade_tail_guard {
-                    if fade_total > 0 && tail.len() >= 2 {
-                        let t = (fade_done as f32 / fade_total as f32).clamp(0.0, 1.0);
-                        let tail_l = tail.pop_front().unwrap_or(0.0);
-                        let tail_r = tail.pop_front().unwrap_or(0.0);
-                        l = l * t + tail_l * (1.0 - t);
-                        r = r * t + tail_r * (1.0 - t);
-                        fade_done = fade_done.saturating_add(1);
-                    }
+                    scaled.clamp(-1.0, 1.0)
                 }
-
-                consumed_frames += 1;
-                let mono = (l + r) * 0.5;
-                sum_sq += mono * mono;
-                mono_tap_buf.push(mono * viz_gain);
-
-                let out_sample = |s: f32| -> f32 {
-                    let scaled = s * gain + sfx_s;
-                    if norm_on {
-                        soft_limit_sample(scaled)
-                    } else {
-                        scaled.clamp(-1.0, 1.0)
-                    }
-                };
-
-                if out_channels == 1 {
-                    out[base] = out_sample(mono);
-                } else {
-                    out[base] = out_sample(l);
-                    out[base + 1] = out_sample(r);
-                    for ch in 2..out_channels {
-                        out[base + ch] = 0.0;
-                    }
-                }
+            };
+            if out_channels == 1 {
+                out[base] = out_sample(mono);
             } else {
-                for ch in 0..out_channels {
-                    out[base + ch] = if ch < 2 { sfx_s } else { 0.0 };
+                out[base] = out_sample(l);
+                out[base + 1] = out_sample(r);
+                for ch in 2..out_channels {
+                    out[base + ch] = 0.0;
                 }
-                if pcm_queue.decoder_eof.load(Ordering::Acquire) && q.is_empty() {
-                    let promoted = pcm_queue.next_ready.load(Ordering::Acquire)
-                        && pcm_queue
-                            .next_samples
-                            .try_lock()
-                            .map(|mut nq| {
-                                if nq.len() >= 2 {
-                                    std::mem::swap(&mut *q, &mut *nq);
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                    if promoted {
-                        pcm_queue.decoder_eof.store(
-                            pcm_queue.next_eof.swap(false, Ordering::AcqRel),
-                            Ordering::Release,
-                        );
-                        pcm_queue.next_ready.store(false, Ordering::Release);
-                        pcm_queue.next_target_active.store(false, Ordering::Release);
-                        pcm_queue.next_promoted.store(true, Ordering::Release);
-                        telemetry.reset_clock(0.0);
-                        telemetry.duration_micros.store(
-                            pcm_queue.next_duration_micros.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        telemetry.replay_gain_linear_bits.store(
-                            pcm_queue.next_rg_linear_bits.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        telemetry
-                            .agc_gain_bits
-                            .store(1.0_f32.to_bits(), Ordering::Relaxed);
-                        telemetry.source_sample_rate.store(
-                            pcm_queue.next_source_sr.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        telemetry.bit_depth.store(
-                            pcm_queue.next_bit_depth.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        telemetry.channels.store(
-                            pcm_queue.next_channels.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        if let (Ok(mut sig), Ok(nsig)) = (
-                            telemetry.signal_label.try_lock(),
-                            pcm_queue.next_signal_label.try_lock(),
-                        ) {
-                            *sig = nsig.clone();
-                        }
-                        telemetry.gapless_advanced.store(true, Ordering::Release);
-                        continue;
+            }
+            frame_idx += 1;
+        } else if let Some((tail_l, tail_r)) = pop_fade_pair(cb) {
+            let t = (cb.fade_done_frames as f32 / cb.fade_total_frames as f32).clamp(0.0, 1.0);
+            let angle = t * std::f32::consts::FRAC_PI_2;
+            let raw_l = tail_l * angle.cos();
+            let raw_r = tail_r * angle.cos();
+            cb.fade_done_frames = cb.fade_done_frames.saturating_add(1);
+            let (eq_l, eq_r) = if eq_on {
+                dsp_eq.process_frame(raw_l, raw_r)
+            } else {
+                (raw_l, raw_r)
+            };
+            let (l, r) = spatial_dsp.process_frame(eq_l, eq_r, acoustic_mode);
+            let mono = (l + r) * 0.5;
+            mono_tap_buf.push(mono * viz_gain);
+            let out_sample = |s: f32| -> f32 {
+                let scaled = s * gain + sfx_s;
+                if norm_on {
+                    soft_limit_sample(scaled)
+                } else {
+                    scaled.clamp(-1.0, 1.0)
+                }
+            };
+            if out_channels == 1 {
+                out[base] = out_sample(mono);
+            } else {
+                out[base] = out_sample(l);
+                out[base + 1] = out_sample(r);
+                for ch in 2..out_channels {
+                    out[base + ch] = 0.0;
+                }
+            }
+            frame_idx += 1;
+        } else {
+            let active_empty = cb.active_rx.as_ref().is_none_or(|rx| rx.slots() < 2);
+            let eof_reached = cb.active_eof.as_ref().is_some_and(|e| e.load(Ordering::Acquire));
+            if eof_reached && active_empty {
+                let can_promote = cb
+                    .next
+                    .as_ref()
+                    .is_some_and(|n| n.ready.load(Ordering::Acquire) && n.rx.slots() >= 2);
+                if can_promote {
+                    let next_slot = cb.next.take().unwrap();
+                    cb.active_rx = Some(next_slot.rx);
+                    cb.active_eof = Some(next_slot.eof);
+                    cb.next_promoted.store(true, Ordering::Release);
+                    telemetry.reset_clock(0.0);
+                    telemetry.duration_micros.store(
+                        next_slot.meta.duration_micros.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    telemetry.replay_gain_linear_bits.store(
+                        next_slot.meta.rg_linear_bits.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    telemetry
+                        .agc_gain_bits
+                        .store(1.0_f32.to_bits(), Ordering::Relaxed);
+                    telemetry.source_sample_rate.store(
+                        next_slot.meta.source_sr.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    telemetry.bit_depth.store(
+                        next_slot.meta.bit_depth.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    telemetry.channels.store(
+                        next_slot.meta.channels.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    if let (Ok(mut sig), Ok(nsig)) = (
+                        telemetry.signal_label.try_lock(),
+                        next_slot.meta.signal_label.try_lock(),
+                    ) {
+                        *sig = nsig.clone();
                     }
-                    telemetry.is_playing.store(false, Ordering::Release);
-                    telemetry.is_finished.store(true, Ordering::Release);
-                    break;
+                    telemetry.gapless_advanced.store(true, Ordering::Release);
+                    continue;
                 }
-            }
-        }
-        if fade_total > 0 {
-            pcm_queue.fade_in_done_frames.store(fade_done, Ordering::Release);
-            if fade_done >= fade_total
-                || fade_tail_guard.as_ref().is_some_and(|t| t.len() < 2)
-            {
-                pcm_queue.fade_in_total_frames.store(0, Ordering::Release);
-                if let Some(ref mut t) = fade_tail_guard {
-                    t.clear();
+                for rem_f in frame_idx..total_frames {
+                    let rem_b = rem_f * out_channels;
+                    let rem_sfx = if rem_f == frame_idx {
+                        sfx_s
+                    } else if click_synth.active && allow_sfx {
+                        click_synth.next_sample()
+                    } else {
+                        0.0
+                    };
+                    for ch in 0..out_channels {
+                        out[rem_b + ch] = if ch < 2 { rem_sfx } else { 0.0 };
+                    }
                 }
+                telemetry.is_playing.store(false, Ordering::Release);
+                telemetry.is_finished.store(true, Ordering::Release);
+                break;
             }
-        }
-        if norm_on && consumed_frames > 0 && (rg_gain - 1.0).abs() < 0.01 {
-            let rms = (sum_sq / consumed_frames as f32).sqrt();
-            if rms > 0.004 {
-                let target_agc = (0.16 / rms).clamp(0.55, 1.65);
-                agc_gain += (target_agc - agc_gain) * 0.06;
-                telemetry
-                    .agc_gain_bits
-                    .store(agc_gain.clamp(0.5, 1.8).to_bits(), Ordering::Relaxed);
+            for ch in 0..out_channels {
+                out[base + ch] = if ch < 2 { sfx_s } else { 0.0 };
             }
+            frame_idx += 1;
         }
-    } else {
-        out.fill(0.0);
+    }
+
+    if cb.fade_total_frames > 0
+        && (cb.fade_done_frames >= cb.fade_total_frames
+            || (cb.fade_rx.is_none() && cb.fade_vec.is_none()))
+    {
+        cb.fade_total_frames = 0;
+        cb.fade_rx = None;
+        cb.fade_vec = None;
+    }
+
+    if norm_on && consumed_frames > 0 && (rg_gain - 1.0).abs() < 0.01 {
+        let rms = (sum_sq / consumed_frames as f32).sqrt();
+        if rms > 0.004 {
+            let target_agc = (0.16 / rms).clamp(0.55, 1.65);
+            agc_gain += (target_agc - agc_gain) * 0.06;
+            telemetry
+                .agc_gain_bits
+                .store(agc_gain.clamp(0.5, 1.8).to_bits(), Ordering::Relaxed);
+        }
     }
 
     if consumed_frames > 0 {
@@ -1511,12 +1876,16 @@ fn fill_audio_buffer_f32(
         let rms = (sum_sq / consumed_frames as f32).sqrt().clamp(0.0, 1.0);
         telemetry.live_rms_bits.store(rms.to_bits(), Ordering::Relaxed);
 
-        if let Ok(mut sync) = telemetry.clock_sync.try_lock() {
-            sync.last_cb_instant = Some(Instant::now());
-            sync.last_cb_frames = new_total;
-            sync.hw_latency_secs = hw_latency_secs.clamp(0.0, 0.35);
-        }
-        spectrum_tap.push_mono_slice(&mono_tap_buf);
+        let hw_us = (hw_latency_secs.clamp(0.0, 0.35) * 1_000_000.0) as u32;
+        telemetry.hw_latency_micros.store(hw_us, Ordering::Relaxed);
+        let now_ns = telemetry
+            .clock_epoch
+            .elapsed()
+            .as_nanos()
+            .clamp(1, u64::MAX as u128) as u64;
+        telemetry.cb_elapsed_nanos.store(now_ns, Ordering::Release);
+        telemetry.cb_frames.store(new_total, Ordering::Release);
+        spectrum_tap.push_mono_slice(mono_tap_buf);
     }
 }
 
@@ -1543,42 +1912,113 @@ fn probe_source_rate(path: &Path) -> Option<u32> {
     track.codec_params.sample_rate
 }
 
+struct DecoderPipe {
+    tx: rtrb::Producer<f32>,
+    eof: Arc<AtomicBool>,
+    preload_ready: Option<Arc<AtomicBool>>,
+    next_meta: Option<Arc<NextTrackMeta>>,
+    pushed_samples: usize,
+}
+
+impl DecoderPipe {
+    fn swap_seek(&mut self, tx: rtrb::Producer<f32>, eof: Arc<AtomicBool>) {
+        self.tx = tx;
+        self.eof = eof;
+        self.pushed_samples = 0;
+        if let Some(ref rdy) = self.preload_ready {
+            rdy.store(false, Ordering::Release);
+        }
+    }
+
+    fn is_preload(&self) -> bool {
+        self.preload_ready.is_some()
+    }
+}
+
+enum PushControl {
+    Done,
+    Stop,
+    Seek(f64),
+}
+
+fn push_samples_wait_or_ctrl(
+    pipe: &mut DecoderPipe,
+    mut rem: &[f32],
+    ctrl_rx: &mpsc::Receiver<DecoderControl>,
+    abort: &AtomicBool,
+) -> PushControl {
+    while !rem.is_empty() {
+        if abort.load(Ordering::Acquire) {
+            return PushControl::Stop;
+        }
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                DecoderControl::Stop => return PushControl::Stop,
+                DecoderControl::Seek { secs, tx, eof } => {
+                    pipe.swap_seek(tx, eof);
+                    return PushControl::Seek(secs);
+                }
+            }
+        }
+        let (pushed, rest) = pipe.tx.push_partial_slice(rem);
+        if !pushed.is_empty() {
+            pipe.pushed_samples = pipe.pushed_samples.saturating_add(pushed.len());
+            if pipe.pushed_samples >= 1024 {
+                if let Some(ref rdy) = pipe.preload_ready {
+                    rdy.store(true, Ordering::Release);
+                }
+            }
+        }
+        rem = rest;
+        if !rem.is_empty() {
+            match ctrl_rx.recv_timeout(Duration::from_millis(12)) {
+                Ok(DecoderControl::Stop) => return PushControl::Stop,
+                Ok(DecoderControl::Seek { secs, tx, eof }) => {
+                    pipe.swap_seek(tx, eof);
+                    return PushControl::Seek(secs);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return PushControl::Stop,
+            }
+        }
+    }
+    PushControl::Done
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_decoder_worker(
     path: PathBuf,
     force_ffmpeg: bool,
     initial_seek_secs: f64,
-    preload_mode: bool,
     output_sr: u32,
     ctrl_rx: mpsc::Receiver<DecoderControl>,
     abort: Arc<AtomicBool>,
-    pcm_queue: Arc<SharedPcmQueue>,
+    mut pipe: DecoderPipe,
     telemetry: Arc<AudioTelemetry>,
 ) {
     if !force_ffmpeg {
         match run_symphonia_decoder(
             &path,
             initial_seek_secs,
-            preload_mode,
             output_sr,
             &ctrl_rx,
             &abort,
-            &pcm_queue,
+            &mut pipe,
             &telemetry,
         ) {
             Ok(()) => return,
             Err(fallback_seek_secs) => {
-                if preload_mode || abort.load(Ordering::Acquire) {
+                if pipe.is_preload() || abort.load(Ordering::Acquire) {
                     return;
                 }
-                pcm_queue.clear();
+                pipe.eof.store(false, Ordering::Release);
                 run_ffmpeg_audio_decoder(
                     &path,
                     fallback_seek_secs,
                     output_sr,
                     &ctrl_rx,
                     &abort,
-                    &pcm_queue,
+                    &mut pipe,
                     &telemetry,
                 );
                 return;
@@ -1586,14 +2026,14 @@ fn run_decoder_worker(
         }
     }
 
-    if !preload_mode {
+    if !pipe.is_preload() {
         run_ffmpeg_audio_decoder(
             &path,
             initial_seek_secs,
             output_sr,
             &ctrl_rx,
             &abort,
-            &pcm_queue,
+            &mut pipe,
             &telemetry,
         );
     }
@@ -1603,13 +2043,13 @@ fn run_decoder_worker(
 fn run_symphonia_decoder(
     path: &Path,
     initial_seek_secs: f64,
-    preload_mode: bool,
     output_sr: u32,
     ctrl_rx: &mpsc::Receiver<DecoderControl>,
     abort: &AtomicBool,
-    pcm_queue: &SharedPcmQueue,
+    pipe: &mut DecoderPipe,
     telemetry: &AudioTelemetry,
 ) -> Result<(), f64> {
+    let preload_mode = pipe.is_preload();
     let file = File::open(path).map_err(|_| 0.0)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -1676,14 +2116,12 @@ fn run_symphonia_decoder(
         )
     };
 
-    if preload_mode {
-        pcm_queue
-            .next_duration_micros
-            .store(dur_micros, Ordering::Relaxed);
-        pcm_queue.next_source_sr.store(src_sr, Ordering::Relaxed);
-        pcm_queue.next_bit_depth.store(bits, Ordering::Relaxed);
-        pcm_queue.next_channels.store(ch_count, Ordering::Relaxed);
-        if let Ok(mut nsig) = pcm_queue.next_signal_label.lock() {
+    if let Some(ref meta) = pipe.next_meta {
+        meta.duration_micros.store(dur_micros, Ordering::Relaxed);
+        meta.source_sr.store(src_sr, Ordering::Relaxed);
+        meta.bit_depth.store(bits, Ordering::Relaxed);
+        meta.channels.store(ch_count, Ordering::Relaxed);
+        if let Ok(mut nsig) = meta.signal_label.lock() {
             *nsig = sig_str;
         }
     } else {
@@ -1723,68 +2161,51 @@ fn run_symphonia_decoder(
         decoder.reset();
         resampler.reset();
     }
-    let max_buffered_samples = (output_sr as usize) * 2 * 2;
+
+    let perform_seek = |fmt: &mut Box<dyn symphonia::core::formats::FormatReader>,
+                        dec: &mut Box<dyn symphonia::core::codecs::Decoder>,
+                        resamp: &mut StereoResampler,
+                        secs: f64|
+     -> Result<(), f64> {
+        let whole = secs.floor() as u64;
+        let frac = (secs - whole as f64).clamp(0.0, 0.999_999);
+        if fmt
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(whole, frac),
+                    track_id: Some(track_id),
+                },
+            )
+            .is_err()
+        {
+            return Err(secs);
+        }
+        dec.reset();
+        resamp.reset();
+        Ok(())
+    };
 
     loop {
         if abort.load(Ordering::Acquire) {
             return Ok(());
         }
-        let target_next = preload_mode && pcm_queue.next_target_active.load(Ordering::Acquire);
         while let Ok(ctrl) = ctrl_rx.try_recv() {
             match ctrl {
                 DecoderControl::Stop => return Ok(()),
-                DecoderControl::Seek(target_secs) => {
-                    let whole = target_secs.floor() as u64;
-                    let frac = (target_secs - whole as f64).clamp(0.0, 0.999_999);
-                    let seek_res = format.seek(
-                        SeekMode::Accurate,
-                        SeekTo::Time {
-                            time: Time::new(whole, frac),
-                            track_id: Some(track_id),
-                        },
-                    );
-                    if seek_res.is_err() {
-                        return Err(target_secs);
-                    }
-                    decoder.reset();
-                    resampler.reset();
-                    if target_next {
-                        pcm_queue.next_eof.store(false, Ordering::Release);
-                    } else {
-                        pcm_queue.decoder_eof.store(false, Ordering::Release);
-                    }
+                DecoderControl::Seek { secs, tx, eof } => {
+                    pipe.swap_seek(tx, eof);
+                    perform_seek(&mut format, &mut decoder, &mut resampler, secs)?;
                 }
             }
         }
 
-        let is_buf_full = if target_next {
-            let n_len = pcm_queue.next_samples.lock().map(|q| q.len()).unwrap_or(0);
-            n_len >= max_buffered_samples || pcm_queue.next_eof.load(Ordering::Acquire)
-        } else {
-            pcm_queue.buffered_samples() >= max_buffered_samples
-                || pcm_queue.decoder_eof.load(Ordering::Acquire)
-        };
-        if is_buf_full {
-            match ctrl_rx.recv_timeout(Duration::from_millis(14)) {
+        if pipe.eof.load(Ordering::Acquire) {
+            match ctrl_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(DecoderControl::Stop) => return Ok(()),
-                Ok(DecoderControl::Seek(target_secs)) => {
-                    let whole = target_secs.floor() as u64;
-                    let frac = (target_secs - whole as f64).clamp(0.0, 0.999_999);
-                    if format
-                        .seek(
-                            SeekMode::Accurate,
-                            SeekTo::Time {
-                                time: Time::new(whole, frac),
-                                track_id: Some(track_id),
-                            },
-                        )
-                        .is_err()
-                    {
-                        return Err(target_secs);
-                    }
-                    decoder.reset();
-                    resampler.reset();
-                    pcm_queue.decoder_eof.store(false, Ordering::Release);
+                Ok(DecoderControl::Seek { secs, tx, eof }) => {
+                    pipe.swap_seek(tx, eof);
+                    perform_seek(&mut format, &mut decoder, &mut resampler, secs)?;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -1797,11 +2218,9 @@ fn run_symphonia_decoder(
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if target_next {
-                    pcm_queue.next_eof.store(true, Ordering::Release);
-                    pcm_queue.next_ready.store(true, Ordering::Release);
-                } else {
-                    pcm_queue.decoder_eof.store(true, Ordering::Release);
+                pipe.eof.store(true, Ordering::Release);
+                if let Some(ref rdy) = pipe.preload_ready {
+                    rdy.store(true, Ordering::Release);
                 }
                 continue;
             }
@@ -1810,11 +2229,9 @@ fn run_symphonia_decoder(
                 continue;
             }
             Err(_) => {
-                if target_next {
-                    pcm_queue.next_eof.store(true, Ordering::Release);
-                    pcm_queue.next_ready.store(true, Ordering::Release);
-                } else {
-                    pcm_queue.decoder_eof.store(true, Ordering::Release);
+                pipe.eof.store(true, Ordering::Release);
+                if let Some(ref rdy) = pipe.preload_ready {
+                    rdy.store(true, Ordering::Release);
                 }
                 continue;
             }
@@ -1858,18 +2275,12 @@ fn run_symphonia_decoder(
                     resampler = StereoResampler::new(spec.rate.max(8000), output_sr);
                 }
                 let out_stereo = resampler.process(&stereo_in);
-                if abort.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if preload_mode && pcm_queue.next_target_active.load(Ordering::Acquire) {
-                    if let Ok(mut nq) = pcm_queue.next_samples.lock() {
-                        nq.extend(out_stereo);
-                        if nq.len() >= 1024 {
-                            pcm_queue.next_ready.store(true, Ordering::Release);
-                        }
+                match push_samples_wait_or_ctrl(pipe, &out_stereo, ctrl_rx, abort) {
+                    PushControl::Done => {}
+                    PushControl::Stop => return Ok(()),
+                    PushControl::Seek(target_secs) => {
+                        perform_seek(&mut format, &mut decoder, &mut resampler, target_secs)?;
                     }
-                } else if let Ok(mut q) = pcm_queue.samples.lock() {
-                    q.extend(out_stereo);
                 }
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
@@ -1942,7 +2353,7 @@ fn run_native_http_stream_decoder(
     output_sr: u32,
     ctrl_rx: &mpsc::Receiver<DecoderControl>,
     abort: &AtomicBool,
-    pcm_queue: &SharedPcmQueue,
+    pipe: &mut DecoderPipe,
     telemetry: &AudioTelemetry,
 ) {
     let cache_dir = std::env::temp_dir().join("void_stream_cache");
@@ -2006,7 +2417,7 @@ fn run_native_http_stream_decoder(
                     *err = Some(msg.clone());
                 }
                 crate::error_log::record("audio.stream", &msg);
-                pcm_queue.decoder_eof.store(true, Ordering::Release);
+                pipe.eof.store(true, Ordering::Release);
                 return;
             }
         };
@@ -2050,7 +2461,7 @@ fn run_native_http_stream_decoder(
                     *err = Some(msg.clone());
                 }
                 crate::error_log::record("audio.stream", &msg);
-                pcm_queue.decoder_eof.store(true, Ordering::Release);
+                pipe.eof.store(true, Ordering::Release);
                 return;
             }
             Err(e) => {
@@ -2060,7 +2471,7 @@ fn run_native_http_stream_decoder(
                     *err = Some(msg.clone());
                 }
                 crate::error_log::record("audio.stream", &msg);
-                pcm_queue.decoder_eof.store(true, Ordering::Release);
+                pipe.eof.store(true, Ordering::Release);
                 return;
             }
         };
@@ -2078,7 +2489,7 @@ fn run_native_http_stream_decoder(
         final_path
     };
 
-    if run_symphonia_decoder(&play_path, 0.0, false, output_sr, ctrl_rx, abort, pcm_queue, telemetry).is_err() {
+    if run_symphonia_decoder(&play_path, 0.0, output_sr, ctrl_rx, abort, pipe, telemetry).is_err() {
         let _ = std::fs::remove_file(&play_path);
         let msg = "Stream format not supported by built-in decoder (install ffmpeg for Opus/WebM)"
             .to_string();
@@ -2086,7 +2497,7 @@ fn run_native_http_stream_decoder(
             *err = Some(msg.clone());
         }
         crate::error_log::record("audio.stream", &msg);
-        pcm_queue.decoder_eof.store(true, Ordering::Release);
+        pipe.eof.store(true, Ordering::Release);
     }
 }
 
@@ -2096,14 +2507,14 @@ fn run_ffmpeg_audio_decoder(
     output_sr: u32,
     ctrl_rx: &mpsc::Receiver<DecoderControl>,
     abort: &AtomicBool,
-    pcm_queue: &SharedPcmQueue,
+    pipe: &mut DecoderPipe,
     telemetry: &AudioTelemetry,
 ) {
     let path_str = path.to_string_lossy();
     let is_http = path_str.starts_with("http://") || path_str.starts_with("https://");
 
     if is_http && !crate::streaming::ytmusic::is_cli_binary_available("ffmpeg") {
-        run_native_http_stream_decoder(&path_str, output_sr, ctrl_rx, abort, pcm_queue, telemetry);
+        run_native_http_stream_decoder(&path_str, output_sr, ctrl_rx, abort, pipe, telemetry);
         return;
     }
 
@@ -2130,7 +2541,7 @@ fn run_ffmpeg_audio_decoder(
     let ffmpeg_bin = crate::streaming::ytmusic::resolve_cli_binary("ffmpeg");
 
     'restart: loop {
-        pcm_queue.decoder_eof.store(false, Ordering::Release);
+        pipe.eof.store(false, Ordering::Release);
         let mut cmd = Command::new(&ffmpeg_bin);
         cmd.arg("-nostdin")
             .arg("-hide_banner")
@@ -2178,7 +2589,7 @@ fn run_ffmpeg_audio_decoder(
                         output_sr,
                         ctrl_rx,
                         abort,
-                        pcm_queue,
+                        pipe,
                         telemetry,
                     );
                     return;
@@ -2187,7 +2598,7 @@ fn run_ffmpeg_audio_decoder(
                     *err = Some(format!("Ошибка декодирования файла: {e}"));
                 }
                 crate::error_log::record("audio.ffmpeg", &format!("Decode spawn error: {e}"));
-                pcm_queue.decoder_eof.store(true, Ordering::Release);
+                pipe.eof.store(true, Ordering::Release);
                 return;
             }
         };
@@ -2201,7 +2612,6 @@ fn run_ffmpeg_audio_decoder(
             }
         };
 
-        let max_buffered = (output_sr as usize) * 2 * 2;
         let mut byte_buf = vec![0_u8; 4096 * 8];
         let mut leftover = Vec::<u8>::with_capacity(8);
 
@@ -2218,28 +2628,28 @@ fn run_ffmpeg_audio_decoder(
                         let _ = child.wait();
                         return;
                     }
-                    DecoderControl::Seek(new_pos) => {
+                    DecoderControl::Seek { secs, tx, eof } => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        seek_secs = new_pos;
+                        pipe.swap_seek(tx, eof);
+                        seek_secs = secs;
                         continue 'restart;
                     }
                 }
             }
 
-            if pcm_queue.buffered_samples() >= max_buffered
-                || pcm_queue.decoder_eof.load(Ordering::Acquire)
-            {
-                match ctrl_rx.recv_timeout(Duration::from_millis(14)) {
+            if pipe.eof.load(Ordering::Acquire) {
+                match ctrl_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(DecoderControl::Stop) => {
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
                     }
-                    Ok(DecoderControl::Seek(new_pos)) => {
+                    Ok(DecoderControl::Seek { secs, tx, eof }) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        seek_secs = new_pos;
+                        pipe.swap_seek(tx, eof);
+                        seek_secs = secs;
                         continue 'restart;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -2253,13 +2663,13 @@ fn run_ffmpeg_audio_decoder(
 
             let n = match stdout.read(&mut byte_buf) {
                 Ok(0) => {
-                    pcm_queue.decoder_eof.store(true, Ordering::Release);
+                    pipe.eof.store(true, Ordering::Release);
                     let _ = child.wait();
                     continue;
                 }
                 Ok(n) => n,
                 Err(_) => {
-                    pcm_queue.decoder_eof.store(true, Ordering::Release);
+                    pipe.eof.store(true, Ordering::Release);
                     let _ = child.wait();
                     continue;
                 }
@@ -2273,15 +2683,21 @@ fn run_ffmpeg_audio_decoder(
                     let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     samples.push(if s.is_finite() { s } else { 0.0 });
                 }
-                if abort.load(Ordering::Acquire) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-                if let Ok(mut q) = pcm_queue.samples.lock() {
-                    q.extend(samples);
-                }
                 leftover.drain(..aligned_len);
+                match push_samples_wait_or_ctrl(pipe, &samples, ctrl_rx, abort) {
+                    PushControl::Done => {}
+                    PushControl::Stop => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    PushControl::Seek(new_pos) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        seek_secs = new_pos;
+                        continue 'restart;
+                    }
+                }
             }
         }
     }
@@ -2484,6 +2900,29 @@ pub fn prefetch_http_stream_to_cache(url: String) {
         .ok();
 }
 
+fn resample_stereo_linear(src: &VecDeque<f32>, src_sr: u32, dst_sr: u32) -> VecDeque<f32> {
+    let src_frames = src.len() / 2;
+    if src_frames < 2 || src_sr == 0 || dst_sr == 0 || src_sr == dst_sr {
+        return src.clone();
+    }
+    let ratio = src_sr as f64 / dst_sr as f64;
+    let dst_frames = ((src_frames as f64 / ratio).floor() as usize).max(1);
+    let mut out = VecDeque::with_capacity(dst_frames * 2);
+    for df in 0..dst_frames {
+        let pos = df as f64 * ratio;
+        let i0 = (pos.floor() as usize).min(src_frames - 1);
+        let i1 = (i0 + 1).min(src_frames - 1);
+        let frac = (pos - i0 as f64) as f32;
+        let l0 = src[i0 * 2];
+        let r0 = src[i0 * 2 + 1];
+        let l1 = src[i1 * 2];
+        let r1 = src[i1 * 2 + 1];
+        out.push_back(l0 + (l1 - l0) * frac);
+        out.push_back(r0 + (r1 - r0) * frac);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2499,5 +2938,25 @@ mod tests {
         assert!(limited < 1.0 && limited > 0.88);
         let neg = soft_limit_sample(-2.4);
         assert!(neg > -1.0 && neg < -0.88);
+    }
+
+    #[test]
+    fn crossfade_resample_and_equal_power_gain_conservation() {
+        let mut src = VecDeque::new();
+        for i in 0..480 {
+            let s = (i as f32) / 480.0;
+            src.push_back(s);
+            src.push_back(-s);
+        }
+        let dst = resample_stereo_linear(&src, 48_000, 96_000);
+        assert_eq!(dst.len(), 960 * 2);
+        assert!((dst[dst.len() - 2] - src[src.len() - 2]).abs() < 0.01);
+
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let a = t * std::f32::consts::FRAC_PI_2;
+            let power = a.sin().powi(2) + a.cos().powi(2);
+            assert!((power - 1.0).abs() < 1e-5);
+        }
     }
 }

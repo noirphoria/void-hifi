@@ -1,16 +1,16 @@
-use eframe::{egui_glow, glow};
 use egui::{
     Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
     Vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffuseGraphicsMode {
     Blur,
     FlutedGlass,
+    KaraokeCover,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,353 +352,14 @@ pub struct DiffuseUpdateParams {
     pub default_palette: DefaultFluidPalette,
     pub lock_default_palette: bool,
     pub performance_mode: bool,
+    pub brightness: f32,
+    pub saturation: f32,
+    pub warp_strength: f32,
+    pub vignette: f32,
     pub is_playing: bool,
     pub has_track: bool,
     pub track_has_cover: bool,
-}
-
-/// Native OpenGL Per-Pixel Fragment Shader state for silky 1080p/4K zero-pixelation Diffuse Fluid!
-struct GlFluidProgram {
-    program: glow::Program,
-    vao: glow::VertexArray,
-}
-
-static GL_FLUID_CACHE: OnceLock<Mutex<Option<Option<GlFluidProgram>>>> = OnceLock::new();
-
-struct GlSpicyBgProgram {
-    program: glow::Program,
-    vao: glow::VertexArray,
-    tex: glow::Texture,
-    uploaded_gen: u64,
-}
-
-static GL_SPICY_BG_CACHE: OnceLock<Mutex<Option<Option<GlSpicyBgProgram>>>> = OnceLock::new();
-
-const FLUID_VERT_SRC: &str = r#"#version 330 core
-void main() {
-    vec2 pos = vec2(
-        (gl_VertexID == 1) ? 3.0 : -1.0,
-        (gl_VertexID == 2) ? 3.0 : -1.0
-    );
-    gl_Position = vec4(pos, 0.0, 1.0);
-}
-"#;
-
-const FLUID_FRAG_SRC: &str = r#"#version 330 core
-precision highp float;
-
-uniform vec2 u_screen_px;
-uniform vec4 u_shell_px;      // (left, top, right, bottom) in top-down framebuffer pixels
-uniform float u_rounding_px;
-uniform float u_time;
-uniform float u_scale;
-uniform float u_bass;
-uniform float u_rms;
-uniform float u_bounce;
-uniform float u_fluted;
-uniform float u_perf;
-uniform vec3 u_c_primary;
-uniform vec3 u_c_secondary;
-uniform vec3 u_c_tertiary;
-uniform vec3 u_c_deep;
-
-out vec4 out_color;
-
-float sdRoundedBox(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + vec2(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-}
-
-// Smooth 2D gradient-value noise with C2 quintic interpolation (zero blocky texels!)
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-float silky_fbm(vec2 p, int octaves) {
-    float sum = 0.0;
-    float amp = 0.54;
-    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-    for (int i = 0; i < 4; i++) {
-        if (i >= octaves) break;
-        // Blend quintic noise with ultra-smooth trigonometric silk wave so there are zero sharp corners
-        float n = vnoise(p) * 0.72 + (0.5 + 0.5 * sin(p.x * 1.7 + cos(p.y * 1.5))) * 0.28;
-        sum += amp * n;
-        p = rot * p * 1.92 + vec2(4.7, 2.3);
-        amp *= 0.46;
-    }
-    return sum;
-}
-
-void main() {
-    vec2 frag_px = vec2(gl_FragCoord.x, u_screen_px.y - gl_FragCoord.y);
-    vec2 center_px = 0.5 * (u_shell_px.xy + u_shell_px.zw);
-    vec2 half_px = max(0.5 * (u_shell_px.zw - u_shell_px.xy), vec2(1.0));
-
-    float dist = sdRoundedBox(frag_px - center_px, half_px, u_rounding_px);
-    float mask = smoothstep(0.75, -0.75, dist);
-    if (mask <= 0.002) {
-        discard;
-    }
-
-    vec2 uv = (frag_px - u_shell_px.xy) / max(u_shell_px.zw - u_shell_px.xy, vec2(1.0));
-
-    // Zoom & vertical bass bounce matching Diffuse Live Beats
-    float zoom = 1.0 + max(u_bounce, 0.0) * 0.06;
-    uv = (uv - 0.5) / zoom + 0.5;
-    uv.y -= u_bounce * 0.018;
-
-    // Optional Fluted Glass (vertical architectural ribbed crystal refraction)
-    float glass_sheen = 0.0;
-    if (u_fluted > 0.5) {
-        float ribs = max(half_px.x * 0.11, 36.0);
-        float phase = uv.x * ribs * 6.2831853;
-        float lens = sin(phase);
-        uv.x += lens * 0.018;
-        uv.y += cos(phase) * 0.004;
-        glass_sheen = pow(max(0.0, cos(phase)), 3.0) * 0.055 - pow(max(0.0, -cos(phase)), 2.0) * 0.025;
-    }
-
-    float aspect = half_px.x / max(half_px.y, 1.0);
-    vec2 p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5) * u_scale;
-
-    int oct = (u_perf > 0.5) ? 2 : 3;
-    float t = u_time;
-
-    // Silky smooth 2-stage liquid domain warp (Gaussian bell folds — ZERO sharp creases or blocks!)
-    vec2 q = vec2(
-        silky_fbm(p + vec2(t * 0.31, -t * 0.23), oct),
-        silky_fbm(p + vec2(5.2 - t * 0.25, 1.3 + t * 0.29), oct)
-    );
-
-    float warp = 2.15 + u_bass * 0.75;
-    vec2 r = vec2(
-        silky_fbm(p + warp * q + vec2(1.7 + t * 0.19, 9.2), oct),
-        silky_fbm(p + warp * q + vec2(8.3, 2.8 - t * 0.17), oct)
-    );
-
-    float f = silky_fbm(p + 2.05 * r, oct + 1);
-
-    // Smooth C-infinity Gaussian & Hermite color blending (zero .abs() kinks!)
-    float pool = smoothstep(0.16, 0.76, f);
-    float d_ridge = f - 0.52;
-    float ridge = exp(-d_ridge * d_ridge * 18.0);
-    float pocket = smoothstep(0.12, 0.72, r.x * r.y * 1.85);
-
-    vec3 col = mix(u_c_deep, u_c_primary, pool);
-    col = mix(col, u_c_secondary, pocket * 0.78);
-    col = mix(col, u_c_tertiary, ridge * 0.62);
-
-    // Subtle radial vignette for atmospheric Hi-Fi depth
-    float vig = 1.0 - dot(uv - 0.5, uv - 0.5) * 0.28;
-    float bright = (0.74 + u_bass * 0.32 + u_rms * 0.16) * vig;
-    col = clamp(col * bright + vec3(glass_sheen), vec3(0.015), vec3(0.94));
-
-    // Sub-LSB Interleaved Gradient Noise dithering to eliminate 8-bit monitor banding!
-    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    col += (ign - 0.5) * (1.3 / 255.0);
-
-    out_color = vec4(clamp(col, 0.0, 1.0), mask);
-}
-"#;
-
-unsafe fn compile_gl_fluid(gl: &glow::Context) -> Option<GlFluidProgram> {
-    use glow::HasContext as _;
-    let program = gl.create_program().ok()?;
-    let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
-    gl.shader_source(vs, FLUID_VERT_SRC);
-    gl.compile_shader(vs);
-    if !gl.get_shader_compile_status(vs) {
-        gl.delete_shader(vs);
-        gl.delete_program(program);
-        return None;
-    }
-
-    let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
-    gl.shader_source(fs, FLUID_FRAG_SRC);
-    gl.compile_shader(fs);
-    if !gl.get_shader_compile_status(fs) {
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-        gl.delete_program(program);
-        return None;
-    }
-
-    gl.attach_shader(program, vs);
-    gl.attach_shader(program, fs);
-    gl.link_program(program);
-    gl.detach_shader(program, vs);
-    gl.detach_shader(program, fs);
-    gl.delete_shader(vs);
-    gl.delete_shader(fs);
-
-    if !gl.get_program_link_status(program) {
-        gl.delete_program(program);
-        return None;
-    }
-
-    let vao = match gl.create_vertex_array() {
-        Ok(v) => v,
-        Err(_) => {
-            gl.delete_program(program);
-            return None;
-        }
-    };
-    Some(GlFluidProgram { program, vao })
-}
-
-const SPICY_BG_FRAG_SRC: &str = r#"#version 330 core
-precision highp float;
-
-uniform sampler2D u_cover_tex;
-uniform vec2 u_screen_px;
-uniform vec4 u_shell_px;
-uniform float u_rounding_px;
-uniform float u_time;
-uniform float u_bass;
-uniform float u_rms;
-
-out vec4 out_color;
-
-float sdRoundedBox(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + vec2(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-}
-
-vec2 rot2(vec2 p, float a) {
-    float c = cos(a);
-    float s = sin(a);
-    return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
-}
-
-void main() {
-    vec2 frag_px = vec2(gl_FragCoord.x, u_screen_px.y - gl_FragCoord.y);
-    vec2 center_px = 0.5 * (u_shell_px.xy + u_shell_px.zw);
-    vec2 half_px = max(0.5 * (u_shell_px.zw - u_shell_px.xy), vec2(1.0));
-
-    float dist = sdRoundedBox(frag_px - center_px, half_px, u_rounding_px);
-    float mask = smoothstep(0.75, -0.75, dist);
-    if (mask <= 0.002) {
-        discard;
-    }
-
-    vec2 uv = (frag_px - u_shell_px.xy) / max(u_shell_px.zw - u_shell_px.xy, vec2(1.0));
-    float aspect = half_px.x / max(half_px.y, 1.0);
-    vec2 centered = vec2((uv.x - 0.5) * aspect, uv.y - 0.5);
-
-    float t = u_time * 0.55;
-    float pulse = 1.0 + max(u_bass, 0.0) * 0.045;
-
-    // 3 overlapping counter-rotating blurred cover layers (SpicyLyrics DynamicBackground feel)
-    vec2 uv1 = rot2(centered * 0.62 / pulse, t * 0.085) + 0.5;
-    vec2 uv2 = rot2((centered - vec2(0.18, -0.14)) * 0.52, -t * 0.068) + 0.5 + vec2(0.12 * sin(t * 0.14), 0.10 * cos(t * 0.11));
-    vec2 uv3 = rot2((centered + vec2(-0.16, 0.16)) * 0.44, t * 0.052 + 1.1) + 0.5 + vec2(-0.10 * cos(t * 0.12), 0.12 * sin(t * 0.15));
-
-    vec3 c1 = texture(u_cover_tex, uv1).rgb;
-    vec3 c2 = texture(u_cover_tex, uv2).rgb;
-    vec3 c3 = texture(u_cover_tex, uv3).rgb;
-
-    vec3 col = c1 * 0.42 + c2 * 0.34 + c3 * 0.24;
-
-    // Boost chromatic richness and apply smooth S-curve contrast
-    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(vec3(lum), col, 1.42), 0.0, 1.0);
-    col = col * col * (3.0 - 2.0 * col);
-
-    // Soft luminance ceiling (~0.40) so bright album covers remain velvety beneath crisp white lyrics
-    float l_post = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float ceiling = 0.40 + u_rms * 0.04;
-    if (l_post > ceiling) {
-        col *= ceiling / max(l_post, 0.001);
-    }
-
-    // Gentle radial depth vignette + subtle reactive warmth
-    float vig = 1.0 - dot(uv - 0.5, uv - 0.5) * 0.34;
-    col = clamp(col * vig * (0.86 + u_bass * 0.14) + vec3(0.018, 0.020, 0.028), vec3(0.02), vec3(0.76));
-
-    // Sub-LSB dithering to eliminate banding
-    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    col += (ign - 0.5) * (1.3 / 255.0);
-
-    out_color = vec4(clamp(col, 0.0, 1.0), mask);
-}
-"#;
-
-unsafe fn compile_gl_spicy_bg(gl: &glow::Context) -> Option<GlSpicyBgProgram> {
-    use glow::HasContext as _;
-    let program = gl.create_program().ok()?;
-    let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
-    gl.shader_source(vs, FLUID_VERT_SRC);
-    gl.compile_shader(vs);
-    if !gl.get_shader_compile_status(vs) {
-        gl.delete_shader(vs);
-        gl.delete_program(program);
-        return None;
-    }
-
-    let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
-    gl.shader_source(fs, SPICY_BG_FRAG_SRC);
-    gl.compile_shader(fs);
-    if !gl.get_shader_compile_status(fs) {
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-        gl.delete_program(program);
-        return None;
-    }
-
-    gl.attach_shader(program, vs);
-    gl.attach_shader(program, fs);
-    gl.link_program(program);
-    gl.detach_shader(program, vs);
-    gl.detach_shader(program, fs);
-    gl.delete_shader(vs);
-    gl.delete_shader(fs);
-
-    if !gl.get_program_link_status(program) {
-        gl.delete_program(program);
-        return None;
-    }
-
-    let vao = match gl.create_vertex_array() {
-        Ok(v) => v,
-        Err(_) => {
-            gl.delete_program(program);
-            return None;
-        }
-    };
-    let tex = match gl.create_texture() {
-        Ok(t) => t,
-        Err(_) => {
-            gl.delete_vertex_array(vao);
-            gl.delete_program(program);
-            return None;
-        }
-    };
-    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::MIRRORED_REPEAT as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::MIRRORED_REPEAT as i32);
-    gl.bind_texture(glow::TEXTURE_2D, None);
-
-    Some(GlSpicyBgProgram {
-        program,
-        vao,
-        tex,
-        uploaded_gen: 0,
-    })
+    pub bloom_enabled: bool,
 }
 
 fn downsample_and_blur_cover(src_w: usize, src_h: usize, rgba: &[u8], dst_sz: usize) -> Vec<u8> {
@@ -768,29 +429,26 @@ fn downsample_and_blur_cover(src_w: usize, src_h: usize, rgba: &[u8], dst_sz: us
 
 #[derive(Clone, Copy)]
 struct GpuFluidUniforms {
-    palette: CoverPalette,
-    time: f32,
-    scale: f32,
-    bass: f32,
-    rms: f32,
-    bounce: f32,
+    mode: DiffuseGraphicsMode,
     fluted: bool,
     perf: bool,
+    brightness: f32,
+    saturation: f32,
+    warp_strength: f32,
+    vignette: f32,
 }
 
-/// Authentic Diffuse Liquid Domain-Warped Fluid (Native Per-Pixel GPU GLSL Shader!) + Gaussian Bloom Engine!
+/// Authentic Diffuse palette + GPU uniform exporter for the WGSL compositor pipeline.
 pub struct DiffuseEngine {
     pub current_palette: CoverPalette,
     pub target_palette: CoverPalette,
     pub live_bg_luminance: f32,
-    custom_bg_tex: Option<TextureHandle>,
     bloom_tex: Option<TextureHandle>,
     loaded_custom_path: Option<PathBuf>,
+    custom_bg_rgba: Option<(usize, usize, Arc<Vec<u8>>, u64)>,
+    custom_bg_gen: u64,
     time_accum: f32,
-    smooth_bass: f32,
-    smooth_rms: f32,
-    bounce_offset: f32,
-    bounce_vel: f32,
+    beat: crate::audio::spectrum::BeatReactiveState,
     preview_palette: Option<(CoverPalette, f32)>,
     last_uniforms: GpuFluidUniforms,
     spicy_cover_rgba: Option<(usize, usize, Arc<Vec<u8>>, u64)>,
@@ -804,24 +462,21 @@ impl DiffuseEngine {
             current_palette: def_pal,
             target_palette: def_pal,
             live_bg_luminance: 0.10,
-            custom_bg_tex: None,
             bloom_tex: None,
             loaded_custom_path: None,
+            custom_bg_rgba: None,
+            custom_bg_gen: 0,
             time_accum: 0.0,
-            smooth_bass: 0.0,
-            smooth_rms: 0.0,
-            bounce_offset: 0.0,
-            bounce_vel: 0.0,
+            beat: crate::audio::spectrum::BeatReactiveState::default(),
             preview_palette: None,
             last_uniforms: GpuFluidUniforms {
-                palette: def_pal,
-                time: 0.0,
-                scale: 2.2,
-                bass: 0.0,
-                rms: 0.0,
-                bounce: 0.0,
+                mode: DiffuseGraphicsMode::Blur,
                 fluted: false,
                 perf: false,
+                brightness: 1.0,
+                saturation: 1.0,
+                warp_strength: 1.0,
+                vignette: 0.28,
             },
             spicy_cover_rgba: None,
             spicy_cover_gen: 0,
@@ -833,7 +488,7 @@ impl DiffuseEngine {
             self.spicy_cover_rgba = None;
             return;
         }
-        let dst = 72_usize;
+        let dst = 48_usize;
         let blurred = downsample_and_blur_cover(w, h, rgba, dst);
         self.spicy_cover_gen = self.spicy_cover_gen.wrapping_add(1).max(1);
         self.spicy_cover_rgba = Some((dst, dst, Arc::new(blurred), self.spicy_cover_gen));
@@ -847,7 +502,7 @@ impl DiffuseEngine {
         if let Some(ref tex) = self.bloom_tex {
             return tex.id();
         }
-        let sz = 256_usize;
+        let sz = 128_usize;
         let mut rgba = vec![0_u8; sz * sz * 4];
         let half = (sz as f32 - 1.0) * 0.5;
 
@@ -899,24 +554,23 @@ impl DiffuseEngine {
         self.preview_palette = Some((def.to_cover_palette(), 3.2));
     }
 
-    pub fn sync_custom_background(&mut self, ctx: &Context, custom_path: Option<&Path>) {
+    pub fn sync_custom_background(&mut self, custom_path: Option<&Path>) {
         let desired = custom_path.map(|p| p.to_path_buf());
         if self.loaded_custom_path == desired {
             return;
         }
         self.loaded_custom_path = desired.clone();
-        self.custom_bg_tex = None;
+        self.custom_bg_rgba = None;
 
         if let Some(p) = desired {
             if let Ok(bytes) = std::fs::read(&p) {
                 if let Ok(img) = image::load_from_memory(&bytes) {
                     let resized = img.thumbnail(1600, 1000).to_rgba8();
-                    let ci = ColorImage::from_rgba_unmultiplied(
-                        [resized.width() as usize, resized.height() as usize],
-                        resized.as_raw(),
-                    );
-                    self.custom_bg_tex =
-                        Some(ctx.load_texture("custom_user_bg", ci, TextureOptions::LINEAR));
+                    let w = resized.width() as usize;
+                    let h = resized.height() as usize;
+                    self.custom_bg_gen = self.custom_bg_gen.wrapping_add(1).max(1);
+                    self.custom_bg_rgba =
+                        Some((w, h, Arc::new(resized.into_raw()), self.custom_bg_gen));
                 }
             }
         }
@@ -931,7 +585,11 @@ impl DiffuseEngine {
         params: &DiffuseUpdateParams,
     ) -> bool {
         let dt = dt.clamp(0.001, 0.04);
-        let _ = self.ensure_bloom_texture(ctx);
+        if params.bloom_enabled {
+            let _ = self.ensure_bloom_texture(ctx);
+        } else {
+            self.bloom_tex = None;
+        }
 
         // Respect palette preview, lock_default_palette, missing cover art, and preserve_after_pause!
         let mut preview_active = false;
@@ -957,37 +615,28 @@ impl DiffuseEngine {
         let pal_alpha = 1.0 - (-3.6 * dt).exp();
         self.current_palette = self.current_palette.lerp(&eff_target, pal_alpha);
 
-        let react_mul = if params.live_beats_enabled {
-            params.live_beats_strength.clamp(0.0, 1.6)
-        } else {
-            0.0
-        };
-        let target_bass = bass_energy * react_mul;
-        let target_rms = live_rms * react_mul;
-
-        if target_bass > self.smooth_bass {
-            self.smooth_bass += (target_bass - self.smooth_bass) * (1.0 - (-18.0 * dt).exp());
-        } else {
-            self.smooth_bass += (target_bass - self.smooth_bass) * (1.0 - (-5.5 * dt).exp());
-        }
-        self.smooth_rms += (target_rms - self.smooth_rms) * (1.0 - (-10.0 * dt).exp());
-
-        let force = (self.smooth_bass - self.bounce_offset) * 180.0 - self.bounce_vel * 16.0;
-        self.bounce_vel += force * dt;
-        self.bounce_offset = (self.bounce_offset + self.bounce_vel * dt).clamp(-0.08, 1.3);
+        self.beat.step(
+            dt,
+            bass_energy,
+            live_rms,
+            params.is_playing,
+            params.live_beats_enabled,
+            params.live_beats_strength,
+        );
 
         // Diffuse SPEED (MIN - MAX): smoothly interpolates between `speed_min` at rest and `speed_max` on beats!
         let s_min = params.speed_min.clamp(0.02, 1.5);
         let s_max = params.speed_max.clamp(s_min, 2.5);
-        let beat_drive = (self.smooth_bass * 0.70 + self.smooth_rms * 0.45).clamp(0.0, 1.0);
+        let beat_drive =
+            (self.beat.smooth_bass * 0.70 + self.beat.smooth_rms * 0.45).clamp(0.0, 1.0);
         let cur_speed = s_min + (s_max - s_min) * beat_drive;
         self.time_accum += dt * cur_speed * 0.65;
 
         if params.fluid_enabled {
             let p = &self.current_palette;
-            let scale = (0.95 + params.fluid_scale.clamp(0.10, 1.50) * 1.85)
-                * (1.0 - self.bounce_offset.max(0.0) * 0.06);
-            let bright_boost = 0.74 + self.smooth_bass * 0.32 + self.smooth_rms * 0.16;
+            let bright_boost =
+                (0.74 + self.beat.smooth_bass * 0.34 + self.beat.smooth_rms * 0.16)
+                    * params.brightness.clamp(0.35, 1.55);
 
             // Analytical perceptual luminance estimate of the active fluid palette for UI negative-contrast
             let avg_r = (p.deep[0] * 0.36 + p.primary[0] * 0.34 + p.secondary[0] * 0.16 + p.tertiary[0] * 0.14) * bright_boost;
@@ -996,14 +645,13 @@ impl DiffuseEngine {
             self.live_bg_luminance = (0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b).clamp(0.02, 0.92);
 
             self.last_uniforms = GpuFluidUniforms {
-                palette: *p,
-                time: self.time_accum,
-                scale,
-                bass: self.smooth_bass,
-                rms: self.smooth_rms,
-                bounce: self.bounce_offset,
+                mode: params.graphics_mode,
                 fluted: params.graphics_mode == DiffuseGraphicsMode::FlutedGlass,
                 perf: params.performance_mode,
+                brightness: params.brightness.clamp(0.35, 1.55),
+                saturation: params.saturation.clamp(0.0, 1.75),
+                warp_strength: params.warp_strength.clamp(0.25, 1.90),
+                vignette: params.vignette.clamp(0.0, 0.85),
             };
         } else {
             self.live_bg_luminance = 0.06;
@@ -1014,230 +662,79 @@ impl DiffuseEngine {
             || (self.current_palette.primary[2] - eff_target.primary[2]).abs() > 0.004;
 
         // Request fast repaints while music plays, palette morphs, or palette preview is active!
-        (params.fluid_enabled && (params.is_playing || pal_settling || preview_active || self.bounce_offset.abs() > 0.005))
+        (params.fluid_enabled && (params.is_playing || pal_settling || preview_active || self.beat.bounce_offset.abs() > 0.005))
             || pal_settling
             || preview_active
     }
 
-    pub fn paint_background(
-        &self,
-        painter: &Painter,
-        shell_rect: Rect,
-        rounding: f32,
-        use_diffuse_fluid: bool,
-        use_custom_bg: bool,
-        custom_bg_dim: f32,
-    ) {
-        if use_custom_bg {
-            if let Some(ref custom_tex) = self.custom_bg_tex {
-                let zoom = 1.0 + self.bounce_offset.max(0.0) * 0.055;
-                let hop_y = -self.bounce_offset * 12.0;
-                let inv_zoom = (1.0 / zoom).clamp(0.72, 1.0);
-                let uv_pad = (1.0 - inv_zoom) * 0.5;
-                let uv_shift_y = (hop_y / shell_rect.height().max(180.0)).clamp(-uv_pad, uv_pad);
-                let uv = Rect::from_min_max(
-                    Pos2::new(uv_pad, (uv_pad - uv_shift_y).clamp(0.0, 0.45)),
-                    Pos2::new(1.0 - uv_pad, (1.0 - uv_pad - uv_shift_y).clamp(0.55, 1.0)),
-                );
-                let base_v = (1.0 - custom_bg_dim.clamp(0.10, 0.92)) + self.smooth_bass * 0.25;
-                let tint_g = (base_v.clamp(0.10, 1.0) * 255.0) as u8;
-                paint_rounded_uv_image(
-                    painter,
-                    custom_tex.id(),
-                    shell_rect,
-                    rounding,
-                    uv,
-                    Color32::from_gray(tint_g),
-                );
-                return;
+    pub fn effective_target_palette(&self, params: &DiffuseUpdateParams) -> CoverPalette {
+        if let Some((pal, rem)) = self.preview_palette {
+            if rem > 0.0 {
+                return pal;
             }
         }
+        if !params.fluid_enabled
+            || params.lock_default_palette
+            || !params.has_track
+            || !params.track_has_cover
+            || (!params.is_playing && !params.preserve_after_pause)
+        {
+            params.default_palette.to_cover_palette()
+        } else {
+            self.target_palette
+        }
+    }
 
-        if use_diffuse_fluid {
-            let uniforms = self.last_uniforms;
-            let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
-                let gl: &Arc<glow::Context> = glow_painter.gl();
-                let cache_mutex = GL_FLUID_CACHE.get_or_init(|| Mutex::new(None));
-                let Ok(mut guard) = cache_mutex.lock() else {
-                    return;
-                };
-                if guard.is_none() {
-                    *guard = Some(unsafe { compile_gl_fluid(gl) });
-                }
-                let Some(Some(ref prog)) = *guard else {
-                    return;
-                };
+    pub fn live_bass(&self) -> f32 {
+        self.beat.smooth_bass
+    }
 
-                let ppp = info.pixels_per_point;
-                let screen_w = info.screen_size_px[0] as f32;
-                let screen_h = info.screen_size_px[1] as f32;
-                let shell_px = [
-                    shell_rect.left() * ppp,
-                    shell_rect.top() * ppp,
-                    shell_rect.right() * ppp,
-                    shell_rect.bottom() * ppp,
-                ];
-                let round_px = rounding * ppp;
+    pub fn live_bounce(&self) -> f32 {
+        self.beat.bounce_offset
+    }
 
-                unsafe {
-                    use glow::HasContext as _;
-                    gl.enable(glow::BLEND);
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                    gl.use_program(Some(prog.program));
-                    gl.bind_vertex_array(Some(prog.vao));
+    pub fn graphics_mode(&self) -> DiffuseGraphicsMode {
+        self.last_uniforms.mode
+    }
 
-                    let set_1f = |name: &str, v: f32| {
-                        if let Some(loc) = gl.get_uniform_location(prog.program, name) {
-                            gl.uniform_1_f32(Some(&loc), v);
-                        }
-                    };
-                    let set_3f = |name: &str, c: [f32; 3]| {
-                        if let Some(loc) = gl.get_uniform_location(prog.program, name) {
-                            gl.uniform_3_f32(Some(&loc), c[0], c[1], c[2]);
-                        }
-                    };
+    pub fn has_custom_bg(&self) -> bool {
+        self.custom_bg_rgba.is_some()
+    }
 
-                    if let Some(loc) = gl.get_uniform_location(prog.program, "u_screen_px") {
-                        gl.uniform_2_f32(Some(&loc), screen_w, screen_h);
-                    }
-                    if let Some(loc) = gl.get_uniform_location(prog.program, "u_shell_px") {
-                        gl.uniform_4_f32(
-                            Some(&loc),
-                            shell_px[0],
-                            shell_px[1],
-                            shell_px[2],
-                            shell_px[3],
-                        );
-                    }
-                    set_1f("u_rounding_px", round_px);
-                    set_1f("u_time", uniforms.time);
-                    set_1f("u_scale", uniforms.scale);
-                    set_1f("u_bass", uniforms.bass);
-                    set_1f("u_rms", uniforms.rms);
-                    set_1f("u_bounce", uniforms.bounce);
-                    set_1f("u_fluted", if uniforms.fluted { 1.0 } else { 0.0 });
-                    set_1f("u_perf", if uniforms.perf { 1.0 } else { 0.0 });
-                    set_3f("u_c_primary", uniforms.palette.primary);
-                    set_3f("u_c_secondary", uniforms.palette.secondary);
-                    set_3f("u_c_tertiary", uniforms.palette.tertiary);
-                    set_3f("u_c_deep", uniforms.palette.deep);
-
-                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                    gl.bind_vertex_array(None);
-                    gl.use_program(None);
-                }
-            });
-
-            painter.add(egui::PaintCallback {
-                rect: shell_rect,
-                callback: Arc::new(cb),
-            });
+    pub fn export_gpu_state(
+        &self,
+        params: &DiffuseUpdateParams,
+        custom_bg_dim: f32,
+    ) -> crate::gpu::scene::DiffuseGpuState {
+        let base_scale = 0.95 + params.fluid_scale.clamp(0.10, 1.50) * 1.85;
+        crate::gpu::scene::DiffuseGpuState {
+            palette: self.current_palette,
+            target_palette: self.effective_target_palette(params),
+            lock_default_palette: params.lock_default_palette,
+            time: self.time_accum,
+            scale: base_scale,
+            bass: self.beat.smooth_bass,
+            rms: self.beat.smooth_rms,
+            bounce: self.beat.bounce_offset,
+            speed_min: params.speed_min,
+            speed_max: params.speed_max,
+            live_beats_enabled: params.live_beats_enabled,
+            live_beats_strength: params.live_beats_strength,
+            fluted: self.last_uniforms.fluted,
+            perf: self.last_uniforms.perf,
+            brightness: self.last_uniforms.brightness,
+            saturation: self.last_uniforms.saturation,
+            warp_strength: self.last_uniforms.warp_strength,
+            vignette: self.last_uniforms.vignette,
+            has_cover: params.has_track && params.track_has_cover,
+            spicy_cover_rgba: self.spicy_cover_rgba.clone(),
+            custom_bg_rgba: self.custom_bg_rgba.clone(),
+            custom_bg_dim: custom_bg_dim.clamp(0.10, 0.92),
         }
     }
 
     pub fn bloom_tex_id(&self) -> Option<TextureId> {
         self.bloom_tex.as_ref().map(|t| t.id())
-    }
-
-    /// Renders SpicyLyrics-authentic counter-rotating blurred album cover art shader when cover art is available,
-    /// falling back gracefully to Diffuse fluid if no cover art is loaded.
-    pub fn paint_spicy_cover_background(&self, painter: &Painter, shell_rect: Rect, rounding: f32) {
-        let Some((w, h, ref bytes_arc, gen)) = self.spicy_cover_rgba else {
-            self.paint_background(painter, shell_rect, rounding, true, false, 0.0);
-            return;
-        };
-        let bytes_arc = Arc::clone(bytes_arc);
-        let time = self.time_accum;
-        let bass = self.smooth_bass;
-        let rms = self.smooth_rms;
-
-        let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
-            let gl: &Arc<glow::Context> = glow_painter.gl();
-            let cache_mutex = GL_SPICY_BG_CACHE.get_or_init(|| Mutex::new(None));
-            let Ok(mut guard) = cache_mutex.lock() else {
-                return;
-            };
-            if guard.is_none() {
-                *guard = Some(unsafe { compile_gl_spicy_bg(gl) });
-            }
-            let Some(Some(ref mut prog)) = *guard else {
-                return;
-            };
-
-            let ppp = info.pixels_per_point;
-            let screen_w = info.screen_size_px[0] as f32;
-            let screen_h = info.screen_size_px[1] as f32;
-            let shell_px = [
-                shell_rect.left() * ppp,
-                shell_rect.top() * ppp,
-                shell_rect.right() * ppp,
-                shell_rect.bottom() * ppp,
-            ];
-            let round_px = rounding * ppp;
-
-            unsafe {
-                use glow::HasContext as _;
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(prog.tex));
-                if prog.uploaded_gen != gen {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        w as i32,
-                        h as i32,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&bytes_arc)),
-                    );
-                    prog.uploaded_gen = gen;
-                }
-
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                gl.use_program(Some(prog.program));
-                gl.bind_vertex_array(Some(prog.vao));
-
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_cover_tex") {
-                    gl.uniform_1_i32(Some(&loc), 0);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_screen_px") {
-                    gl.uniform_2_f32(Some(&loc), screen_w, screen_h);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_shell_px") {
-                    gl.uniform_4_f32(
-                        Some(&loc),
-                        shell_px[0],
-                        shell_px[1],
-                        shell_px[2],
-                        shell_px[3],
-                    );
-                }
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_rounding_px") {
-                    gl.uniform_1_f32(Some(&loc), round_px);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_time") {
-                    gl.uniform_1_f32(Some(&loc), time);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_bass") {
-                    gl.uniform_1_f32(Some(&loc), bass);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog.program, "u_rms") {
-                    gl.uniform_1_f32(Some(&loc), rms);
-                }
-
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                gl.bind_vertex_array(None);
-                gl.use_program(None);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-            }
-        });
-
-        painter.add(egui::PaintCallback {
-            rect: shell_rect,
-            callback: Arc::new(cb),
-        });
     }
 }
 
@@ -1390,5 +887,34 @@ mod tests {
         assert!(pal.average_bg_luminance() >= 0.0 && pal.average_bg_luminance() <= 1.0);
         let n = fbm2(1.4, 2.7);
         assert!((0.0..=1.5).contains(&n));
+    }
+
+    #[test]
+    fn export_gpu_state_clamps_custom_dim() {
+        let eng = DiffuseEngine::new();
+        let params = DiffuseUpdateParams {
+            fluid_enabled: true,
+            fluid_scale: 1.0,
+            speed_min: 0.25,
+            speed_max: 0.9,
+            graphics_mode: DiffuseGraphicsMode::Blur,
+            live_beats_enabled: true,
+            live_beats_strength: 1.0,
+            preserve_after_pause: true,
+            default_palette: DefaultFluidPalette::IndigoSilk,
+            lock_default_palette: false,
+            performance_mode: false,
+            brightness: 1.0,
+            saturation: 1.0,
+            warp_strength: 1.0,
+            vignette: 0.28,
+            is_playing: true,
+            has_track: false,
+            track_has_cover: false,
+            bloom_enabled: true,
+        };
+        let gpu = eng.export_gpu_state(&params, 0.99);
+        assert!((gpu.custom_bg_dim - 0.92).abs() < 1e-5);
+        assert!(!gpu.has_cover);
     }
 }

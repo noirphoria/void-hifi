@@ -4,7 +4,7 @@ set -euo pipefail
 BIN_PATH="${1:-target/release/void_hifi}"
 OUT_DIR="${2:-release_bundle/VOID.app}"
 APP_VERSION="${3:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)}"
-APP_VERSION="${APP_VERSION:-1.2.5}"
+APP_VERSION="${APP_VERSION:-1.3.0}"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/Contents/MacOS" "$OUT_DIR/Contents/Resources"

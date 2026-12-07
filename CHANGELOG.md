@@ -2,7 +2,30 @@
 
 All notable changes to **VOID** are documented in this file.
 
-## [v1.2.5] — 2026-12-02
+## [v1.3.0] - 2026-12-07
+
+### Added
+- **Native `wgpu` GPU Compositor & Layer-Split Architecture (DX12 / Vulkan / Metal)**:
+  - Migrated the entire rendering backend from OpenGL/eframe to native `winit 0.30` + `wgpu 24` (`DX12` on Windows, `Vulkan` on Linux/Windows, `Metal` on macOS) with `mimalloc` global allocator and a dedicated `void-fft-worker` background thread.
+  - **Layer Split**: caches the `egui` UI layer in an offscreen GPU target and only re-runs CPU UI layout when dirty (`~1 Hz` clock sync during calm playback), while the GPU independently animates Diffuse shaders, 4-style FFT visualizers, dynamic cover borders, playhead glide, and 3D starfield at 40 FPS (or monitor refresh rate in Karaoke / active transitions).
+  - **GPU Motion Blur (`UI_BLIT_WGSL`)**: directional post-process motion blur on stage transitions, scrolling, and karaoke movement.
+  - **Thumbnail Atlas (`thumb_atlas.rs`) & Redesigned UI Modules**: packed GPU cover-art atlas and refreshed Settings, Statistics, Songs List, Queue Drawer (improved default opacity for readability), and Karaoke Details views.
+  - **Windows DLL Search-Order Hardening**: locks `dxgi.dll`, `d3d12.dll`, and `vulkan-1.dll` loading to `System32` so third-party proxy DLLs (e.g. OptiScaler sitting next to the executable) cannot hijack `wgpu` initialization.
+
+### Fixed & Improved
+- **Live Beats Fixed Across Every Mode**:
+  - Restored `SpectrumAnalyzer::update` lifecycle so the background FFT worker activates immediately on playback and sleeps cleanly on pause/mute/Ultra Perf.
+  - Fixed `GpuCompositor::sync_scene_from_app` overwriting live GPU beat physics and diffuse time on every UI frame; GPU dynamics now run continuously with proper `effective_target_palette` syncing.
+  - Added shared onset-transient `BeatReactiveState` (slow bass floor + kick transient punch + underdamped spring) wired into **Diffuse Blur**, **Diffuse Soft**, **Fluted Glass** (dynamic rib refraction & sheen), **Library Ambient Glow**, **Custom Wallpaper**, **Cover Border**, and **Cover Art Bounce** (Karaoke, Now Playing, Mini Player).
+- **Smooth Velvety Diffuse Fluid Shader**:
+  - Replaced low-precision hash math in `DIFFUSE_FLUID_WGSL` with `f32`-precision-safe IQ hashing and explicit vector interpolation, eliminating polygonal/cell-boundary artifacts across DX12/Vulkan/Metal.
+  - Renamed legacy soft mode cleanly to **Soft / Мягкий** and restored crisp contrast and smooth velvet folds.
+- **High-FPS Karaoke & Sharp Focus**:
+  - Unlocked Karaoke playback to run at native monitor refresh rate (`VSync FIFO`) instead of aggressive FPS capping, keeping lyric sweeps and depth-of-field blur fluid while retaining near-zero CPU when minimized/occluded.
+
+---
+
+## [v1.2.5] - 2026-12-02
 
 ### Added
 - **Overhauled SpicyLyrics Karaoke (`OpenGL 3.3` GPU Pipeline)**:

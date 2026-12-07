@@ -2,7 +2,8 @@ use crate::audio::eq::{EqPreset, EQ_BANDS};
 use crate::audio::spatial::OutputAcousticMode;
 use crate::i18n::{FontChoice, Language};
 use crate::models::{
-    LibraryViewMode, Playlist, RepeatMode, SidebarTabEntry, SidebarTabId, SortField, Track,
+    LibraryViewMode, Playlist, RepeatMode, SidebarTabEntry, SidebarTabId, SmartPlaylistEntry,
+    SmartPlaylistKind, SortField, Track,
 };
 use crate::streaming::providers::{QobuzConfig, TidalConfig, YandexMusicConfig};
 use crate::streaming::spotify::SpotifyConfig;
@@ -13,6 +14,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+static DISK_WRITES_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn disable_disk_writes() {
+    DISK_WRITES_DISABLED.store(true, Ordering::Release);
+}
+
+pub fn disk_writes_disabled() -> bool {
+    DISK_WRITES_DISABLED.load(Ordering::Acquire)
+}
 
 /// User-resizable & movable compartment layout persisted across restarts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,13 +61,241 @@ impl LayoutConfig {
     pub fn sanitize(&mut self) {
         self.sidebar_width = self.sidebar_width.clamp(148.0, 420.0);
         self.top_bar_height = self.top_bar_height.clamp(38.0, 76.0);
-        self.bottom_deck_height = self.bottom_deck_height.clamp(74.0, 184.0);
+        self.bottom_deck_height = self.bottom_deck_height.clamp(68.0, 184.0);
         self.artists_split_ratio = self.artists_split_ratio.clamp(0.22, 0.78);
         self.karaoke_split_ratio = self.karaoke_split_ratio.clamp(0.26, 0.62);
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualPreset {
+    MaxPerformance,
+    Balanced,
+    VividShowcase,
+    CalmVelvet,
+    CrystalGlass,
+    Custom,
+}
+
+impl VisualPreset {
+    pub const ALL: [VisualPreset; 6] = [
+        VisualPreset::MaxPerformance,
+        VisualPreset::Balanced,
+        VisualPreset::VividShowcase,
+        VisualPreset::CalmVelvet,
+        VisualPreset::CrystalGlass,
+        VisualPreset::Custom,
+    ];
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            VisualPreset::MaxPerformance => "Макс. скорость",
+            VisualPreset::Balanced => "Баланс",
+            VisualPreset::VividShowcase => "Красиво ярко",
+            VisualPreset::CalmVelvet => "Красиво спокойно",
+            VisualPreset::CrystalGlass => "Чистое стекло",
+            VisualPreset::Custom => "Свой",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            VisualPreset::MaxPerformance => "Max Performance",
+            VisualPreset::Balanced => "Balanced",
+            VisualPreset::VividShowcase => "Vivid Showcase",
+            VisualPreset::CalmVelvet => "Calm Velvet",
+            VisualPreset::CrystalGlass => "Crystal Glass",
+            VisualPreset::Custom => "Custom",
+        }
+    }
+
+    pub fn desc_ru(self) -> &'static str {
+        match self {
+            VisualPreset::MaxPerformance => {
+                "Минимум CPU/GPU: отключает шейдеры, свечение, звёзды и лишние эффекты"
+            }
+            VisualPreset::Balanced => {
+                "Плавный Diffuse от обложки, аккуратное свечение и живая волна без лишней нагрузки"
+            }
+            VisualPreset::VividShowcase => {
+                "Сочные волны Diffuse, звёзды, Bloom, Motion Blur и динамическая рамка обложки"
+            }
+            VisualPreset::CalmVelvet => {
+                "Приглушённый бархатный Diffuse, медленное течение, мягкий свет и минимум отвлечений"
+            }
+            VisualPreset::CrystalGlass => {
+                "Прозрачные стеклянные панели поверх живого Diffuse с чётким контуром"
+            }
+            VisualPreset::Custom => {
+                "Ваши личные настройки (сохраняются автоматически при любом изменении)"
+            }
+        }
+    }
+
+    pub fn desc_en(self) -> &'static str {
+        match self {
+            VisualPreset::MaxPerformance => {
+                "Minimum CPU/GPU: disables shaders, bloom, starfield, and heavy effects"
+            }
+            VisualPreset::Balanced => {
+                "Smooth cover-synced Diffuse, gentle bloom, and live waveform with low overhead"
+            }
+            VisualPreset::VividShowcase => {
+                "Rich liquid Diffuse, starfield, bloom, motion blur, and reactive cover rim"
+            }
+            VisualPreset::CalmVelvet => {
+                "Soft muted velvet Diffuse, slow drift, subtle glow, and relaxed atmosphere"
+            }
+            VisualPreset::CrystalGlass => {
+                "Frosted transparent glass panels over live Diffuse with crisp outlines"
+            }
+            VisualPreset::Custom => "Your personal settings (auto-saved on every tweak)",
+        }
+    }
+
+    pub fn apply(self, p: &mut UiPreferences) {
+        match self {
+            VisualPreset::MaxPerformance => {
+                p.ultra_performance_mode = true;
+                p.performance_mode = true;
+                p.adaptive_fps = true;
+                p.dynamic_cover_theme = false;
+                p.audio_reactive_bg = false;
+                p.enable_bloom = false;
+                p.enable_starfield = false;
+                p.enable_motion_blur = false;
+                p.enable_live_visualizer = false;
+                p.enable_dynamic_cover_border = false;
+                p.panel_opacity = 0.92;
+            }
+            VisualPreset::Balanced => {
+                p.ultra_performance_mode = false;
+                p.performance_mode = false;
+                p.adaptive_fps = true;
+                p.dynamic_cover_theme = true;
+                p.audio_reactive_bg = true;
+                p.audio_react_strength = 0.65;
+                p.enable_bloom = true;
+                p.bloom_strength = 0.48;
+                p.enable_starfield = false;
+                p.enable_motion_blur = false;
+                p.enable_live_visualizer = true;
+                p.visualizer_height = 0.70;
+                p.enable_dynamic_cover_border = false;
+                p.fluid_scale = 0.75;
+                p.fluid_speed_min = 0.20;
+                p.fluid_speed_max = 0.75;
+                p.diffuse_brightness = 1.0;
+                p.diffuse_saturation = 1.05;
+                p.diffuse_warp = 1.0;
+                p.diffuse_vignette = 0.28;
+                p.panel_opacity = 0.72;
+            }
+            VisualPreset::VividShowcase => {
+                p.ultra_performance_mode = false;
+                p.performance_mode = false;
+                p.adaptive_fps = true;
+                p.dynamic_cover_theme = true;
+                p.audio_reactive_bg = true;
+                p.audio_react_strength = 0.95;
+                p.enable_bloom = true;
+                p.bloom_strength = 0.75;
+                p.enable_starfield = true;
+                p.starfield_intensity = 0.45;
+                p.enable_motion_blur = true;
+                p.motion_blur_amount = 0.45;
+                p.enable_live_visualizer = true;
+                p.visualizer_height = 0.92;
+                p.enable_dynamic_cover_border = true;
+                p.fluid_scale = 0.85;
+                p.fluid_speed_min = 0.35;
+                p.fluid_speed_max = 1.25;
+                p.diffuse_brightness = 1.12;
+                p.diffuse_saturation = 1.32;
+                p.diffuse_warp = 1.30;
+                p.diffuse_vignette = 0.22;
+                p.panel_opacity = 0.56;
+            }
+            VisualPreset::CalmVelvet => {
+                p.ultra_performance_mode = false;
+                p.performance_mode = false;
+                p.adaptive_fps = true;
+                p.dynamic_cover_theme = true;
+                p.audio_reactive_bg = true;
+                p.audio_react_strength = 0.32;
+                p.enable_bloom = true;
+                p.bloom_strength = 0.35;
+                p.enable_starfield = false;
+                p.enable_motion_blur = false;
+                p.enable_live_visualizer = true;
+                p.visualizer_height = 0.55;
+                p.enable_dynamic_cover_border = false;
+                p.fluid_scale = 0.68;
+                p.fluid_speed_min = 0.10;
+                p.fluid_speed_max = 0.36;
+                p.diffuse_brightness = 0.88;
+                p.diffuse_saturation = 0.88;
+                p.diffuse_warp = 0.75;
+                p.diffuse_vignette = 0.42;
+                p.panel_opacity = 0.65;
+            }
+            VisualPreset::CrystalGlass => {
+                p.ultra_performance_mode = false;
+                p.performance_mode = false;
+                p.adaptive_fps = true;
+                p.dynamic_cover_theme = true;
+                p.audio_reactive_bg = true;
+                p.audio_react_strength = 0.55;
+                p.enable_bloom = true;
+                p.bloom_strength = 0.50;
+                p.enable_starfield = false;
+                p.enable_motion_blur = false;
+                p.enable_live_visualizer = true;
+                p.visualizer_height = 0.72;
+                p.enable_dynamic_cover_border = true;
+                p.fluid_scale = 0.80;
+                p.fluid_speed_min = 0.18;
+                p.fluid_speed_max = 0.65;
+                p.diffuse_brightness = 0.95;
+                p.diffuse_saturation = 1.15;
+                p.diffuse_warp = 1.05;
+                p.diffuse_vignette = 0.32;
+                p.panel_opacity = 0.12;
+            }
+            VisualPreset::Custom => {}
+        }
+    }
+
+    pub fn detect(p: &UiPreferences) -> Option<VisualPreset> {
+        if p.ultra_performance_mode {
+            return Some(VisualPreset::MaxPerformance);
+        }
+        if !p.dynamic_cover_theme || p.performance_mode {
+            return None;
+        }
+        for preset in [
+            VisualPreset::CrystalGlass,
+            VisualPreset::CalmVelvet,
+            VisualPreset::VividShowcase,
+            VisualPreset::Balanced,
+        ] {
+            let mut ref_p = p.clone();
+            preset.apply(&mut ref_p);
+            let same = p.enable_starfield == ref_p.enable_starfield
+                && p.enable_motion_blur == ref_p.enable_motion_blur
+                && p.enable_dynamic_cover_border == ref_p.enable_dynamic_cover_border
+                && (p.panel_opacity - ref_p.panel_opacity).abs() < 0.03
+                && (p.fluid_speed_max - ref_p.fluid_speed_max).abs() < 0.04
+                && (p.diffuse_saturation - ref_p.diffuse_saturation).abs() < 0.04;
+            if same {
+                return Some(preset);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPreferences {
     // Track list columns & thumbnails (neutral/off on first launch!)
@@ -121,6 +363,14 @@ pub struct UiPreferences {
     pub adaptive_fps: bool,
     pub legibility_scrim: bool,
     pub legibility_strength: f32,
+    #[serde(default = "default_one")]
+    pub diffuse_brightness: f32,
+    #[serde(default = "default_one")]
+    pub diffuse_saturation: f32,
+    #[serde(default = "default_one")]
+    pub diffuse_warp: f32,
+    #[serde(default = "default_diffuse_vignette")]
+    pub diffuse_vignette: f32,
 }
 
 impl Default for UiPreferences {
@@ -189,6 +439,10 @@ impl Default for UiPreferences {
             adaptive_fps: true,
             legibility_scrim: false,
             legibility_strength: 0.70,
+            diffuse_brightness: 1.0,
+            diffuse_saturation: 1.0,
+            diffuse_warp: 1.0,
+            diffuse_vignette: 0.28,
         }
     }
 }
@@ -237,6 +491,12 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     pub skipped_update_tag: Option<String>,
     pub sidebar_tabs: Vec<SidebarTabEntry>,
+    #[serde(default = "default_smart_playlists")]
+    pub smart_playlists: Vec<SmartPlaylistEntry>,
+    #[serde(default)]
+    pub sidebar_library_collapsed: bool,
+    #[serde(default)]
+    pub sidebar_smart_collapsed: bool,
     pub ytmusic_auth: YtMusicAuthMode,
     pub stream_view_mode: LibraryViewMode,
     pub stream_show_covers: bool,
@@ -252,7 +512,15 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
+    pub show_taskbar_widget: bool,
+    #[serde(default)]
+    pub taskbar_widget_x: Option<i32>,
+    #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
+    #[serde(default)]
+    pub custom_visual_preset: Option<UiPreferences>,
+    #[serde(default)]
+    pub active_visual_preset_is_custom: bool,
 
     /// Kept separate on disk (`library_cache.json`) so `settings.json` saves instantaneously!
     #[serde(skip)]
@@ -300,6 +568,9 @@ impl Default for AppConfig {
                     visible: id.default_visible(),
                 })
                 .collect(),
+            smart_playlists: default_smart_playlists(),
+            sidebar_library_collapsed: false,
+            sidebar_smart_collapsed: false,
             ytmusic_auth: YtMusicAuthMode::Guest,
             stream_view_mode: LibraryViewMode::List,
             stream_show_covers: true,
@@ -312,10 +583,24 @@ impl Default for AppConfig {
             error_report_webhook_url: String::new(),
             resume_last_session: true,
             minimize_to_tray: true,
+            show_taskbar_widget: true,
+            taskbar_widget_x: None,
             global_hotkeys_enabled: true,
+            custom_visual_preset: None,
+            active_visual_preset_is_custom: false,
             cached_tracks: Vec::new(),
         }
     }
+}
+
+fn default_smart_playlists() -> Vec<SmartPlaylistEntry> {
+    SmartPlaylistKind::ALL
+        .iter()
+        .map(|&kind| SmartPlaylistEntry {
+            kind,
+            visible: true,
+        })
+        .collect()
 }
 
 impl AppConfig {
@@ -373,6 +658,10 @@ impl AppConfig {
         cfg.ui_scale = cfg.ui_scale.clamp(0.75, 1.35);
         cfg.layout.sanitize();
         cfg.ui_prefs.panel_opacity = cfg.ui_prefs.panel_opacity.clamp(0.0, 1.0);
+        cfg.ui_prefs.diffuse_brightness = cfg.ui_prefs.diffuse_brightness.clamp(0.35, 1.55);
+        cfg.ui_prefs.diffuse_saturation = cfg.ui_prefs.diffuse_saturation.clamp(0.0, 1.75);
+        cfg.ui_prefs.diffuse_warp = cfg.ui_prefs.diffuse_warp.clamp(0.25, 1.90);
+        cfg.ui_prefs.diffuse_vignette = cfg.ui_prefs.diffuse_vignette.clamp(0.0, 0.85);
         cfg.ui_prefs.deck_cover_size = cfg.ui_prefs.deck_cover_size.clamp(28.0, 116.0);
         cfg.ui_prefs.visualizer_sensitivity = cfg.ui_prefs.visualizer_sensitivity.clamp(0.25, 2.80);
         cfg.eq_preamp_db = cfg.eq_preamp_db.clamp(-12.0, 6.0);
@@ -394,6 +683,7 @@ impl AppConfig {
         }
 
         cfg.sanitize_sidebar_tabs();
+        cfg.sanitize_smart_playlists();
         cfg
     }
 
@@ -402,10 +692,22 @@ impl AppConfig {
         self.sidebar_tabs.retain(|e| seen.insert(e.id));
         for &id in &SidebarTabId::ALL {
             if !seen.contains(&id) {
-                self.sidebar_tabs.push(SidebarTabEntry {
+                let entry = SidebarTabEntry {
                     id,
                     visible: id.default_visible(),
-                });
+                };
+                if id == SidebarTabId::Albums {
+                    let pos = self
+                        .sidebar_tabs
+                        .iter()
+                        .position(|e| e.id == SidebarTabId::AllTracks)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    self.sidebar_tabs.insert(pos, entry);
+                } else {
+                    self.sidebar_tabs.push(entry);
+                }
+                seen.insert(id);
             }
         }
         if !self.sidebar_tabs.iter().any(|e| e.visible) {
@@ -505,11 +807,130 @@ impl AppConfig {
         self.save();
     }
 
-    /// Instantaneous (~0.1ms) synchronous atomic save of lightweight user settings & layout!
-    /// Guaranteed to persist across restarts even on immediate window close.
+    pub fn sanitize_smart_playlists(&mut self) {
+        let mut seen = HashSet::new();
+        self.smart_playlists.retain(|e| seen.insert(e.kind));
+        for &kind in &SmartPlaylistKind::ALL {
+            if !seen.contains(&kind) {
+                self.smart_playlists.push(SmartPlaylistEntry {
+                    kind,
+                    visible: true,
+                });
+                seen.insert(kind);
+            }
+        }
+    }
+
+    pub fn set_smart_playlist_visible(&mut self, kind: SmartPlaylistKind, visible: bool) -> bool {
+        if let Some(entry) = self.smart_playlists.iter_mut().find(|e| e.kind == kind) {
+            if entry.visible != visible {
+                entry.visible = visible;
+                self.save();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn reorder_smart_playlist(&mut self, from_kind: SmartPlaylistKind, to_kind: SmartPlaylistKind) -> bool {
+        if from_kind == to_kind {
+            return false;
+        }
+        let Some(from_idx) = self.smart_playlists.iter().position(|e| e.kind == from_kind) else {
+            return false;
+        };
+        let Some(to_idx) = self.smart_playlists.iter().position(|e| e.kind == to_kind) else {
+            return false;
+        };
+        let item = self.smart_playlists.remove(from_idx);
+        self.smart_playlists.insert(to_idx, item);
+        self.save();
+        true
+    }
+
+    pub fn reset_smart_playlists(&mut self) {
+        self.smart_playlists = default_smart_playlists();
+        self.save();
+    }
+
+    /// Writes settings synchronously (blocking) to disk immediately.
+    /// Used on clean exit so recent edits are always persisted before termination.
+    pub fn save_sync(&self) {
+        if disk_writes_disabled() {
+            return;
+        }
+        Self::write_config_to_disk(self);
+    }
+
+    /// Schedules a debounced asynchronous settings write (~450ms coalesce) on a background thread
+    /// so UI sliders, dragging, and favorites toggles never stall the main render thread.
     pub fn save(&self) {
+        if disk_writes_disabled() {
+            return;
+        }
+        struct PendingConfigSave {
+            latest: Mutex<Option<AppConfig>>,
+            cv: Condvar,
+        }
+        static SAVER: OnceLock<std::sync::Arc<PendingConfigSave>> = OnceLock::new();
+        let shared = SAVER.get_or_init(|| {
+            let state = std::sync::Arc::new(PendingConfigSave {
+                latest: Mutex::new(None),
+                cv: Condvar::new(),
+            });
+            let worker_state = std::sync::Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("void-config-saver".to_string())
+                .spawn(move || {
+                    loop {
+                        let mut guard = match worker_state.latest.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.is_none() {
+                            guard = match worker_state.cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        // Coalesce rapid updates (e.g. live slider drags) for 450ms
+                        loop {
+                            let (next_guard, res) = match worker_state
+                                .cv
+                                .wait_timeout(guard, Duration::from_millis(450))
+                            {
+                                Ok(pair) => pair,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            guard = next_guard;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                        let snap = guard.take();
+                        drop(guard);
+                        if let Some(cfg) = snap {
+                            AppConfig::write_config_to_disk(&cfg);
+                        }
+                    }
+                });
+            state
+        });
+
+        let mut guard = match shared.latest.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(self.clone());
+        shared.cv.notify_one();
+    }
+
+    fn write_config_to_disk(cfg: &AppConfig) {
+        if disk_writes_disabled() {
+            return;
+        }
         let path = Self::settings_path();
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
+        if let Ok(json) = serde_json::to_vec_pretty(cfg) {
             if path.exists() {
                 let _ = fs::copy(&path, path.with_extension("json.bak"));
             }
@@ -526,8 +947,11 @@ impl AppConfig {
     }
 
     /// Saves large track metadata cache asynchronously in the background when library changes.
-    pub fn save_library_cache(&self) {
-        let tracks_snap = self.cached_tracks.clone();
+    pub fn save_library_cache_tracks(tracks: &[Track]) {
+        if disk_writes_disabled() {
+            return;
+        }
+        let tracks_snap = tracks.to_vec();
         std::thread::spawn(move || {
             let path = Self::library_cache_path();
             if let Ok(json) = serde_json::to_vec(&tracks_snap) {
@@ -686,6 +1110,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_diffuse_vignette() -> f32 {
+    0.28
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SessionState {
@@ -710,9 +1142,29 @@ impl SessionState {
         Self::default()
     }
 
+    pub fn save_sync(&self) {
+        if disk_writes_disabled() {
+            return;
+        }
+        Self::write_session_to_disk(self);
+    }
+
     pub fn save(&self) {
+        if disk_writes_disabled() {
+            return;
+        }
+        let snap = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("void-session-saver".to_string())
+            .spawn(move || Self::write_session_to_disk(&snap));
+    }
+
+    fn write_session_to_disk(st: &SessionState) {
+        if disk_writes_disabled() {
+            return;
+        }
         let path = Self::session_path();
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
+        if let Ok(json) = serde_json::to_vec_pretty(st) {
             let tmp = path.with_extension("json.tmp");
             if fs::write(&tmp, &json).is_ok() {
                 let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
@@ -743,6 +1195,9 @@ mod tests {
             codec: "Stream".to_string(),
             is_lossless: false,
             has_lrc: false,
+            file_size: 0,
+            file_mtime_secs: 0,
+            search_blob: String::new(),
         }
     }
 
@@ -817,5 +1272,76 @@ mod tests {
             dir.file_name().and_then(|n| n.to_str()),
             Some("VoidHiFiPlayer")
         );
+    }
+
+    #[test]
+    fn visual_presets_apply_and_detect_roundtrip() {
+        for preset in VisualPreset::ALL {
+            if preset == VisualPreset::Custom {
+                continue;
+            }
+            let mut prefs = UiPreferences::default();
+            preset.apply(&mut prefs);
+            assert_eq!(VisualPreset::detect(&prefs), Some(preset));
+        }
+    }
+
+    #[test]
+    fn custom_visual_preset_autosave_and_restore_roundtrip() {
+        let mut cfg = AppConfig::default();
+        let mut custom = UiPreferences::default();
+        custom.diffuse_saturation = 1.42;
+        custom.panel_opacity = 0.35;
+        custom.enable_starfield = true;
+        cfg.custom_visual_preset = Some(custom.clone());
+        cfg.ui_prefs = custom.clone();
+        cfg.active_visual_preset_is_custom = true;
+
+        let json = serde_json::to_string(&cfg).expect("serialize custom preset");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize custom preset");
+        assert!(decoded.active_visual_preset_is_custom);
+        assert_eq!(decoded.custom_visual_preset.as_ref(), Some(&custom));
+        assert_eq!(decoded.ui_prefs, custom);
+    }
+
+    #[test]
+    fn smart_playlists_and_sidebar_collapse_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.smart_playlists.len(), SmartPlaylistKind::ALL.len());
+        let first = cfg.smart_playlists[0].kind;
+        let last = cfg.smart_playlists[2].kind;
+        assert!(cfg.reorder_smart_playlist(first, last));
+        assert_eq!(cfg.smart_playlists[2].kind, first);
+        assert!(cfg.set_smart_playlist_visible(last, false));
+        cfg.sidebar_library_collapsed = true;
+        cfg.sidebar_smart_collapsed = true;
+
+        let json = serde_json::to_string(&cfg).expect("serialize smart cfg");
+        let mut decoded: AppConfig = serde_json::from_str(&json).expect("deserialize smart cfg");
+        decoded.sanitize_smart_playlists();
+        assert!(decoded.sidebar_library_collapsed);
+        assert!(decoded.sidebar_smart_collapsed);
+        assert!(!decoded
+            .smart_playlists
+            .iter()
+            .find(|e| e.kind == last)
+            .expect("entry")
+            .visible);
+    }
+
+    #[test]
+    fn diffuse_karaoke_cover_mode_roundtrip_and_legacy_default() {
+        let mut cfg = AppConfig::default();
+        cfg.ui_prefs.graphics_mode = DiffuseGraphicsMode::KaraokeCover;
+        let json = serde_json::to_string(&cfg).expect("serialize config with KaraokeCover");
+        let decoded: AppConfig =
+            serde_json::from_str(&json).expect("deserialize config with KaraokeCover");
+        assert_eq!(
+            decoded.ui_prefs.graphics_mode,
+            DiffuseGraphicsMode::KaraokeCover
+        );
+
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize empty legacy json");
+        assert_eq!(legacy.ui_prefs.graphics_mode, DiffuseGraphicsMode::Blur);
     }
 }

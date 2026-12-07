@@ -1,9 +1,10 @@
-use crate::audio::spectrum::{SpectrumAnalyzer, NUM_BANDS};
+use crate::audio::spectrum::SpectrumAnalyzer;
+#[cfg(test)]
+use crate::audio::spectrum::NUM_BANDS;
 use crate::models::format_time;
-use crate::ui::diffuse::paint_gaussian_bloom;
 use crate::ui::{BloomCtx, TEXT_DIM, TEXT_SECONDARY};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Ui, Vec2,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,8 +47,10 @@ pub struct LiveSeekOutput {
     pub seek_to_secs: Option<f64>,
     pub is_dragging: bool,
     pub drag_preview_secs: Option<f64>,
+    pub gpu_slot: Option<crate::gpu::scene::VisualizerGpuSlot>,
 }
 
+#[cfg(test)]
 #[inline]
 fn sample_spectrum_smooth(spectrum: &SpectrumAnalyzer, u: f32, sensitivity: f32) -> f32 {
     let mirrored = (1.0 - (u * 2.0 - 1.0).abs()).clamp(0.0, 1.0);
@@ -77,7 +80,7 @@ fn sample_spectrum_smooth(spectrum: &SpectrumAnalyzer, u: f32, sensitivity: f32)
 #[allow(clippy::too_many_arguments)]
 pub fn draw_live_frequency_seek_bar(
     ui: &mut Ui,
-    spectrum: &SpectrumAnalyzer,
+    _spectrum: &SpectrumAnalyzer,
     live_pos_secs: f64,
     duration_secs: f64,
     enabled: bool,
@@ -89,7 +92,7 @@ pub fn draw_live_frequency_seek_bar(
     bloom: BloomCtx,
     accent: Color32,
     compact: bool,
-    time_now: f64,
+    _time_now: f64,
     current_drag_secs: Option<f64>,
 ) -> LiveSeekOutput {
     let total_dur = if duration_secs > 0.05 {
@@ -103,6 +106,7 @@ pub fn draw_live_frequency_seek_bar(
     let mut seek_to_secs = None;
     let mut is_dragging = false;
     let mut drag_preview_secs = current_drag_secs;
+    let mut gpu_slot = None;
 
     let bar_h = if compact { 24.0 } else { 30.0 };
     let time_w = if compact { 38.0 } else { 46.0 };
@@ -170,288 +174,52 @@ pub fn draw_live_frequency_seek_bar(
             .map(|s| (s / total_dur).clamp(0.0, 1.0) as f32)
             .unwrap_or(progress);
 
-        let painter = ui.painter_at(rect.expand(16.0));
-        let center_y = rect.center().y;
-        let playhead_x = rect.left() + rect.width() * vis_progress;
         let line_thickness = 1.8 + hover_t * 0.5;
-
         let unplayed_gray = 96.0 + hover_t * 20.0;
-        let unplayed_col = Color32::from_rgb(
-            unplayed_gray as u8,
-            unplayed_gray as u8,
-            (unplayed_gray + 8.0).min(255.0) as u8,
-        );
-
-        if visualizer_enabled && visualizer_height > 0.02 {
-            let max_energy = spectrum.bands.iter().copied().fold(0.0_f32, f32::max);
-            let min_hh = line_thickness * 0.5;
-            let max_extra_h = (bar_h * 0.45 * visualizer_height.clamp(0.05, 1.5) - min_hh).max(0.0);
-            let phase_t = time_now as f32;
-
-            match visualizer_style {
-                VisualizerStyle::SolidWave => {
-                    let n_pts = (rect.width() / 2.4).round().clamp(88.0, 320.0) as usize;
-                    let mut smooth_h = vec![min_hh; n_pts + 1];
-
-                    if max_energy > 0.002 && max_extra_h > 0.2 {
-                        let mut raw_extra = vec![0.0_f32; n_pts + 1];
-                        for (i, slot) in raw_extra.iter_mut().enumerate() {
-                            let u = (i as f32) / (n_pts as f32);
-                            let gated = sample_spectrum_smooth(spectrum, u, visualizer_sensitivity);
-                            let edge_taper = (std::f32::consts::PI * u).sin().powf(0.65);
-                            let wave_travel = 0.78
-                                + 0.14 * (u * 15.0 - phase_t * 4.1).sin()
-                                + 0.08 * (u * 27.0 + phase_t * 2.9).cos();
-                            *slot = gated * edge_taper * wave_travel * max_extra_h;
-                        }
-                        for i in 0..=n_pts {
-                            let g = |off: isize| -> f32 {
-                                raw_extra[(i as isize + off).clamp(0, n_pts as isize) as usize]
-                            };
-                            smooth_h[i] = min_hh
-                                + (g(-2) * 0.09 + g(-1) * 0.24 + g(0) * 0.34 + g(1) * 0.24 + g(2) * 0.09);
-                        }
-                    }
-
-                    if bloom.is_on() && vis_progress > 0.005 {
-                        let played_idx = ((vis_progress * n_pts as f32) as usize).clamp(1, n_pts);
-                        let peak_played = smooth_h[..=played_idx].iter().copied().fold(min_hh, f32::max);
-                        paint_gaussian_bloom(
-                            &painter,
-                            bloom.tex,
-                            Rect::from_min_max(
-                                Pos2::new(rect.left(), center_y - peak_played.max(2.0)),
-                                Pos2::new(playhead_x, center_y + peak_played.max(2.0)),
-                            ),
-                            accent,
-                            bloom.strength * (0.28 + hover_t * 0.15),
-                        );
-                    }
-
-                    let mut mesh = egui::Mesh::default();
-                    mesh.vertices.reserve((n_pts + 1) * 4);
-                    mesh.indices.reserve(n_pts * 18);
-
-                    let unplayed_rgb = [unplayed_gray, unplayed_gray, unplayed_gray + 8.0];
-                    let played_rgb = [accent.r() as f32, accent.g() as f32, accent.b() as f32];
-                    let step_u = 1.0 / (n_pts as f32);
-                    let aa = 0.85_f32;
-
-                    for (i, &hh) in smooth_h.iter().enumerate() {
-                        let u = (i as f32) * step_u;
-                        let x = rect.left() + u * rect.width();
-                        let cov = ((vis_progress - u) / (step_u * 1.4).max(1e-4) + 0.5).clamp(0.0, 1.0);
-                        let c_solid = Color32::from_rgb(
-                            (unplayed_rgb[0] + (played_rgb[0] - unplayed_rgb[0]) * cov) as u8,
-                            (unplayed_rgb[1] + (played_rgb[1] - unplayed_rgb[1]) * cov) as u8,
-                            (unplayed_rgb[2] + (played_rgb[2] - unplayed_rgb[2]) * cov) as u8,
-                        );
-                        let c_aa = Color32::TRANSPARENT;
-
-                        for &(yv, col) in &[
-                            (center_y - hh - aa, c_aa),
-                            (center_y - hh, c_solid),
-                            (center_y + hh, c_solid),
-                            (center_y + hh + aa, c_aa),
-                        ] {
-                            mesh.vertices.push(egui::epaint::Vertex {
-                                pos: Pos2::new(x, yv),
-                                uv: egui::epaint::WHITE_UV,
-                                color: col,
-                            });
-                        }
-
-                        if i > 0 {
-                            let prev_b = ((i - 1) * 4) as u32;
-                            let cur_b = (i * 4) as u32;
-                            for band in 0..3_u32 {
-                                let (a0, a1, b0, b1) = (prev_b + band, prev_b + band + 1, cur_b + band, cur_b + band + 1);
-                                mesh.indices.extend_from_slice(&[a0, b0, a1, a1, b0, b1]);
-                            }
-                        }
-                    }
-                    painter.add(Shape::mesh(mesh));
-                }
-                VisualizerStyle::MirroredBars => {
-                    let pitch = if compact { 4.2_f32 } else { 5.0_f32 };
-                    let n_bars = (rect.width() / pitch).floor().clamp(28.0, 180.0) as usize;
-                    let step_w = rect.width() / (n_bars as f32);
-                    let bar_thick = (step_w * 0.56).clamp(1.6, 3.2);
-
-                    if bloom.is_on() && vis_progress > 0.005 {
-                        paint_gaussian_bloom(
-                            &painter,
-                            bloom.tex,
-                            Rect::from_min_max(
-                                Pos2::new(rect.left(), center_y - max_extra_h * 0.55 - 2.0),
-                                Pos2::new(playhead_x, center_y + max_extra_h * 0.55 + 2.0),
-                            ),
-                            accent,
-                            bloom.strength * 0.24,
-                        );
-                    }
-
-                    for i in 0..n_bars {
-                        let u = (i as f32 + 0.5) / (n_bars as f32);
-                        let x = rect.left() + u * rect.width();
-                        let amp = if max_energy > 0.002 {
-                            let s = sample_spectrum_smooth(spectrum, u, visualizer_sensitivity);
-                            let ripple = 0.86 + 0.14 * (u * 31.0 - phase_t * 5.0).sin();
-                            s * ripple * max_extra_h
-                        } else {
-                            0.0
-                        };
-                        let hh = (min_hh + amp).max(min_hh);
-                        let col = if x <= playhead_x { accent } else { unplayed_col };
-                        let pill = Rect::from_center_size(Pos2::new(x, center_y), Vec2::new(bar_thick, hh * 2.0));
-                        painter.rect_filled(pill, CornerRadius::same(2), col);
-                    }
-                }
-                VisualizerStyle::TwinRibbon => {
-                    let n_pts = (rect.width() / 2.8).round().clamp(72.0, 260.0) as usize;
-                    let mut upper_played = Vec::new();
-                    let mut lower_played = Vec::new();
-                    let mut upper_rest = Vec::new();
-                    let mut lower_rest = Vec::new();
-
-                    for i in 0..=n_pts {
-                        let u = (i as f32) / (n_pts as f32);
-                        let x = rect.left() + u * rect.width();
-                        let env = if max_energy > 0.002 {
-                            let s = sample_spectrum_smooth(spectrum, u, visualizer_sensitivity);
-                            let taper = (std::f32::consts::PI * u).sin().powf(0.6);
-                            s * taper * max_extra_h
-                        } else {
-                            0.0
-                        };
-                        let osc1 = (u * 20.0 - phase_t * 4.8).sin();
-                        let osc2 = (u * 26.0 + phase_t * 3.9).cos();
-                        let p_up = Pos2::new(x, center_y - env * (0.45 + 0.55 * osc1));
-                        let p_lo = Pos2::new(x, center_y + env * (0.45 + 0.55 * osc2));
-
-                        if u <= vis_progress {
-                            upper_played.push(p_up);
-                            lower_played.push(p_lo);
-                        }
-                        if u >= vis_progress - (1.5 / n_pts as f32) {
-                            upper_rest.push(p_up);
-                            lower_rest.push(p_lo);
-                        }
-                    }
-
-                    let sec_unplayed = Color32::from_rgba_unmultiplied(
-                        unplayed_col.r(),
-                        unplayed_col.g(),
-                        unplayed_col.b(),
-                        145,
-                    );
-                    let sec_played = Color32::from_rgba_unmultiplied(
-                        accent.r(),
-                        accent.g(),
-                        accent.b(),
-                        168,
-                    );
-                    if upper_rest.len() >= 2 {
-                        painter.add(Shape::line(lower_rest, Stroke::new(1.3_f32, sec_unplayed)));
-                        painter.add(Shape::line(upper_rest, Stroke::new(1.7_f32, unplayed_col)));
-                    }
-                    if upper_played.len() >= 2 {
-                        if bloom.is_on() {
-                            paint_gaussian_bloom(
-                                &painter,
-                                bloom.tex,
-                                Rect::from_min_max(
-                                    Pos2::new(rect.left(), center_y - max_extra_h * 0.5 - 2.0),
-                                    Pos2::new(playhead_x, center_y + max_extra_h * 0.5 + 2.0),
-                                ),
-                                accent,
-                                bloom.strength * 0.25,
-                            );
-                        }
-                        painter.add(Shape::line(lower_played, Stroke::new(1.4_f32, sec_played)));
-                        painter.add(Shape::line(upper_played, Stroke::new(1.85_f32, accent)));
-                    }
-                }
-                VisualizerStyle::PulseDots => {
-                    let spacing = if compact { 5.5_f32 } else { 6.5_f32 };
-                    let n_dots = (rect.width() / spacing).floor().clamp(24.0, 150.0) as usize;
-                    let step_w = rect.width() / (n_dots as f32);
-
-                    for i in 0..n_dots {
-                        let u = (i as f32 + 0.5) / (n_dots as f32);
-                        let x = rect.left() + u * rect.width();
-                        let col = if x <= playhead_x { accent } else { unplayed_col };
-                        let amp = if max_energy > 0.002 {
-                            sample_spectrum_smooth(spectrum, u, visualizer_sensitivity) * max_extra_h
-                        } else {
-                            0.0
-                        };
-                        let r_dot = (1.15 + (amp / max_extra_h.max(1.0)) * 1.1).clamp(1.1, 2.3);
-                        if amp < 1.1 {
-                            painter.circle_filled(Pos2::new(x, center_y), r_dot, col);
-                        } else {
-                            let wave = ((u * 18.0 - phase_t * 4.2).sin()).abs() * 0.25 + 0.75;
-                            let dy = amp * wave;
-                            painter.circle_filled(Pos2::new(x, center_y - dy), r_dot, col);
-                            painter.circle_filled(
-                                Pos2::new(x, center_y + dy),
-                                r_dot * 0.85,
-                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180),
-                            );
-                            let _ = step_w;
-                        }
-                    }
-                }
-            }
-        } else {
-            // Classic flat timeline when visualizer is disabled
-            painter.line_segment(
-                [Pos2::new(playhead_x, center_y), Pos2::new(rect.right(), center_y)],
-                Stroke::new(line_thickness, unplayed_col),
-            );
-            if vis_progress > 0.001 {
-                if bloom.is_on() {
-                    let played_rect = Rect::from_min_max(
-                        Pos2::new(rect.left(), center_y - 2.0),
-                        Pos2::new(playhead_x, center_y + 2.0),
-                    );
-                    paint_gaussian_bloom(
-                        &painter,
-                        bloom.tex,
-                        played_rect,
-                        accent,
-                        bloom.strength * (0.28 + hover_t * 0.15),
-                    );
-                }
-                painter.line_segment(
-                    [Pos2::new(rect.left(), center_y), Pos2::new(playhead_x, center_y)],
-                    Stroke::new(line_thickness, accent),
-                );
-            }
-        }
-
-        // Optional Micro-Dot Playhead (can be hidden in Settings for a pure continuous wave!)
-        if enabled && show_seek_dot {
-            let dot_r = 2.0 + hover_t * 1.15;
-            if bloom.is_on() {
-                paint_gaussian_bloom(
-                    &painter,
-                    bloom.tex,
-                    Rect::from_center_size(Pos2::new(playhead_x, center_y), Vec2::splat(dot_r * 3.0)),
-                    accent,
-                    bloom.strength * (0.45 + hover_t * 0.35),
-                );
-            }
-            painter.circle_filled(Pos2::new(playhead_x, center_y), dot_r, Color32::WHITE);
-        }
+        let style_id = match visualizer_style {
+            VisualizerStyle::SolidWave => 0,
+            VisualizerStyle::MirroredBars => 1,
+            VisualizerStyle::TwinRibbon => 2,
+            VisualizerStyle::PulseDots => 3,
+        };
+        gpu_slot = Some(crate::gpu::scene::VisualizerGpuSlot {
+            bar_rect: rect,
+            clip_rect: ui.clip_rect().intersect(rect.expand(16.0)),
+            style_id,
+            visualizer_enabled,
+            seek_enabled: enabled,
+            height: visualizer_height,
+            sensitivity: visualizer_sensitivity,
+            progress: vis_progress,
+            accent_rgba: [
+                accent.r() as f32 / 255.0,
+                accent.g() as f32 / 255.0,
+                accent.b() as f32 / 255.0,
+                accent.a() as f32 / 255.0,
+            ],
+            unplayed_rgb: [
+                unplayed_gray / 255.0,
+                unplayed_gray / 255.0,
+                (unplayed_gray + 8.0).min(255.0) / 255.0,
+            ],
+            line_thickness,
+            hover_t,
+            show_seek_dot,
+            compact,
+            bloom_strength: if bloom.is_on() { bloom.strength } else { 0.0 },
+            is_dragging,
+            duration_secs: total_dur,
+            drag_preview_secs,
+        });
 
         if enabled && resp.hovered() {
             if let Some(h_frac) = pointer_frac {
                 let hover_secs = (h_frac as f64) * total_dur;
-                let tip_x = (rect.left() + h_frac * rect.width())
-                    .clamp(rect.left() + 22.0, rect.right() - 22.0);
+                let tip_lo = rect.left() + 22.0;
+                let tip_hi = (rect.right() - 22.0).max(tip_lo);
+                let tip_x = (rect.left() + h_frac * rect.width()).clamp(tip_lo, tip_hi);
                 let pill = Rect::from_center_size(
-                    Pos2::new(tip_x, rect.top() - 6.0),
+                    Pos2::new(tip_x, rect.top() - 10.0),
                     Vec2::new(42.0, 15.0),
                 );
                 ui.painter()
@@ -487,5 +255,18 @@ pub fn draw_live_frequency_seek_bar(
         seek_to_secs,
         is_dragging,
         drag_preview_secs,
+        gpu_slot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_spectrum_sampling_is_bounded() {
+        let spec = SpectrumAnalyzer::new(crate::audio::spectrum::SpectrumTap::new());
+        let v = sample_spectrum_smooth(&spec, 0.5, 1.5);
+        assert!((0.0..=1.25).contains(&v));
     }
 }

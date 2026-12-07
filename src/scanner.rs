@@ -35,11 +35,21 @@ pub enum ScanEvent {
     Finished(Vec<Track>),
 }
 
-pub fn spawn_library_scan(folders: Vec<PathBuf>) -> mpsc::Receiver<ScanEvent> {
+pub fn spawn_library_scan(
+    folders: Vec<PathBuf>,
+    cached_tracks: Vec<Track>,
+) -> mpsc::Receiver<ScanEvent> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("void-hifi-scanner".to_string())
         .spawn(move || {
+            let mut cache_map: std::collections::HashMap<String, Track> =
+                std::collections::HashMap::with_capacity(cached_tracks.len());
+            for t in cached_tracks {
+                if t.file_size > 0 {
+                    cache_map.insert(t.path.to_string_lossy().to_lowercase(), t);
+                }
+            }
             let mut tracks = Vec::new();
             let mut seen = std::collections::HashSet::new();
 
@@ -60,11 +70,29 @@ pub fn spawn_library_scan(folders: Vec<PathBuf>) -> mpsc::Receiver<ScanEvent> {
                         continue;
                     }
                     let canonical_key = path.to_string_lossy().to_lowercase();
-                    if !seen.insert(canonical_key) {
+                    if !seen.insert(canonical_key.clone()) {
                         continue;
                     }
 
-                    if let Some(track) = inspect_audio_file(path) {
+                    let track_opt = if let Some(cached) = cache_map.get(&canonical_key) {
+                        let (cur_size, cur_mtime) = read_file_sig(path);
+                        if cur_size > 0
+                            && cur_size == cached.file_size
+                            && cur_mtime == cached.file_mtime_secs
+                        {
+                            let mut reused = cached.clone();
+                            if !reused.has_lrc && has_sidecar_lrc(path) {
+                                reused.has_lrc = true;
+                            }
+                            Some(reused)
+                        } else {
+                            inspect_audio_file(path)
+                        }
+                    } else {
+                        inspect_audio_file(path)
+                    };
+
+                    if let Some(track) = track_opt {
                         let scanned = tracks.len() + 1;
                         if scanned % 10 == 1 {
                             let _ = tx.send(ScanEvent::Progress { scanned });
@@ -78,6 +106,20 @@ pub fn spawn_library_scan(folders: Vec<PathBuf>) -> mpsc::Receiver<ScanEvent> {
         })
         .expect("Failed to spawn scanner thread");
     rx
+}
+
+fn read_file_sig(path: &Path) -> (u64, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (size, mtime)
 }
 
 pub fn inspect_single_file(path: &Path) -> Option<Track> {
@@ -231,7 +273,9 @@ fn inspect_audio_file(path: &Path) -> Option<Track> {
         || has_sidecar_lrc(path)
         || has_cached_spicy_lyrics(&title, &artist, duration_secs, &data_dir);
 
-    Some(Track {
+    let (file_size, file_mtime_secs) = read_file_sig(path);
+
+    let mut tr = Track {
         path: path.to_path_buf(),
         title,
         artist,
@@ -246,7 +290,12 @@ fn inspect_audio_file(path: &Path) -> Option<Track> {
         codec,
         is_lossless,
         has_lrc,
-    })
+        file_size,
+        file_mtime_secs,
+        search_blob: String::new(),
+    };
+    tr.ensure_search_blob();
+    Some(tr)
 }
 
 fn parse_artist_title_from_stem(stem: &str) -> (String, String) {
@@ -419,7 +468,7 @@ pub fn load_track_artwork_rgba_sized(track: &Track, max_dim: u32) -> Option<(usi
 }
 
 pub fn load_track_artwork_rgba(track: &Track) -> Option<(usize, usize, Vec<u8>)> {
-    load_track_artwork_rgba_sized(track, 512)
+    load_track_artwork_rgba_sized(track, 400)
 }
 
 pub fn write_track_tags_and_cover(
@@ -474,7 +523,7 @@ mod tests {
         if !sample_dir.exists() {
             return;
         }
-        let rx = spawn_library_scan(vec![sample_dir]);
+        let rx = spawn_library_scan(vec![sample_dir], Vec::new());
         let mut finished = Vec::new();
         while let Ok(ev) = rx.recv() {
             if let ScanEvent::Finished(tracks) = ev {
@@ -519,5 +568,35 @@ mod tests {
         assert_eq!(inspected.album, "Edited Album");
         assert_eq!(inspected.genre, "Electronic");
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn incremental_scan_reuses_unchanged_cached_track() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("sample_library")
+            .join("01_pulsar_horizon.flac");
+        if !sample.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("void_inc_scan_test");
+        let _ = fs::create_dir_all(&dir);
+        let copy_path = dir.join("track.flac");
+        let _ = fs::copy(&sample, &copy_path);
+
+        let mut cached = inspect_single_file(&copy_path).expect("inspect copy");
+        assert!(cached.file_size > 0);
+        cached.title = "SentinelCachedTitle".to_string();
+
+        let rx = spawn_library_scan(vec![dir.clone()], vec![cached]);
+        let mut finished = Vec::new();
+        while let Ok(ev) = rx.recv() {
+            if let ScanEvent::Finished(tracks) = ev {
+                finished = tracks;
+                break;
+            }
+        }
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].title, "SentinelCachedTitle");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

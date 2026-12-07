@@ -1,83 +1,245 @@
 #![allow(dead_code)]
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub const NUM_BANDS: usize = 64;
 pub const FFT_SIZE: usize = 2048;
+const TAP_RING_CAP: usize = 16_384; // Power of 2, ample slack over FFT_SIZE
 
 pub struct SpectrumTap {
-    samples: Mutex<VecDeque<f32>>,
+    ring: Box<[AtomicU32]>,
+    write_pos: AtomicUsize,
+    valid_len: AtomicUsize,
+    clear_gen: AtomicU64,
 }
 
 impl SpectrumTap {
     pub fn new() -> Arc<Self> {
+        let mut vec = Vec::with_capacity(TAP_RING_CAP);
+        for _ in 0..TAP_RING_CAP {
+            vec.push(AtomicU32::new(0));
+        }
         Arc::new(Self {
-            samples: Mutex::new(VecDeque::with_capacity(FFT_SIZE * 2)),
+            ring: vec.into_boxed_slice(),
+            write_pos: AtomicUsize::new(0),
+            valid_len: AtomicUsize::new(0),
+            clear_gen: AtomicU64::new(0),
         })
     }
 
-    /// Non-blocking push from real-time audio callback.
+    /// Wait-free lockless push from the real-time audio callback.
     pub fn push_mono_slice(&self, mono: &[f32]) {
-        if let Ok(mut buf) = self.samples.try_lock() {
-            for &s in mono {
-                if buf.len() >= FFT_SIZE * 2 {
-                    buf.pop_front();
-                }
-                buf.push_back(s);
-            }
+        if mono.is_empty() {
+            return;
         }
+        let mask = TAP_RING_CAP - 1;
+        let mut wp = self.write_pos.load(Ordering::Relaxed);
+        for &s in mono {
+            self.ring[wp & mask].store(s.to_bits(), Ordering::Relaxed);
+            wp = wp.wrapping_add(1);
+        }
+        self.write_pos.store(wp, Ordering::Release);
+        let prev_valid = self.valid_len.load(Ordering::Relaxed);
+        let next_valid = (prev_valid.saturating_add(mono.len())).min(TAP_RING_CAP);
+        self.valid_len.store(next_valid, Ordering::Release);
     }
 
     pub fn clear(&self) {
-        if let Ok(mut buf) = self.samples.try_lock() {
-            buf.clear();
-        }
+        self.clear_gen.fetch_add(1, Ordering::AcqRel);
+        self.valid_len.store(0, Ordering::Release);
     }
 
     pub fn snapshot(&self, out: &mut [f32; FFT_SIZE]) -> bool {
-        if let Ok(buf) = self.samples.lock() {
-            if buf.is_empty() {
-                out.fill(0.0);
-                return false;
+        let gen_before = self.clear_gen.load(Ordering::Acquire);
+        let valid = self.valid_len.load(Ordering::Acquire);
+        if valid == 0 {
+            out.fill(0.0);
+            return false;
+        }
+        let wp = self.write_pos.load(Ordering::Acquire);
+        let mask = TAP_RING_CAP - 1;
+        if valid >= FFT_SIZE {
+            let start = wp.wrapping_sub(FFT_SIZE);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = self.ring[start.wrapping_add(i) & mask].load(Ordering::Relaxed);
+                *slot = f32::from_bits(bits);
             }
-            let len = buf.len();
-            if len >= FFT_SIZE {
-                let skip = len - FFT_SIZE;
-                for (i, &val) in buf.iter().skip(skip).enumerate() {
-                    out[i] = val;
-                }
-            } else {
-                let pad = FFT_SIZE - len;
-                out[..pad].fill(0.0);
-                for (i, &val) in buf.iter().enumerate() {
-                    out[pad + i] = val;
-                }
-            }
-            true
         } else {
-            false
+            let pad = FFT_SIZE - valid;
+            out[..pad].fill(0.0);
+            let start = wp.wrapping_sub(valid);
+            for i in 0..valid {
+                let bits = self.ring[start.wrapping_add(i) & mask].load(Ordering::Relaxed);
+                out[pad + i] = f32::from_bits(bits);
+            }
+        }
+        if self.clear_gen.load(Ordering::Acquire) != gen_before {
+            out.fill(0.0);
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SpectrumSnapshot {
+    pub bands: [f32; NUM_BANDS],
+    pub peaks: [f32; NUM_BANDS],
+    pub bass_energy: f32,
+    pub max_energy: f32,
+}
+
+impl Default for SpectrumSnapshot {
+    fn default() -> Self {
+        Self {
+            bands: [0.0; NUM_BANDS],
+            peaks: [0.0; NUM_BANDS],
+            bass_energy: 0.0,
+            max_energy: 0.0,
         }
     }
 }
 
-pub struct SpectrumAnalyzer {
+/// Shared onset-aware beat envelope + underdamped bounce physics for Live Beats.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BeatReactiveState {
+    pub bass_floor: f32,
+    pub smooth_bass: f32,
+    pub smooth_rms: f32,
+    pub bounce_offset: f32,
+    pub bounce_vel: f32,
+}
+
+impl BeatReactiveState {
+    pub fn step(
+        &mut self,
+        dt: f32,
+        bass_energy: f32,
+        live_rms: f32,
+        sound_live: bool,
+        enabled: bool,
+        strength: f32,
+    ) {
+        let dt = dt.clamp(0.001, 0.05);
+        let react_mul = if enabled && sound_live {
+            strength.clamp(0.0, 1.6)
+        } else {
+            0.0
+        };
+        let raw_bass = if react_mul > 0.0 {
+            bass_energy.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw_rms = if react_mul > 0.0 {
+            live_rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Slow floor tracker isolates kick/snare transients from steady sub-bass sustain
+        if raw_bass > self.bass_floor {
+            self.bass_floor += (raw_bass - self.bass_floor) * (1.0 - (-2.4 * dt).exp());
+        } else {
+            self.bass_floor += (raw_bass - self.bass_floor) * (1.0 - (-1.3 * dt).exp());
+        }
+
+        let transient = (raw_bass - self.bass_floor * 0.72).max(0.0);
+        let driven_bass = ((raw_bass * 0.42 + transient * 1.65) * react_mul).clamp(0.0, 1.45);
+        let driven_rms = (raw_rms * react_mul).clamp(0.0, 1.25);
+
+        if driven_bass > self.smooth_bass {
+            self.smooth_bass += (driven_bass - self.smooth_bass) * (1.0 - (-24.0 * dt).exp());
+        } else {
+            self.smooth_bass += (driven_bass - self.smooth_bass) * (1.0 - (-6.5 * dt).exp());
+        }
+        self.smooth_rms += (driven_rms - self.smooth_rms) * (1.0 - (-10.0 * dt).exp());
+
+        let bounce_target = ((transient * 1.85 + raw_bass * 0.18) * react_mul).clamp(0.0, 1.35);
+        let steps = if dt > 0.025 { 2 } else { 1 };
+        let sub_dt = dt / (steps as f32);
+        for _ in 0..steps {
+            let force = (bounce_target - self.bounce_offset) * 210.0 - self.bounce_vel * 14.0;
+            self.bounce_vel += force * sub_dt;
+            self.bounce_offset = (self.bounce_offset + self.bounce_vel * sub_dt).clamp(-0.10, 1.35);
+        }
+
+        if react_mul == 0.0 {
+            if self.smooth_bass < 1e-4 {
+                self.smooth_bass = 0.0;
+            }
+            if self.smooth_rms < 1e-4 {
+                self.smooth_rms = 0.0;
+            }
+            if self.bounce_offset.abs() < 1e-4 && self.bounce_vel.abs() < 1e-4 {
+                self.bounce_offset = 0.0;
+                self.bounce_vel = 0.0;
+            }
+        }
+    }
+}
+
+pub struct SharedSpectrumState {
+    snapshot: Mutex<SpectrumSnapshot>,
+    active: AtomicBool,
+    sample_rate: AtomicU32,
+    stop: AtomicBool,
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+impl SharedSpectrumState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(SpectrumSnapshot::default()),
+            active: AtomicBool::new(false),
+            sample_rate: AtomicU32::new(48_000),
+            stop: AtomicBool::new(false),
+            wake_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
+        })
+    }
+
+    pub fn latest(&self) -> SpectrumSnapshot {
+        match self.snapshot.lock() {
+            Ok(g) => *g,
+            Err(p) => *p.into_inner(),
+        }
+    }
+
+    pub fn set_showcase_snapshot(&self, bands: [f32; NUM_BANDS], peaks: [f32; NUM_BANDS]) {
+        let sum: f32 = bands[0..10].iter().sum();
+        let bass_energy = (sum / 10.0).clamp(0.0, 1.0);
+        let max_energy = bands.iter().copied().fold(0.0_f32, f32::max);
+        if let Ok(mut g) = self.snapshot.lock() {
+            *g = SpectrumSnapshot {
+                bands,
+                peaks,
+                bass_energy,
+                max_energy,
+            };
+        }
+    }
+}
+
+struct SpectrumWorkerCore {
     tap: Arc<SpectrumTap>,
     fft: Arc<dyn Fft<f32>>,
     fft_scratch: Vec<Complex<f32>>,
     hann_window: Vec<f32>,
     raw_input: Box<[f32; FFT_SIZE]>,
     fft_buf: Vec<Complex<f32>>,
-    last_fft_time: Option<Instant>,
-    pub bands: [f32; NUM_BANDS],
-    pub peaks: [f32; NUM_BANDS],
+    bands: [f32; NUM_BANDS],
+    peaks: [f32; NUM_BANDS],
     peak_hold_frames: [u8; NUM_BANDS],
-    pub band_center_hz: [f32; NUM_BANDS],
+    band_center_hz: [f32; NUM_BANDS],
 }
 
-impl SpectrumAnalyzer {
-    pub fn new(tap: Arc<SpectrumTap>) -> Self {
+impl SpectrumWorkerCore {
+    fn new(tap: Arc<SpectrumTap>) -> Self {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
         let scratch_len = fft.get_inplace_scratch_len();
@@ -89,14 +251,7 @@ impl SpectrumAnalyzer {
             })
             .collect();
 
-        let min_f = 24.0_f32;
-        let max_f = 19_500.0_f32;
-        let ratio = max_f / min_f;
-        let mut band_center_hz = [0.0_f32; NUM_BANDS];
-        for (i, slot) in band_center_hz.iter_mut().enumerate() {
-            let t = (i as f32 + 0.5) / (NUM_BANDS as f32);
-            *slot = min_f * ratio.powf(t);
-        }
+        let band_center_hz = compute_band_centers(48_000);
 
         Self {
             tap,
@@ -105,7 +260,6 @@ impl SpectrumAnalyzer {
             hann_window,
             raw_input: Box::new([0.0; FFT_SIZE]),
             fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
-            last_fft_time: None,
             bands: [0.0; NUM_BANDS],
             peaks: [0.0; NUM_BANDS],
             peak_hold_frames: [0; NUM_BANDS],
@@ -113,42 +267,47 @@ impl SpectrumAnalyzer {
         }
     }
 
-    pub fn update(&mut self, sample_rate: u32, is_active: bool) {
+    fn step(&mut self, sample_rate: u32, is_active: bool) -> (SpectrumSnapshot, bool) {
         if !is_active {
+            let mut any_nonzero = false;
             for i in 0..NUM_BANDS {
                 self.bands[i] *= 0.84;
                 if self.bands[i] < 0.002 {
                     self.bands[i] = 0.0;
+                } else {
+                    any_nonzero = true;
                 }
                 if self.peak_hold_frames[i] > 0 {
                     self.peak_hold_frames[i] -= 1;
+                    any_nonzero = true;
                 } else {
                     self.peaks[i] = (self.peaks[i] - 0.014).max(self.bands[i]);
+                    if self.peaks[i] > 0.002 {
+                        any_nonzero = true;
+                    }
                 }
             }
-            return;
+            return (self.build_snapshot(), any_nonzero);
         }
-
-        // Throttle heavy FFT computation to ~45 Hz max to keep CPU usage ultra-low!
-        let now = Instant::now();
-        if let Some(prev_t) = self.last_fft_time {
-            if now.duration_since(prev_t).as_secs_f32() < 0.021 {
-                return;
-            }
-        }
-        self.last_fft_time = Some(now);
 
         let sr = sample_rate.max(8000) as f32;
         let has_signal = self.tap.snapshot(&mut self.raw_input);
 
         if !has_signal {
+            let mut any_nonzero = false;
             for i in 0..NUM_BANDS {
                 self.bands[i] *= 0.84;
                 if self.bands[i] < 0.002 {
                     self.bands[i] = 0.0;
+                } else {
+                    any_nonzero = true;
+                }
+                if self.peaks[i] > 0.002 {
+                    self.peaks[i] = (self.peaks[i] - 0.014).max(self.bands[i]);
+                    any_nonzero = true;
                 }
             }
-            return;
+            return (self.build_snapshot(), any_nonzero);
         }
 
         for i in 0..FFT_SIZE {
@@ -213,6 +372,139 @@ impl SpectrumAnalyzer {
                 self.peaks[b] = (self.peaks[b] - 0.012).max(self.bands[b]);
             }
         }
+
+        (self.build_snapshot(), true)
+    }
+
+    fn build_snapshot(&self) -> SpectrumSnapshot {
+        let sum: f32 = self.bands[0..10].iter().sum();
+        let bass_energy = (sum / 10.0).clamp(0.0, 1.0);
+        let max_energy = self.bands.iter().copied().fold(0.0_f32, f32::max);
+        SpectrumSnapshot {
+            bands: self.bands,
+            peaks: self.peaks,
+            bass_energy,
+            max_energy,
+        }
+    }
+}
+
+fn compute_band_centers(sr: u32) -> [f32; NUM_BANDS] {
+    let sr_f = sr.max(8000) as f32;
+    let min_f = 24.0_f32;
+    let max_f = (sr_f * 0.47).clamp(4_000.0, 19_800.0);
+    let ratio = max_f / min_f;
+    let mut out = [0.0_f32; NUM_BANDS];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t0 = (i as f32) / (NUM_BANDS as f32);
+        let t1 = ((i + 1) as f32) / (NUM_BANDS as f32);
+        let f_lo = min_f * ratio.powf(t0);
+        let f_hi = min_f * ratio.powf(t1);
+        *slot = (f_lo * f_hi).sqrt();
+    }
+    out
+}
+
+pub struct SpectrumAnalyzer {
+    tap: Arc<SpectrumTap>,
+    shared: Arc<SharedSpectrumState>,
+    _worker: Option<thread::JoinHandle<()>>,
+    last_sr: u32,
+    pub bands: [f32; NUM_BANDS],
+    pub peaks: [f32; NUM_BANDS],
+    pub band_center_hz: [f32; NUM_BANDS],
+}
+
+impl Drop for SpectrumAnalyzer {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake_cv.notify_all();
+    }
+}
+
+impl SpectrumAnalyzer {
+    pub fn new(tap: Arc<SpectrumTap>) -> Self {
+        let shared = SharedSpectrumState::new();
+        let worker_tap = Arc::clone(&tap);
+        let worker_shared = Arc::clone(&shared);
+
+        let worker = thread::Builder::new()
+            .name("void-fft-worker".to_string())
+            .spawn(move || {
+                let mut core = SpectrumWorkerCore::new(worker_tap);
+                let step_dur = Duration::from_millis(28); // ~35.7 Hz fixed FFT cadence
+                loop {
+                    if worker_shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let active = worker_shared.active.load(Ordering::Acquire);
+                    let sr = worker_shared.sample_rate.load(Ordering::Relaxed);
+                    let tick_start = Instant::now();
+                    let (snap, still_animating) = core.step(sr, active);
+                    if let Ok(mut g) = worker_shared.snapshot.lock() {
+                        *g = snap;
+                    }
+                    if !active && !still_animating {
+                        let guard = match worker_shared.wake_mu.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if !worker_shared.active.load(Ordering::Acquire)
+                            && !worker_shared.stop.load(Ordering::Acquire)
+                        {
+                            let _ = worker_shared
+                                .wake_cv
+                                .wait_timeout(guard, Duration::from_millis(200));
+                        }
+                    } else {
+                        let spent = tick_start.elapsed();
+                        if spent < step_dur {
+                            thread::sleep(step_dur - spent);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            tap,
+            shared,
+            _worker: worker,
+            last_sr: 48_000,
+            bands: [0.0; NUM_BANDS],
+            peaks: [0.0; NUM_BANDS],
+            band_center_hz: compute_band_centers(48_000),
+        }
+    }
+
+    pub fn shared_state(&self) -> Arc<SharedSpectrumState> {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn shared_ref(&self) -> &SharedSpectrumState {
+        &self.shared
+    }
+
+    /// Lightweight UI-thread sync: updates atomics and pulls the latest background FFT snapshot.
+    /// Zero FFT work is executed on the UI thread.
+    pub fn update(&mut self, sample_rate: u32, is_active: bool) {
+        let prev_active = self.shared.active.swap(is_active, Ordering::AcqRel);
+        let sr = sample_rate.max(8000);
+        self.shared.sample_rate.store(sr, Ordering::Relaxed);
+        if sr != self.last_sr {
+            self.last_sr = sr;
+            self.band_center_hz = compute_band_centers(sr);
+        }
+        if is_active && !prev_active {
+            self.shared.wake_cv.notify_one();
+        }
+        let snap = self.shared.latest();
+        self.bands = snap.bands;
+        self.peaks = snap.peaks;
+    }
+
+    pub fn push_showcase_to_shared(&self) {
+        self.shared.set_showcase_snapshot(self.bands, self.peaks);
     }
 
     pub fn bass_energy(&self) -> f32 {
@@ -263,10 +555,99 @@ mod tests {
             .collect();
         tap.push_mono_slice(&sine);
 
+        let mut core = SpectrumWorkerCore::new(Arc::clone(&tap));
+        let (snap, active) = core.step(sr, true);
+        assert!(active);
+
         let mut analyzer = SpectrumAnalyzer::new(tap);
-        analyzer.update(sr, true);
+        analyzer.bands = snap.bands;
+        analyzer.peaks = snap.peaks;
+        analyzer.band_center_hz = compute_band_centers(sr);
         let (dom_hz, zone) = analyzer.dominant_frequency().expect("Should detect 1kHz peak");
         assert!(dom_hz > 800.0 && dom_hz < 1250.0, "Dominant Hz was {dom_hz}");
         assert_eq!(zone, "MID");
+    }
+
+    #[test]
+    fn spectrum_tap_atomic_clear_and_wraparound() {
+        let tap = SpectrumTap::new();
+        let big = vec![0.25_f32; TAP_RING_CAP + 512];
+        tap.push_mono_slice(&big);
+        let mut out = [0.0_f32; FFT_SIZE];
+        assert!(tap.snapshot(&mut out));
+        assert!((out[0] - 0.25).abs() < 1e-6);
+        assert!((out[FFT_SIZE - 1] - 0.25).abs() < 1e-6);
+
+        tap.clear();
+        assert!(!tap.snapshot(&mut out));
+        assert_eq!(out[0], 0.0);
+    }
+
+    #[test]
+    fn spectrum_analyzer_updates_shared_bass_energy_on_60hz_sine() {
+        let tap = SpectrumTap::new();
+        let sr = 48_000_u32;
+        let sub_sine: Vec<f32> = (0..(FFT_SIZE * 2))
+            .map(|i| (2.0 * std::f32::consts::PI * 60.0 * (i as f32) / (sr as f32)).sin() * 0.85)
+            .collect();
+        tap.push_mono_slice(&sub_sine);
+
+        let mut analyzer = SpectrumAnalyzer::new(Arc::clone(&tap));
+        analyzer.update(sr, true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while analyzer.bass_energy() <= 0.15 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+            analyzer.update(sr, true);
+        }
+        assert!(
+            analyzer.bass_energy() > 0.15,
+            "Expected active analyzer bass_energy > 0.15, got {}",
+            analyzer.bass_energy()
+        );
+        assert!(analyzer.shared_ref().latest().bass_energy > 0.15);
+
+        analyzer.update(sr, false);
+        assert!(!analyzer.shared_ref().active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn beat_reactive_state_punches_on_kicks_and_zeros_when_disabled_or_paused() {
+        let mut st = BeatReactiveState::default();
+
+        // Steady bass floor followed by a kick onset
+        for _ in 0..40 {
+            st.step(0.025, 0.30, 0.20, true, true, 1.0);
+        }
+        let steady_bass = st.smooth_bass;
+        let steady_bounce = st.bounce_offset;
+
+        for _ in 0..4 {
+            st.step(0.025, 0.82, 0.45, true, true, 1.0);
+        }
+        assert!(
+            st.smooth_bass > steady_bass + 0.20,
+            "Kick onset should jump smooth_bass: steady={steady_bass}, peak={}",
+            st.smooth_bass
+        );
+        assert!(
+            st.bounce_offset > steady_bounce + 0.15,
+            "Kick onset should bounce: steady={steady_bounce}, peak={}",
+            st.bounce_offset
+        );
+
+        // Disabled Live Beats must stay strictly zero
+        let mut off = BeatReactiveState::default();
+        for _ in 0..20 {
+            off.step(0.025, 0.90, 0.75, true, false, 1.4);
+        }
+        assert_eq!(off.smooth_bass, 0.0);
+        assert_eq!(off.smooth_rms, 0.0);
+        assert_eq!(off.bounce_offset, 0.0);
+
+        // Paused playback must decay back down to zero
+        for _ in 0..80 {
+            st.step(0.025, 0.90, 0.75, false, true, 1.0);
+        }
+        assert!(st.smooth_bass < 0.01 && st.bounce_offset.abs() < 0.01);
     }
 }

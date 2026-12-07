@@ -25,9 +25,44 @@ pub struct Track {
     pub codec: String,
     pub is_lossless: bool,
     pub has_lrc: bool,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub file_mtime_secs: u64,
+    #[serde(skip)]
+    pub search_blob: String,
 }
 
 impl Track {
+    pub fn build_search_blob(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{}",
+            self.title.to_lowercase(),
+            self.artist.to_lowercase(),
+            self.album.to_lowercase(),
+            self.genre.to_lowercase()
+        )
+    }
+
+    pub fn ensure_search_blob(&mut self) {
+        if self.search_blob.is_empty() {
+            self.search_blob = self.build_search_blob();
+        }
+    }
+
+    pub fn matches_search(&self, lower_q: &str) -> bool {
+        if lower_q.is_empty() {
+            return true;
+        }
+        if !self.search_blob.is_empty() {
+            self.search_blob.contains(lower_q)
+        } else {
+            self.title.to_lowercase().contains(lower_q)
+                || self.artist.to_lowercase().contains(lower_q)
+                || self.album.to_lowercase().contains(lower_q)
+                || self.genre.to_lowercase().contains(lower_q)
+        }
+    }
     pub fn quality_badge(&self) -> String {
         match (self.sample_rate, self.bit_depth) {
             (Some(sr), Some(bd)) => {
@@ -55,6 +90,7 @@ impl Track {
         let (parsed, display) = parse_and_format_artists(&raw_sources, &self.title);
         self.artists = parsed;
         self.artist = display;
+        self.search_blob = self.build_search_blob();
     }
 
     pub fn matches_artist_key(&self, lower_key: &str) -> bool {
@@ -232,16 +268,31 @@ pub enum SortField {
     Quality,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SmartPlaylistKind {
     RecentlyPlayed,
     TopPlayed,
     LosslessHiRes,
 }
 
+impl SmartPlaylistKind {
+    pub const ALL: [SmartPlaylistKind; 3] = [
+        SmartPlaylistKind::RecentlyPlayed,
+        SmartPlaylistKind::TopPlayed,
+        SmartPlaylistKind::LosslessHiRes,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartPlaylistEntry {
+    pub kind: SmartPlaylistKind,
+    pub visible: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NavTab {
     AllTracks,
+    Albums,
     Favorites,
     Artists,
     Genres,
@@ -252,6 +303,7 @@ pub enum NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SidebarTabId {
     AllTracks,
+    Albums,
     Favorites,
     Artists,
     Genres,
@@ -266,8 +318,9 @@ pub enum SidebarTabId {
 }
 
 impl SidebarTabId {
-    pub const ALL: [SidebarTabId; 12] = [
+    pub const ALL: [SidebarTabId; 13] = [
         SidebarTabId::AllTracks,
+        SidebarTabId::Albums,
         SidebarTabId::Favorites,
         SidebarTabId::Artists,
         SidebarTabId::Genres,

@@ -58,6 +58,9 @@ pub enum Icon {
     Discord,
     NavBack,
     NavForward,
+    Sparkle,
+    Check,
+    DragGrip,
 }
 
 /// Renders crisp, soft anti-aliased minimalist vector icons independent of font glyphs.
@@ -178,63 +181,69 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
         Icon::Play => {
             let offset_x = r * 0.10;
             let pts = vec![
-                Pos2::new(center.x - r * 0.42 + offset_x, center.y - r * 0.56),
-                Pos2::new(center.x - r * 0.42 + offset_x, center.y + r * 0.56),
-                Pos2::new(center.x + r * 0.56 + offset_x, center.y),
+                Pos2::new(center.x - r * 0.44 + offset_x, center.y - r * 0.64),
+                Pos2::new(center.x - r * 0.44 + offset_x, center.y + r * 0.64),
+                Pos2::new(center.x + r * 0.58 + offset_x, center.y),
             ];
             painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
         }
         Icon::Pause => {
-            let bw = (r * 0.30).max(2.0);
-            let bh = r * 1.08;
-            let gap = r * 0.32;
+            let bw = (r * 0.36).clamp(2.4, 5.0);
+            let bh = r * 1.18;
+            let gap = r * 0.34;
             painter.rect_filled(
                 Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bw, bh)),
-                CornerRadius::same(1),
+                CornerRadius::same(2),
                 color,
             );
             painter.rect_filled(
                 Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bw, bh)),
-                CornerRadius::same(1),
+                CornerRadius::same(2),
                 color,
             );
         }
         Icon::Prev => {
-            let bar_x = center.x - r * 0.52;
-            painter.line_segment(
-                [Pos2::new(bar_x, center.y - r * 0.52), Pos2::new(bar_x, center.y + r * 0.52)],
-                Stroke::new(sw * 1.2, color),
-            );
-            let pts = vec![
-                Pos2::new(center.x + r * 0.52, center.y - r * 0.52),
-                Pos2::new(center.x + r * 0.52, center.y + r * 0.52),
-                Pos2::new(center.x - r * 0.30, center.y),
+            let h = r * 0.48;
+            let p_left = vec![
+                Pos2::new(center.x - r * 0.64, center.y),
+                Pos2::new(center.x, center.y - h),
+                Pos2::new(center.x, center.y + h),
             ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            let p_right = vec![
+                Pos2::new(center.x, center.y),
+                Pos2::new(center.x + r * 0.64, center.y - h),
+                Pos2::new(center.x + r * 0.64, center.y + h),
+            ];
+            painter.add(Shape::convex_polygon(p_left, color, Stroke::NONE));
+            painter.add(Shape::convex_polygon(p_right, color, Stroke::NONE));
         }
         Icon::Next => {
-            let bar_x = center.x + r * 0.52;
-            painter.line_segment(
-                [Pos2::new(bar_x, center.y - r * 0.52), Pos2::new(bar_x, center.y + r * 0.52)],
-                Stroke::new(sw * 1.2, color),
-            );
-            let pts = vec![
-                Pos2::new(center.x - r * 0.52, center.y - r * 0.52),
-                Pos2::new(center.x - r * 0.52, center.y + r * 0.52),
-                Pos2::new(center.x + r * 0.30, center.y),
+            let h = r * 0.48;
+            let p_left = vec![
+                Pos2::new(center.x - r * 0.64, center.y - h),
+                Pos2::new(center.x, center.y),
+                Pos2::new(center.x - r * 0.64, center.y + h),
             ];
-            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            let p_right = vec![
+                Pos2::new(center.x, center.y - h),
+                Pos2::new(center.x + r * 0.64, center.y),
+                Pos2::new(center.x, center.y + h),
+            ];
+            painter.add(Shape::convex_polygon(p_left, color, Stroke::NONE));
+            painter.add(Shape::convex_polygon(p_right, color, Stroke::NONE));
         }
         Icon::Shuffle => {
-            let x0 = center.x - r * 0.68;
-            let x1 = center.x + r * 0.62;
-            let y_top = center.y - r * 0.42;
-            let y_bot = center.y + r * 0.42;
+            let x0 = center.x - r * 0.66;
+            let x1 = center.x + r * 0.64;
+            let y_top = center.y - r * 0.40;
+            let y_bot = center.y + r * 0.40;
             painter.add(Shape::line(
                 vec![
                     Pos2::new(x0, y_top),
-                    Pos2::new(center.x - r * 0.15, y_top),
-                    Pos2::new(center.x + r * 0.18, y_bot),
+                    Pos2::new(center.x - r * 0.22, y_top),
+                    Pos2::new(center.x - r * 0.06, y_top + r * 0.14),
+                    Pos2::new(center.x + r * 0.08, y_bot - r * 0.14),
+                    Pos2::new(center.x + r * 0.24, y_bot),
                     Pos2::new(x1, y_bot),
                 ],
                 stroke,
@@ -242,27 +251,34 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             painter.add(Shape::line(
                 vec![
                     Pos2::new(x0, y_bot),
-                    Pos2::new(center.x - r * 0.15, y_bot),
-                    Pos2::new(center.x + r * 0.18, y_top),
+                    Pos2::new(center.x - r * 0.22, y_bot),
+                    Pos2::new(center.x - r * 0.06, y_bot - r * 0.14),
+                    Pos2::new(center.x + r * 0.08, y_top + r * 0.14),
+                    Pos2::new(center.x + r * 0.24, y_top),
                     Pos2::new(x1, y_top),
                 ],
                 stroke,
             ));
             for ay in [y_top, y_bot] {
-                painter.line_segment([Pos2::new(x1 - r * 0.22, ay - r * 0.20), Pos2::new(x1, ay)], stroke);
-                painter.line_segment([Pos2::new(x1 - r * 0.22, ay + r * 0.20), Pos2::new(x1, ay)], stroke);
+                painter.line_segment([Pos2::new(x1 - r * 0.22, ay - r * 0.18), Pos2::new(x1, ay)], stroke);
+                painter.line_segment([Pos2::new(x1 - r * 0.22, ay + r * 0.18), Pos2::new(x1, ay)], stroke);
             }
         }
         Icon::Repeat | Icon::RepeatOne => {
-            let rect = Rect::from_center_size(center, Vec2::new(size * 0.84, size * 0.56));
+            let rect = Rect::from_center_size(center, Vec2::new(size * 0.82, size * 0.56));
             painter.rect_stroke(rect, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
-            let tip = Pos2::new(rect.right() - r * 0.15, rect.top());
-            painter.line_segment([tip + Vec2::new(-r * 0.22, -r * 0.18), tip], stroke);
-            painter.line_segment([tip + Vec2::new(-r * 0.22, r * 0.18), tip], stroke);
+            let tip = Pos2::new(rect.right() - r * 0.14, rect.top());
+            painter.line_segment([tip + Vec2::new(-r * 0.20, -r * 0.18), tip], stroke);
+            painter.line_segment([tip + Vec2::new(-r * 0.20, r * 0.18), tip], stroke);
             if icon == Icon::RepeatOne {
+                let s1 = Stroke::new(sw * 1.10, color);
                 painter.line_segment(
-                    [Pos2::new(center.x, center.y - r * 0.22), Pos2::new(center.x, center.y + r * 0.22)],
-                    Stroke::new(sw * 1.15, color),
+                    [Pos2::new(center.x + r * 0.02, center.y - r * 0.20), Pos2::new(center.x + r * 0.02, center.y + r * 0.20)],
+                    s1,
+                );
+                painter.line_segment(
+                    [Pos2::new(center.x - r * 0.10, center.y - r * 0.10), Pos2::new(center.x + r * 0.02, center.y - r * 0.20)],
+                    s1,
                 );
             }
         }
@@ -295,17 +311,45 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             }
         }
         Icon::HeartOutline | Icon::HeartFilled => {
-            let mut pts = Vec::with_capacity(24);
-            for i in 0..24 {
-                let t = (i as f32 / 24.0) * std::f32::consts::TAU;
-                let hx = 16.0 * t.sin().powi(3);
-                let hy = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
-                pts.push(Pos2::new(center.x + hx * (r / 19.0), center.y + hy * (r / 19.0)));
-            }
+            // Crisp Apple-style symmetric heart (mirrored right half -> exact geometric symmetry, no cusp artifacts).
+            let lobe_r = r * 0.36;
+            let lobe_dx = r * 0.32;
+            let lobe_y = center.y - r * 0.18;
+            let cleft_y = lobe_y - lobe_r * 0.46;
+            let tip_y = center.y + r * 0.62;
             if icon == Icon::HeartFilled {
-                painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+                let left_c = Pos2::new(center.x - lobe_dx, lobe_y);
+                let right_c = Pos2::new(center.x + lobe_dx, lobe_y);
+                painter.circle_filled(left_c, lobe_r, color);
+                painter.circle_filled(right_c, lobe_r, color);
+                let body = vec![
+                    Pos2::new(center.x, cleft_y),
+                    Pos2::new(center.x + lobe_dx + lobe_r * 0.86, lobe_y + lobe_r * 0.50),
+                    Pos2::new(center.x + r * 0.42, center.y + r * 0.24),
+                    Pos2::new(center.x, tip_y),
+                    Pos2::new(center.x - r * 0.42, center.y + r * 0.24),
+                    Pos2::new(center.x - lobe_dx - lobe_r * 0.86, lobe_y + lobe_r * 0.50),
+                ];
+                painter.add(Shape::convex_polygon(body, color, Stroke::NONE));
             } else {
-                pts.push(pts[0]);
+                let mut half = Vec::with_capacity(11);
+                half.push(Pos2::new(center.x, cleft_y));
+                let a0 = -2.66_f32;
+                let a1 = 0.52_f32;
+                for step in 1..=8 {
+                    let a = a0 + (step as f32 / 8.0) * (a1 - a0);
+                    half.push(Pos2::new(
+                        center.x + lobe_dx + a.cos() * lobe_r,
+                        lobe_y + a.sin() * lobe_r,
+                    ));
+                }
+                half.push(Pos2::new(center.x + r * 0.42, center.y + r * 0.24));
+                let mut pts = Vec::with_capacity(half.len() * 2 + 1);
+                pts.extend_from_slice(&half);
+                pts.push(Pos2::new(center.x, tip_y));
+                for p in half.iter().rev() {
+                    pts.push(Pos2::new(2.0 * center.x - p.x, p.y));
+                }
                 painter.add(Shape::line(pts, stroke));
             }
         }
@@ -752,6 +796,40 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
                 [tip, Pos2::new(center.x - r * 0.22, center.y + r * 0.44)],
                 stroke,
             );
+        }
+        Icon::Sparkle => {
+            let outer = r * 0.92;
+            let diag = r * 0.28;
+            let pts = vec![
+                Pos2::new(center.x, center.y - outer),
+                Pos2::new(center.x + diag, center.y - diag),
+                Pos2::new(center.x + outer, center.y),
+                Pos2::new(center.x + diag, center.y + diag),
+                Pos2::new(center.x, center.y + outer),
+                Pos2::new(center.x - diag, center.y + diag),
+                Pos2::new(center.x - outer, center.y),
+                Pos2::new(center.x - diag, center.y - diag),
+            ];
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Check => {
+            let w = (size * 0.14).clamp(1.6, 2.6);
+            let a = Pos2::new(center.x - r * 0.55, center.y + r * 0.05);
+            let b = Pos2::new(center.x - r * 0.12, center.y + r * 0.48);
+            let c = Pos2::new(center.x + r * 0.62, center.y - r * 0.44);
+            painter.line_segment([a, b], Stroke::new(w, color));
+            painter.line_segment([b, c], Stroke::new(w, color));
+            painter.circle_filled(a, w * 0.45, color);
+            painter.circle_filled(b, w * 0.45, color);
+            painter.circle_filled(c, w * 0.45, color);
+        }
+        Icon::DragGrip => {
+            let rad = (size * 0.105).clamp(1.1, 1.7);
+            let dx = r * 0.26;
+            for dy in [-r * 0.46, 0.0, r * 0.46] {
+                painter.circle_filled(Pos2::new(center.x - dx, center.y + dy), rad, color);
+                painter.circle_filled(Pos2::new(center.x + dx, center.y + dy), rad, color);
+            }
         }
     }
 }

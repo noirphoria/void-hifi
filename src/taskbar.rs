@@ -25,6 +25,8 @@ pub enum TaskbarAction {
     Stop = 7,
     ShowWindow = 8,
     QuitApp = 9,
+    VolumeUp = 10,
+    VolumeDown = 11,
 }
 
 static PENDING_TASKBAR_ACTION: AtomicU8 = AtomicU8::new(0);
@@ -61,13 +63,102 @@ static MEDIA_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static HIDDEN_IN_TRAY: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
-static TRAY_NEEDS_FLUSH: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
 static AUDIO_IS_PLAYING_HINT: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
-const TRAY_BG_TIMER_ID: usize = 0x5601;
+const TRAY_DEFERRED_HIDE_TIMER_ID: usize = 0x7022;
+#[cfg(target_os = "windows")]
+static TRAY_UNSTUCK_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_os = "windows")]
+struct DirectAudioHandle {
+    cmd_tx: Mutex<std::sync::mpsc::Sender<crate::audio::engine::AudioCommand>>,
+    telemetry: std::sync::Arc<crate::audio::engine::AudioTelemetry>,
+}
+
+#[cfg(target_os = "windows")]
+static DIRECT_AUDIO: OnceLock<DirectAudioHandle> = OnceLock::new();
+
+pub fn register_direct_audio_handle(
+    cmd_tx: std::sync::mpsc::Sender<crate::audio::engine::AudioCommand>,
+    telemetry: std::sync::Arc<crate::audio::engine::AudioTelemetry>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = DIRECT_AUDIO.set(DirectAudioHandle {
+            cmd_tx: Mutex::new(cmd_tx),
+            telemetry,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (cmd_tx, telemetry);
+}
+
+#[cfg(target_os = "windows")]
+fn try_handle_action_while_hidden(action: TaskbarAction) -> bool {
+    use crate::audio::engine::AudioCommand;
+    let Some(h) = DIRECT_AUDIO.get() else {
+        return false;
+    };
+    let playing_now = h.telemetry.is_playing();
+    let handled = match action {
+        TaskbarAction::PlayPause => {
+            if let Ok(tx) = h.cmd_tx.lock() {
+                let _ = tx.send(AudioCommand::TogglePause);
+            }
+            let next_play = !playing_now;
+            AUDIO_IS_PLAYING_HINT.store(next_play, Ordering::Relaxed);
+            win_impl::sync_tray_playing_flag(next_play);
+            true
+        }
+        TaskbarAction::Play => {
+            if !playing_now {
+                if let Ok(tx) = h.cmd_tx.lock() {
+                    let _ = tx.send(AudioCommand::Resume);
+                }
+            }
+            AUDIO_IS_PLAYING_HINT.store(true, Ordering::Relaxed);
+            win_impl::sync_tray_playing_flag(true);
+            true
+        }
+        TaskbarAction::Pause => {
+            if playing_now {
+                if let Ok(tx) = h.cmd_tx.lock() {
+                    let _ = tx.send(AudioCommand::Pause);
+                }
+            }
+            AUDIO_IS_PLAYING_HINT.store(false, Ordering::Relaxed);
+            win_impl::sync_tray_playing_flag(false);
+            true
+        }
+        TaskbarAction::Stop => {
+            if let Ok(tx) = h.cmd_tx.lock() {
+                let _ = tx.send(AudioCommand::Stop);
+            }
+            AUDIO_IS_PLAYING_HINT.store(false, Ordering::Relaxed);
+            win_impl::sync_tray_playing_flag(false);
+            true
+        }
+        TaskbarAction::VolumeUp | TaskbarAction::VolumeDown => {
+            let cur = f32::from_bits(h.telemetry.volume_bits.load(Ordering::Relaxed));
+            let delta = if action == TaskbarAction::VolumeUp { 0.05 } else { -0.05 };
+            let nv = (cur + delta).clamp(0.0, 1.0);
+            if let Ok(tx) = h.cmd_tx.lock() {
+                if action == TaskbarAction::VolumeUp {
+                    let _ = tx.send(AudioCommand::SetMuted(false));
+                }
+                let _ = tx.send(AudioCommand::SetVolume(nv));
+            }
+            true
+        }
+        _ => false,
+    };
+    if handled {
+        PENDING_TASKBAR_ACTION.store(0, Ordering::Release);
+    }
+    handled
+}
 
 pub fn is_hidden_in_tray_global() -> bool {
     #[cfg(target_os = "windows")]
@@ -100,21 +191,14 @@ pub fn dispatch_external_action(action: TaskbarAction, is_media_key: bool) {
         }
         LAST_MEDIA_KEY_MS.store(now, Ordering::Relaxed);
     }
-    PENDING_TASKBAR_ACTION.store(action as u8, Ordering::Release);
     if HIDDEN_IN_TRAY.load(Ordering::Acquire) {
-        let raw = MAIN_HWND_RAW.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void),
-                    windows::Win32::UI::WindowsAndMessaging::WM_PAINT,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-            }
+        if try_handle_action_while_hidden(action) {
+            return;
         }
+        PENDING_TASKBAR_ACTION.store(action as u8, Ordering::Release);
         return;
     }
+    PENDING_TASKBAR_ACTION.store(action as u8, Ordering::Release);
     if let Some(m) = WAKE_EGUI_CTX.get() {
         if let Ok(guard) = m.lock() {
             if let Some(ref ctx) = *guard {
@@ -135,8 +219,54 @@ pub fn take_taskbar_action() -> Option<TaskbarAction> {
         7 => Some(TaskbarAction::Stop),
         8 => Some(TaskbarAction::ShowWindow),
         9 => Some(TaskbarAction::QuitApp),
+        10 => Some(TaskbarAction::VolumeUp),
+        11 => Some(TaskbarAction::VolumeDown),
         _ => None,
     }
+}
+
+/// Ensures only one VOID Hi-Fi instance runs at a time on Windows.
+/// Returns `true` if this process acquired the single-instance mutex,
+/// or `false` if another instance is already running (after signalling it to restore/focus).
+pub fn acquire_single_instance_or_activate() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::acquire_single_instance_or_activate_win()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+pub fn restore_main_window() {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::restore_main_window_win();
+    }
+}
+
+pub fn show_tray_popup_at_cursor() {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = MAIN_HWND_RAW.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                win_impl::show_custom_tray_popup_public(raw);
+            }
+        }
+    }
+}
+
+pub fn apply_windows_dwm_rounding(window: &dyn raw_window_handle::HasWindowHandle, rounded: bool) {
+    #[cfg(target_os = "windows")]
+    win_impl::WinTaskbarInner::apply_dwm_rounding(window, rounded);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, rounded);
+}
+
+pub fn dispatch_widget_action(act: TaskbarAction, wake_ui: bool) {
+    dispatch_external_action(act, wake_ui);
 }
 
 #[cfg(target_os = "windows")]
@@ -150,10 +280,12 @@ mod win_impl {
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
         SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
     };
-    use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        CreateRoundRectRgn, DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect,
+        CreateRoundRectRgn, DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, PtInRect,
         SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS,
         DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC,
@@ -178,15 +310,19 @@ mod win_impl {
         THBF_ENABLED, THB_BITMAP, THB_FLAGS, THB_TOOLTIP, THBN_CLICKED, THUMBBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-        GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer,
-        LoadCursorW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, GWL_STYLE, HCURSOR, HICON,
-        HMENU, ICONINFO, ICON_BIG, ICON_SMALL, IDC_HAND, SM_CXFULLSCREEN, SM_CXICON, SM_CXSMICON,
-        SM_CYFULLSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_APP,
-        WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON,
-        WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, CreateWindowExW,
+        DefWindowProcW, DestroyIcon, DestroyWindow, EnumWindows, FindWindowW, GetCursorPos,
+        GetPropW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+        IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+        RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
+        ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HCURSOR, HICON, HMENU, HWND_BROADCAST,
+        ICONINFO, ICON_BIG, ICON_SMALL, IDC_HAND, SM_CXFULLSCREEN, SM_CXICON, SM_CXSMICON,
+        SM_CYFULLSCREEN, SM_CYSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_ACTIVATE,
+        WM_APP, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+        WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
+        WS_POPUP, WS_SYSMENU,
     };
 
     const BTN_FAV: u32 = 1001;
@@ -212,6 +348,230 @@ mod win_impl {
 
     static TRAY_UI_STATE: OnceLock<Mutex<TrayUiState>> = OnceLock::new();
     static TRAY_POPUP_CLASS_REG: AtomicBool = AtomicBool::new(false);
+    static MSG_ACTIVATE_INSTANCE: OnceLock<u32> = OnceLock::new();
+    static SINGLE_INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
+    static OCCLUDED_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+    static NEED_RESTORE_TASKBAR_TAB: AtomicBool = AtomicBool::new(false);
+    const MAIN_HWND_PROP_NAME: PCWSTR = w!("VOID_HIFI_MAIN_HWND");
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    unsafe extern "system" fn find_void_hwnd_proc(hwnd: HWND, l_param: LPARAM) -> BOOL {
+        let hprop = GetPropW(hwnd, MAIN_HWND_PROP_NAME);
+        if !hprop.0.is_null() {
+            let out_ptr = l_param.0 as *mut isize;
+            if !out_ptr.is_null() {
+                *out_ptr = hwnd.0 as isize;
+            }
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    unsafe fn find_running_main_hwnd() -> Option<HWND> {
+        let mut found_raw: isize = 0;
+        let _ = EnumWindows(Some(find_void_hwnd_proc), LPARAM(&mut found_raw as *mut isize as isize));
+        if found_raw != 0 {
+            return Some(HWND(found_raw as *mut c_void));
+        }
+        if let Ok(h) = FindWindowW(PCWSTR::null(), w!("VOID")) {
+            if !h.0.is_null() {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    pub(super) fn acquire_single_instance_or_activate_win() -> bool {
+        let mut acquired = true;
+        unsafe {
+            let name: Vec<u16> = "Local\\VOID_HiFi_SingleInstance_Mutex\0"
+                .encode_utf16()
+                .collect();
+            let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+            let err = GetLastError();
+            if handle != 0 && err == ERROR_ALREADY_EXISTS {
+                acquired = false;
+                let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
+                let msg = *MSG_ACTIVATE_INSTANCE
+                    .get_or_init(|| RegisterWindowMessageW(w!("VOID_HIFI_ACTIVATE_INSTANCE")));
+                if let Some(target_hwnd) = find_running_main_hwnd() {
+                    let _ = ShowWindow(target_hwnd, SW_SHOW);
+                    let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                    let _ = BringWindowToTop(target_hwnd);
+                    let _ = SetForegroundWindow(target_hwnd);
+                    if msg != 0 {
+                        let _ = PostMessageW(target_hwnd, msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if msg != 0 {
+                    let _ = PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+                }
+            } else if handle != 0 {
+                let _ = SINGLE_INSTANCE_MUTEX.set(handle);
+            }
+        }
+        acquired
+    }
+
+    pub(super) fn sync_tray_playing_flag(is_playing: bool) {
+        if let Some(m) = TRAY_UI_STATE.get() {
+            if let Ok(mut g) = m.lock() {
+                g.is_playing = is_playing;
+                crate::taskbar_widget::sync_taskbar_widget(
+                    true,
+                    g.has_track,
+                    is_playing,
+                    &g.title,
+                    &g.artist,
+                );
+            }
+        }
+    }
+
+    pub(super) fn restore_main_window_win() {
+        let raw = MAIN_HWND_RAW.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        HIDDEN_IN_TRAY.store(false, Ordering::Release);
+        NEED_RESTORE_TASKBAR_TAB.store(true, Ordering::Release);
+        invalidate_occlusion_cache();
+        unsafe {
+            let _ = KillTimer(hwnd, TRAY_DEFERRED_HIDE_TIMER_ID);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        PENDING_TASKBAR_ACTION.store(TaskbarAction::ShowWindow as u8, Ordering::Release);
+        if let Some(m) = WAKE_EGUI_CTX.get() {
+            if let Ok(guard) = m.lock() {
+                if let Some(ref ctx) = *guard {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    pub(super) unsafe fn show_custom_tray_popup_public(raw_hwnd: isize) {
+        show_custom_tray_popup(HWND(raw_hwnd as *mut c_void));
+    }
+
+    pub(super) fn invalidate_occlusion_cache() {
+        if let Some(m) = OCCLUDED_CACHE.get() {
+            if let Ok(mut g) = m.lock() {
+                g.0 = Instant::now() - Duration::from_secs(10);
+                g.1 = false;
+            }
+        }
+    }
+
+    pub(super) fn is_hwnd_occluded(hwnd: HWND) -> bool {
+        if HIDDEN_IN_TRAY.load(Ordering::Acquire) {
+            return true;
+        }
+        let cache = OCCLUDED_CACHE
+            .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), false)));
+        if let Ok(g) = cache.lock() {
+            if g.0.elapsed() < Duration::from_millis(250) {
+                return g.1;
+            }
+        }
+        let occluded = unsafe { compute_hwnd_occluded(hwnd) };
+        if let Ok(mut g) = cache.lock() {
+            *g = (Instant::now(), occluded);
+        }
+        occluded
+    }
+
+    unsafe fn compute_hwnd_occluded(hwnd: HWND) -> bool {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return true;
+        }
+        let mut my_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut my_rect).is_err() {
+            return false;
+        }
+        let w = my_rect.right - my_rect.left;
+        let h = my_rect.bottom - my_rect.top;
+        if w < 20 || h < 20 {
+            return true;
+        }
+
+        // Sample a 6x6 grid across our window bounds; if >= 35/36 points (~97%)
+        // are covered by visible opaque uncloaked windows higher in Z-order, enter low-power mode.
+        let mut covered_mask: u64 = 0;
+        let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 96 {
+            steps += 1;
+            if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                let mut cloaked: u32 = 0;
+                let is_cloaked = DwmGetWindowAttribute(
+                    cur.0,
+                    14,
+                    &mut cloaked as *mut u32 as *mut c_void,
+                    4,
+                ) == 0
+                    && cloaked != 0;
+                let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                let skip_overlay = is_cloaked
+                    || (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0)) != 0;
+                if !skip_overlay {
+                    let mut r = RECT::default();
+                    if GetWindowRect(cur, &mut r).is_ok()
+                        && (r.right - r.left) > 24
+                        && (r.bottom - r.top) > 24
+                        && r.right > my_rect.left
+                        && r.left < my_rect.right
+                        && r.bottom > my_rect.top
+                        && r.top < my_rect.bottom
+                    {
+                        for iy in 0..6 {
+                            let py = my_rect.top + ((iy * 2 + 1) * h) / 12;
+                            for ix in 0..6 {
+                                let idx = (iy * 6 + ix) as u32;
+                                if (covered_mask & (1u64 << idx)) != 0 {
+                                    continue;
+                                }
+                                let px = my_rect.left + ((ix * 2 + 1) * w) / 12;
+                                if PtInRect(&r, POINT { x: px, y: py }).as_bool() {
+                                    covered_mask |= 1u64 << idx;
+                                }
+                            }
+                        }
+                        if covered_mask.count_ones() >= 35 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        }
+        covered_mask.count_ones() >= 35
+    }
 
     const TRAY_POPUP_W: i32 = 196;
     const TRAY_POPUP_H: i32 = 146;
@@ -798,6 +1158,36 @@ mod win_impl {
     ) -> LRESULT {
         let tb_msg = *MSG_TASKBAR_CREATED
             .get_or_init(|| RegisterWindowMessageW(w!("TaskbarButtonCreated")));
+        let act_msg = *MSG_ACTIVATE_INSTANCE
+            .get_or_init(|| RegisterWindowMessageW(w!("VOID_HIFI_ACTIVATE_INSTANCE")));
+
+        if act_msg != 0 && u_msg == act_msg {
+            HIDDEN_IN_TRAY.store(false, Ordering::Release);
+            NEED_RESTORE_TASKBAR_TAB.store(true, Ordering::Release);
+            invalidate_occlusion_cache();
+            unsafe {
+                let _ = KillTimer(hwnd, TRAY_DEFERRED_HIDE_TIMER_ID);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            PENDING_TASKBAR_ACTION.store(TaskbarAction::ShowWindow as u8, Ordering::Release);
+            if let Some(m) = WAKE_EGUI_CTX.get() {
+                if let Ok(guard) = m.lock() {
+                    if let Some(ref ctx) = *guard {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            return LRESULT(0);
+        } else if u_msg == WM_ACTIVATE
+            || u_msg == WM_SETFOCUS
+            || u_msg == WM_MOUSEACTIVATE
+            || u_msg == WM_SHOWWINDOW
+        {
+            invalidate_occlusion_cache();
+        }
 
         if tb_msg != 0 && u_msg == tb_msg {
             // Explorer just created (or recreated) our Taskbar button -> trigger fresh registration!
@@ -813,31 +1203,53 @@ mod win_impl {
             let ev = (l_param.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 HIDDEN_IN_TRAY.store(false, Ordering::Release);
-                TRAY_NEEDS_FLUSH.store(false, Ordering::Release);
+                NEED_RESTORE_TASKBAR_TAB.store(true, Ordering::Release);
+                invalidate_occlusion_cache();
                 unsafe {
-                    let _ = KillTimer(hwnd, TRAY_BG_TIMER_ID);
+                    let _ = KillTimer(hwnd, TRAY_DEFERRED_HIDE_TIMER_ID);
                 }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
-                dispatch_external_action(TaskbarAction::ShowWindow, false);
+                PENDING_TASKBAR_ACTION.store(TaskbarAction::ShowWindow as u8, Ordering::Release);
+                if let Some(m) = WAKE_EGUI_CTX.get() {
+                    if let Ok(guard) = m.lock() {
+                        if let Some(ref ctx) = *guard {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 return LRESULT(0);
             } else if ev == WM_RBUTTONUP {
                 show_custom_tray_popup(hwnd);
                 return LRESULT(0);
             }
-        } else if u_msg == WM_TIMER && w_param.0 == TRAY_BG_TIMER_ID {
-            if !IsWindowVisible(hwnd).as_bool() {
-                if TRAY_NEEDS_FLUSH.swap(false, Ordering::AcqRel) {
-                    let _ = SetTimer(hwnd, TRAY_BG_TIMER_ID, 1000, None);
-                    let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
-                } else if PENDING_TASKBAR_ACTION.load(Ordering::Acquire) != 0
-                    || AUDIO_IS_PLAYING_HINT.load(Ordering::Relaxed)
-                {
-                    let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+        } else if u_msg == WM_TIMER && w_param.0 == TRAY_DEFERRED_HIDE_TIMER_ID {
+            let _ = KillTimer(hwnd, TRAY_DEFERRED_HIDE_TIMER_ID);
+            if HIDDEN_IN_TRAY.load(Ordering::Acquire) {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
                 }
-            } else {
-                let _ = KillTimer(hwnd, TRAY_BG_TIMER_ID);
+                // Work around eframe 0.31 / winit 0.30 Windows bug: RedrawWindow on a hidden HWND
+                // never generates WM_PAINT, leaving ControlFlow::Poll spinning at 100% CPU.
+                // Posting WM_PAINT explicitly lets winit/eframe drain RedrawRequested -> ControlFlow::Wait.
+                let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+                let stage = TRAY_UNSTUCK_STAGE.fetch_add(1, Ordering::AcqRel);
+                let next_ms = match stage {
+                    0 => 350,
+                    1 => 700,
+                    _ => 2500,
+                };
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    hwnd,
+                    TRAY_DEFERRED_HIDE_TIMER_ID,
+                    next_ms,
+                    None,
+                );
             }
             return LRESULT(0);
         } else if u_msg == WM_COMMAND {
@@ -1190,24 +1602,45 @@ mod win_impl {
     }
 
     pub struct WinTaskbarInner {
-        taskbar: ITaskbarList3,
+        pub(super) taskbar: ITaskbarList3,
         pub(super) hwnd: HWND,
         himl: HIMAGELIST,
         smtc: Option<SystemMediaTransportControls>,
         tray_added: bool,
-        buttons_added: bool,
+        pub(super) buttons_added: bool,
         last_retry: Instant,
-        last_state: Option<(bool, bool, bool, bool)>,
+        pub(super) last_state: Option<(bool, bool, bool, bool)>,
         last_meta: Option<(String, String)>,
         last_smtc_status: Option<MediaPlaybackStatus>,
     }
 
-    // Only accessed on the main UI thread inside `eframe::App::update`.
+    // Only accessed on the main UI thread inside the render loop.
     unsafe impl Send for WinTaskbarInner {}
 
     impl WinTaskbarInner {
-        pub fn try_init(frame: &eframe::Frame, ctx: &Context) -> Option<Self> {
-            let handle = frame.window_handle().ok()?;
+        pub fn apply_dwm_rounding(window: &dyn HasWindowHandle, rounded: bool) {
+            use windows::Win32::Graphics::Dwm::{
+                DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                DWMWCP_ROUND,
+            };
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                    let hwnd = HWND(h.hwnd.get() as *mut c_void);
+                    let pref = if rounded { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+                    unsafe {
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            &pref as *const _ as *const c_void,
+                            std::mem::size_of_val(&pref) as u32,
+                        );
+                    }
+                }
+            }
+        }
+
+        pub fn try_init(window: &dyn HasWindowHandle, ctx: &Context) -> Option<Self> {
+            let handle = window.window_handle().ok()?;
             let raw_hwnd = match handle.as_raw() {
                 RawWindowHandle::Win32(h) => h.hwnd.get(),
                 _ => return None,
@@ -1236,6 +1669,7 @@ mod win_impl {
                 }
 
                 let _ = SetWindowSubclass(hwnd, Some(subclass_wndproc), 0x701D, 0);
+                let _ = SetPropW(hwnd, MAIN_HWND_PROP_NAME, HANDLE(1 as *mut c_void));
 
                 // Explicitly assign big & small VOID "V" HICONs on HWND for Windows 11 Taskbar & Alt-Tab!
                 let big_sz = GetSystemMetrics(SM_CXICON).clamp(32, 64) as usize;
@@ -1361,8 +1795,13 @@ mod win_impl {
                 }
             }
 
-            // If Explorer broadcast TaskbarButtonCreated, re-attach ImageList & re-add buttons!
-            if TASKBAR_BUTTON_CREATED_SIG.swap(false, Ordering::AcqRel) {
+            // If Explorer broadcast TaskbarButtonCreated or window returned from tray, restore tab & buttons!
+            if TASKBAR_BUTTON_CREATED_SIG.swap(false, Ordering::AcqRel)
+                || NEED_RESTORE_TASKBAR_TAB.swap(false, Ordering::AcqRel)
+            {
+                unsafe {
+                    let _ = self.taskbar.AddTab(self.hwnd);
+                }
                 self.buttons_added = false;
                 self.last_state = None;
             }
@@ -1478,6 +1917,7 @@ mod win_impl {
 
     impl Drop for WinTaskbarInner {
         fn drop(&mut self) {
+            crate::taskbar_widget::shutdown_taskbar_widget();
             unsafe {
                 if self.tray_added {
                     let nid = NOTIFYICONDATAW {
@@ -1512,7 +1952,7 @@ impl TaskbarThumbToolbar {
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
-        frame: &eframe::Frame,
+        window: &dyn raw_window_handle::HasWindowHandle,
         ctx: &Context,
         has_track: bool,
         is_playing: bool,
@@ -1524,7 +1964,7 @@ impl TaskbarThumbToolbar {
         #[cfg(target_os = "windows")]
         {
             if self.inner.is_none() {
-                self.inner = win_impl::WinTaskbarInner::try_init(frame, ctx);
+                self.inner = win_impl::WinTaskbarInner::try_init(window, ctx);
             }
             if let Some(ref mut tb) = self.inner {
                 tb.sync_state(has_track, is_playing, is_fav, is_ru, title, artist);
@@ -1532,67 +1972,106 @@ impl TaskbarThumbToolbar {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (frame, ctx, has_track, is_playing, is_fav, is_ru, title, artist);
+            let _ = (window, ctx, has_track, is_playing, is_fav, is_ru, title, artist);
         }
     }
 
     pub fn is_hidden_in_tray(&self) -> bool {
         #[cfg(target_os = "windows")]
-        if let Some(ref tb) = self.inner {
-            return HIDDEN_IN_TRAY.load(Ordering::Acquire)
-                || unsafe {
+        {
+            if HIDDEN_IN_TRAY.load(Ordering::Acquire) {
+                return true;
+            }
+            if let Some(ref tb) = self.inner {
+                return unsafe {
                     !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(tb.hwnd).as_bool()
                 };
+            }
         }
         false
     }
 
-    pub fn hide_to_tray(&self) {
+    pub fn is_window_occluded(&self) -> bool {
         #[cfg(target_os = "windows")]
         if let Some(ref tb) = self.inner {
+            return win_impl::is_hwnd_occluded(tb.hwnd);
+        }
+        false
+    }
+
+    pub fn mark_hidden_in_tray_now(&self) {
+        #[cfg(target_os = "windows")]
+        {
             HIDDEN_IN_TRAY.store(true, Ordering::Release);
-            TRAY_NEEDS_FLUSH.store(true, Ordering::Release);
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    tb.hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                    tb.hwnd,
-                    TRAY_BG_TIMER_ID,
-                    250,
-                    None,
-                );
+            if let Some(ref tb) = self.inner {
+                unsafe {
+                    let _ = tb.taskbar.DeleteTab(tb.hwnd);
+                }
             }
         }
     }
 
-    pub fn show_from_tray(&self) {
+    pub fn schedule_deferred_hide_to_tray(&self) {
         #[cfg(target_os = "windows")]
-        if let Some(ref tb) = self.inner {
-            HIDDEN_IN_TRAY.store(false, Ordering::Release);
-            TRAY_NEEDS_FLUSH.store(false, Ordering::Release);
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    tb.hwnd,
-                    TRAY_BG_TIMER_ID,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    tb.hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    tb.hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(tb.hwnd);
+        {
+            let hwnd = if let Some(ref tb) = self.inner {
+                Some(tb.hwnd)
+            } else {
+                let raw = MAIN_HWND_RAW.load(Ordering::Acquire);
+                if raw != 0 {
+                    Some(windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void))
+                } else {
+                    None
+                }
+            };
+            if let Some(hwnd) = hwnd {
+                TRAY_UNSTUCK_STAGE.store(0, Ordering::Release);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        hwnd,
+                        TRAY_DEFERRED_HIDE_TIMER_ID,
+                        120,
+                        None,
+                    );
+                }
             }
-            if let Some(m) = WAKE_EGUI_CTX.get() {
-                if let Ok(guard) = m.lock() {
-                    if let Some(ref ctx) = *guard {
-                        ctx.request_repaint();
+        }
+    }
+
+    pub fn show_from_tray(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            HIDDEN_IN_TRAY.store(false, Ordering::Release);
+            win_impl::invalidate_occlusion_cache();
+            if let Some(ref mut tb) = self.inner {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        tb.hwnd,
+                        TRAY_DEFERRED_HIDE_TIMER_ID,
+                    );
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        tb.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                    );
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        tb.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                    let _ = windows::Win32::UI::WindowsAndMessaging::BringWindowToTop(tb.hwnd);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(tb.hwnd);
+                    let _ = tb.taskbar.AddTab(tb.hwnd);
+                }
+                tb.buttons_added = false;
+                tb.last_state = None;
+                if let Some(m) = WAKE_EGUI_CTX.get() {
+                    if let Ok(guard) = m.lock() {
+                        if let Some(ref ctx) = *guard {
+                            ctx.request_repaint();
+                        }
                     }
                 }
+            } else {
+                win_impl::restore_main_window_win();
             }
         }
     }

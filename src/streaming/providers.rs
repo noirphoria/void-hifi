@@ -133,6 +133,9 @@ impl ProviderTrack {
             codec: self.provider.codec_badge().to_string(),
             is_lossless: self.is_lossless,
             has_lrc: false,
+            file_size: 0,
+            file_mtime_secs: 0,
+            search_blob: String::new(),
         };
         t.normalize_artists();
         t
@@ -536,6 +539,9 @@ pub fn parse_itunes_album_lookup_json(
             codec: source_label.to_string(),
             is_lossless,
             has_lrc: false,
+            file_size: 0,
+            file_mtime_secs: 0,
+            search_blob: String::new(),
         };
         track.normalize_artists();
         entries.push((disc, num, track, cover_url));

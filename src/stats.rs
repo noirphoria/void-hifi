@@ -339,6 +339,9 @@ mod tests {
             codec: "FLAC".to_string(),
             is_lossless: true,
             has_lrc: false,
+            file_size: 0,
+            file_mtime_secs: 0,
+            search_blob: String::new(),
         }
     }
 

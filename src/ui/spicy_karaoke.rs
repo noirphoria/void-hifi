@@ -1,217 +1,28 @@
 use crate::lyrics::{LyricLine, LyricWordSpan, LyricsDocument};
 use crate::ui::spicy_bold_font;
-use eframe::{egui_glow, glow};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Galley, Painter, Pos2, Rect,
     RichText, Sense, Stroke, Ui, Vec2,
 };
-use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-const BLUR_VERT_SRC: &str = r#"#version 330 core
-void main() {
-    vec2 pos = vec2(
-        (gl_VertexID == 1) ? 3.0 : -1.0,
-        (gl_VertexID == 2) ? 3.0 : -1.0
-    );
-    gl_Position = vec4(pos, 0.0, 1.0);
-}
-"#;
-
-const BLUR_FRAG_SRC: &str = r#"#version 330 core
-precision highp float;
-
-uniform sampler2D u_tex;
-uniform vec2 u_texel_size;
-uniform vec2 u_dir;
-uniform float u_radius;
-uniform float u_intensity;
-uniform vec4 u_vp_px; // (left, top, right, bottom) in top-down pixels
-uniform float u_screen_h;
-uniform float u_apply_edge_mask;
-
-out vec4 out_color;
-
-void main() {
-    vec2 uv = gl_FragCoord.xy * u_texel_size;
-    vec2 step_uv = u_dir * u_texel_size * max(u_radius, 0.0) * 0.22;
-
-    // Smooth 13-tap Gaussian kernel (sigma ~ 2.4 in tap space)
-    const float w0 = 0.1460;
-    const float w1 = 0.1325;
-    const float w2 = 0.1055;
-    const float w3 = 0.0738;
-    const float w4 = 0.0453;
-    const float w5 = 0.0244;
-    const float w6 = 0.0115;
-
-    vec4 sum = texture(u_tex, uv) * w0;
-    sum += (texture(u_tex, uv + step_uv * 1.0) + texture(u_tex, uv - step_uv * 1.0)) * w1;
-    sum += (texture(u_tex, uv + step_uv * 2.0) + texture(u_tex, uv - step_uv * 2.0)) * w2;
-    sum += (texture(u_tex, uv + step_uv * 3.0) + texture(u_tex, uv - step_uv * 3.0)) * w3;
-    sum += (texture(u_tex, uv + step_uv * 4.0) + texture(u_tex, uv - step_uv * 4.0)) * w4;
-    sum += (texture(u_tex, uv + step_uv * 5.0) + texture(u_tex, uv - step_uv * 5.0)) * w5;
-    sum += (texture(u_tex, uv + step_uv * 6.0) + texture(u_tex, uv - step_uv * 6.0)) * w6;
-
-    float edge_mask = 1.0;
-    if (u_apply_edge_mask > 0.5) {
-        float y_top_down = u_screen_h - gl_FragCoord.y;
-        float vp_h = max(u_vp_px.w - u_vp_px.y, 1.0);
-        float rel_y = clamp((y_top_down - u_vp_px.y) / vp_h, 0.0, 1.0);
-        float top_fade = smoothstep(0.0, 0.13, rel_y);
-        float bot_fade = 1.0 - smoothstep(0.83, 1.0, rel_y);
-        edge_mask = top_fade * bot_fade;
-    }
-
-    out_color = sum * (u_intensity * edge_mask);
-}
-"#;
-
-struct SpicyBlurGpuState {
-    program: glow::Program,
-    vao: glow::VertexArray,
-    fbo_a: glow::Framebuffer,
-    tex_a: glow::Texture,
-    fbo_b: glow::Framebuffer,
-    tex_b: glow::Texture,
-    size_px: [i32; 2],
-    saved_target_fbo: i32,
-    fbo_ready: bool,
-}
-
-static GL_SPICY_BLUR_CACHE: OnceLock<Mutex<Option<Option<SpicyBlurGpuState>>>> = OnceLock::new();
-
-unsafe fn init_spicy_blur_gpu(gl: &glow::Context) -> Option<SpicyBlurGpuState> {
-    use glow::HasContext as _;
-    let program = gl.create_program().ok()?;
-    let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
-    gl.shader_source(vs, BLUR_VERT_SRC);
-    gl.compile_shader(vs);
-    if !gl.get_shader_compile_status(vs) {
-        gl.delete_shader(vs);
-        gl.delete_program(program);
-        return None;
-    }
-    let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
-    gl.shader_source(fs, BLUR_FRAG_SRC);
-    gl.compile_shader(fs);
-    if !gl.get_shader_compile_status(fs) {
-        gl.delete_shader(vs);
-        gl.delete_shader(fs);
-        gl.delete_program(program);
-        return None;
-    }
-    gl.attach_shader(program, vs);
-    gl.attach_shader(program, fs);
-    gl.link_program(program);
-    gl.detach_shader(program, vs);
-    gl.detach_shader(program, fs);
-    gl.delete_shader(vs);
-    gl.delete_shader(fs);
-    if !gl.get_program_link_status(program) {
-        gl.delete_program(program);
-        return None;
-    }
-
-    let vao = gl.create_vertex_array().ok()?;
-    let fbo_a = gl.create_framebuffer().ok()?;
-    let fbo_b = gl.create_framebuffer().ok()?;
-    let tex_a = gl.create_texture().ok()?;
-    let tex_b = gl.create_texture().ok()?;
-
-    for tex in [tex_a, tex_b] {
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-    }
-    gl.bind_texture(glow::TEXTURE_2D, None);
-
-    Some(SpicyBlurGpuState {
-        program,
-        vao,
-        fbo_a,
-        tex_a,
-        fbo_b,
-        tex_b,
-        size_px: [0, 0],
-        saved_target_fbo: 0,
-        fbo_ready: false,
-    })
-}
-
-unsafe fn ensure_fbo_size(gl: &glow::Context, st: &mut SpicyBlurGpuState, w: i32, h: i32) {
-    use glow::HasContext as _;
-    let w = w.max(1);
-    let h = h.max(1);
-    if st.size_px == [w, h] && st.fbo_ready {
-        return;
-    }
-    let prev_fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
-    let prev_fbo_opt = NonZeroU32::new(prev_fbo as u32).map(glow::NativeFramebuffer);
-
-    for (fbo, tex) in [(st.fbo_a, st.tex_a), (st.fbo_b, st.tex_b)] {
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA8 as i32,
-            w,
-            h,
-            0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(None),
-        );
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-        gl.framebuffer_texture_2d(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::TEXTURE_2D,
-            Some(tex),
-            0,
-        );
-    }
-    let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
-    gl.bind_texture(glow::TEXTURE_2D, None);
-    gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo_opt);
-    st.size_px = [w, h];
-    st.fbo_ready = ok;
+/// Marker emitted inside egui paint stream so the wgpu compositor can bracket
+/// depth-of-field / additive-glow lyric buckets and apply a half-res WGSL Gaussian blur.
+#[derive(Clone, Debug)]
+pub enum KaraokeBlurMarker {
+    Begin,
+    End {
+        viewport_rect: Rect,
+        blur_radius_px: f32,
+        intensity: f32,
+        additive_glow: bool,
+    },
 }
 
 fn emit_begin_offscreen_layer(painter: &Painter, viewport_rect: Rect) {
-    let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
-        let gl: &Arc<glow::Context> = glow_painter.gl();
-        let cache = GL_SPICY_BLUR_CACHE.get_or_init(|| Mutex::new(None));
-        let Ok(mut guard) = cache.lock() else {
-            return;
-        };
-        if guard.is_none() {
-            *guard = Some(unsafe { init_spicy_blur_gpu(gl) });
-        }
-        let Some(Some(ref mut st)) = *guard else {
-            return;
-        };
-
-        let w = info.screen_size_px[0] as i32;
-        let h = info.screen_size_px[1] as i32;
-        unsafe {
-            use glow::HasContext as _;
-            ensure_fbo_size(gl, st, w, h);
-            if !st.fbo_ready {
-                return;
-            }
-            st.saved_target_fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(st.fbo_a));
-            gl.disable(glow::SCISSOR_TEST);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-        }
-    });
     painter.add(egui::PaintCallback {
         rect: viewport_rect,
-        callback: Arc::new(cb),
+        callback: Arc::new(KaraokeBlurMarker::Begin),
     });
 }
 
@@ -222,104 +33,14 @@ fn emit_composite_blurred_layer(
     intensity: f32,
     additive_glow: bool,
 ) {
-    let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
-        let gl: &Arc<glow::Context> = glow_painter.gl();
-        let cache = GL_SPICY_BLUR_CACHE.get_or_init(|| Mutex::new(None));
-        let Ok(guard) = cache.lock() else {
-            return;
-        };
-        let Some(Some(ref st)) = *guard else {
-            return;
-        };
-        if !st.fbo_ready {
-            return;
-        }
-
-        let w = info.screen_size_px[0].max(1) as f32;
-        let h = info.screen_size_px[1].max(1) as f32;
-        let ppp = info.pixels_per_point;
-        let vp_px = [
-            viewport_rect.left() * ppp,
-            viewport_rect.top() * ppp,
-            viewport_rect.right() * ppp,
-            viewport_rect.bottom() * ppp,
-        ];
-        let target_fbo = NonZeroU32::new(st.saved_target_fbo as u32).map(glow::NativeFramebuffer);
-
-        unsafe {
-            use glow::HasContext as _;
-            gl.use_program(Some(st.program));
-            gl.bind_vertex_array(Some(st.vao));
-            gl.active_texture(glow::TEXTURE0);
-
-            let set_1f = |name: &str, v: f32| {
-                if let Some(loc) = gl.get_uniform_location(st.program, name) {
-                    gl.uniform_1_f32(Some(&loc), v);
-                }
-            };
-            let set_2f = |name: &str, x: f32, y: f32| {
-                if let Some(loc) = gl.get_uniform_location(st.program, name) {
-                    gl.uniform_2_f32(Some(&loc), x, y);
-                }
-            };
-
-            if let Some(loc) = gl.get_uniform_location(st.program, "u_tex") {
-                gl.uniform_1_i32(Some(&loc), 0);
-            }
-            if let Some(loc) = gl.get_uniform_location(st.program, "u_vp_px") {
-                gl.uniform_4_f32(Some(&loc), vp_px[0], vp_px[1], vp_px[2], vp_px[3]);
-            }
-            set_2f("u_texel_size", 1.0 / w, 1.0 / h);
-            set_1f("u_radius", blur_radius_px * ppp);
-            set_1f("u_screen_h", h);
-
-            // Pass 1: Horizontal Gaussian blur (`fbo_a` -> `fbo_b`)
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(st.fbo_b));
-            gl.viewport(0, 0, w as i32, h as i32);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::BLEND);
-            gl.bind_texture(glow::TEXTURE_2D, Some(st.tex_a));
-            set_2f("u_dir", 1.0, 0.0);
-            set_1f("u_intensity", 1.0);
-            set_1f("u_apply_edge_mask", 0.0);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-            // Pass 2: Vertical Gaussian blur + edge fade (`fbo_b` -> saved target FBO)
-            gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
-            gl.viewport(0, 0, w as i32, h as i32);
-            gl.enable(glow::SCISSOR_TEST);
-            let sc_x = vp_px[0].floor().max(0.0) as i32;
-            let sc_y = (h - vp_px[3]).floor().max(0.0) as i32;
-            let sc_w = (vp_px[2] - vp_px[0]).ceil().max(1.0) as i32;
-            let sc_h = (vp_px[3] - vp_px[1]).ceil().max(1.0) as i32;
-            gl.scissor(sc_x, sc_y, sc_w, sc_h);
-
-            gl.enable(glow::BLEND);
-            if additive_glow {
-                gl.blend_func_separate(glow::ONE, glow::ONE, glow::ZERO, glow::ONE);
-            } else {
-                gl.blend_func_separate(
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ZERO,
-                    glow::ONE,
-                );
-            }
-
-            gl.bind_texture(glow::TEXTURE_2D, Some(st.tex_b));
-            set_2f("u_dir", 0.0, 1.0);
-            set_1f("u_intensity", intensity);
-            set_1f("u_apply_edge_mask", 1.0);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.bind_vertex_array(None);
-            gl.use_program(None);
-        }
-    });
     painter.add(egui::PaintCallback {
         rect: viewport_rect,
-        callback: Arc::new(cb),
+        callback: Arc::new(KaraokeBlurMarker::End {
+            viewport_rect,
+            blur_radius_px,
+            intensity,
+            additive_glow,
+        }),
     });
 }
 
@@ -356,6 +77,56 @@ struct MeasuredLine {
 pub struct SpicyKaraokeOutput {
     pub clicked_seek_secs: Option<f64>,
     pub animating: bool,
+    pub camera_vel: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutCacheKey {
+    lyrics_fingerprint: u64,
+    wrap_w_x10: i32,
+    base_sz_x10: i32,
+    bg_sz_x10: i32,
+    line_gap_x10: i32,
+    is_synced: bool,
+    font_sig: u64,
+}
+
+fn lyrics_fingerprint(docs: &LyricsDocument) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (docs.lines.len() as u64);
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+    };
+    mix(&[u8::from(docs.is_synced)]);
+    for l in &docs.lines {
+        mix(&l.time_secs.to_bits().to_le_bytes());
+        mix(&l.end_secs.to_bits().to_le_bytes());
+        mix(l.text.as_bytes());
+        mix(l.bg_text.as_bytes());
+        mix(&l.word_spans.len().to_le_bytes());
+        mix(&l.bg_spans.len().to_le_bytes());
+    }
+    h
+}
+
+fn font_metrics_signature(ctx: &Context, font_id: &FontId) -> u64 {
+    ctx.fonts(|f| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for bits in [
+            f.glyph_width(font_id, 'W').to_bits(),
+            f.glyph_width(font_id, 'g').to_bits(),
+            f.glyph_width(font_id, 'i').to_bits(),
+            f.glyph_width(font_id, 'Я').to_bits(),
+            f.row_height(font_id).to_bits(),
+        ] {
+            h ^= bits as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    })
 }
 
 pub struct SpicyKaraokeState {
@@ -363,11 +134,20 @@ pub struct SpicyKaraokeState {
     line_count: usize,
     camera_y: f32,
     camera_vel: f32,
+    manual_target_y: f32,
     manual_cooldown: f32,
     last_active_idx: Option<usize>,
     transition_elapsed: f32,
     positions_initialized: bool,
     motions: Vec<SpicyLineMotion>,
+    interlude_slot_idx: Option<usize>,
+    interlude_expand: f32,
+    interlude_expand_vel: f32,
+    last_interlude_timing: Option<(f64, f64)>,
+    layout_cache_key: Option<LayoutCacheKey>,
+    cached_lines: Vec<MeasuredLine>,
+    #[cfg(test)]
+    pub layout_cache_rebuilds: u64,
 }
 
 impl Default for SpicyKaraokeState {
@@ -383,11 +163,20 @@ impl SpicyKaraokeState {
             line_count: 0,
             camera_y: 0.0,
             camera_vel: 0.0,
+            manual_target_y: 0.0,
             manual_cooldown: 0.0,
             last_active_idx: None,
             transition_elapsed: 0.0,
             positions_initialized: false,
             motions: Vec::new(),
+            interlude_slot_idx: None,
+            interlude_expand: 0.0,
+            interlude_expand_vel: 0.0,
+            last_interlude_timing: None,
+            layout_cache_key: None,
+            cached_lines: Vec::new(),
+            #[cfg(test)]
+            layout_cache_rebuilds: 0,
         }
     }
 
@@ -396,11 +185,18 @@ impl SpicyKaraokeState {
         self.line_count = line_count;
         self.camera_y = 0.0;
         self.camera_vel = 0.0;
+        self.manual_target_y = 0.0;
         self.manual_cooldown = 0.0;
         self.last_active_idx = None;
         self.transition_elapsed = 0.0;
         self.positions_initialized = false;
         self.motions = vec![SpicyLineMotion::default(); line_count];
+        self.interlude_slot_idx = None;
+        self.interlude_expand = 0.0;
+        self.interlude_expand_vel = 0.0;
+        self.last_interlude_timing = None;
+        self.layout_cache_key = None;
+        self.cached_lines.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -435,10 +231,12 @@ impl SpicyKaraokeState {
         let wrap_w_safe = (wrap_w * 0.94).max(76.0);
         let col_left = viewport_rect.left() + ((avail_w - max_col_w) * 0.5).max(0.0);
 
+        let is_synced = docs.is_synced;
         let base_sz = (wrap_w * 0.078).clamp(
             if compact { 22.0 } else { 28.0 },
             if compact { 32.0 } else { 44.0 },
-        ) * font_mul;
+        ) * font_mul
+            * if is_synced { 1.0 } else { 0.80 };
         let font_id = spicy_bold_font(base_sz);
         let line_step_h = (base_sz * 1.18).max(22.0);
         let bg_sz = (base_sz * 0.72).clamp(13.0, 29.0);
@@ -448,64 +246,140 @@ impl SpicyKaraokeState {
 
         let adj_time = docs.adjusted_time(pos_secs);
         let active_idx = docs.active_index_at(pos_secs);
-        let interlude_now = docs.active_interlude_at(pos_secs);
-        let focus_idx = docs.center_focus_index(pos_secs).min(line_count.saturating_sub(1));
-        let is_synced = docs.is_synced;
-
-        // Measure all lines with ONE stable layout -> ZERO jump on line transitions!
-        let anchor_offset = viewport_h * 0.50;
-        let base_painter = ui.painter_at(viewport_rect);
-        let mut measured: Vec<MeasuredLine> = Vec::with_capacity(line_count);
-        let mut cursor_y = if is_synced { anchor_offset } else { 28.0_f32 };
-
-        for (i, line) in docs.lines.iter().enumerate() {
-            let next_ts = docs
+        let interlude_now = docs.active_interlude_at(pos_secs).filter(|(idx, _, _)| {
+            !docs
                 .lines
-                .get(i + 1)
-                .map(|nl| nl.time_secs)
-                .unwrap_or(line.time_secs + 3.2);
-            let spans = effective_line_spans(line, next_ts, is_synced);
-            let is_pure_dots = line.text.trim() == "• • •";
+                .get(*idx)
+                .is_some_and(|l| l.text.trim() == "• • •")
+                && !(*idx > 0
+                    && docs
+                        .lines
+                        .get(*idx - 1)
+                        .is_some_and(|l| l.text.trim() == "• • •"))
+        });
+        let focus_idx = docs.center_focus_index(pos_secs).min(line_count.saturating_sub(1));
 
-            let (lead_rows, lead_h) = if is_pure_dots {
-                (Vec::new(), (base_sz * 1.45).clamp(32.0, 56.0))
-            } else {
-                let rows = layout_span_rows(&base_painter, &spans, &font_id, wrap_w_safe);
-                let h = (rows.len().max(1) as f32) * line_step_h;
-                (rows, h)
-            };
-
-            let bg_spans = line.bg_spans.clone();
-            let (bg_rows, bg_h) = if !bg_spans.is_empty() {
-                let rows = layout_span_rows(&base_painter, &bg_spans, &bg_font_id, wrap_w_safe);
-                let h = 5.0 + (rows.len() as f32) * bg_step_h;
-                (rows, h)
-            } else if !line.bg_text.is_empty() {
-                let synth_bg = crate::lyrics::synthesize_proportional_word_spans(
-                    &line.bg_text,
-                    line.time_secs,
-                    line.end_secs.max(next_ts),
-                );
-                let rows = layout_span_rows(&base_painter, &synth_bg, &bg_font_id, wrap_w_safe);
-                let h = 5.0 + (rows.len() as f32) * bg_step_h;
-                (rows, h)
-            } else {
-                (Vec::new(), 0.0)
-            };
-
-            let block_h = lead_h + bg_h;
-            measured.push(MeasuredLine {
-                spans,
-                lead_rows,
-                bg_spans,
-                bg_rows,
-                lead_h,
-                block_h,
-                base_y: cursor_y,
-                is_pure_dots,
-            });
-            cursor_y += block_h + line_gap;
+        let mut interlude_anim = false;
+        if let Some((idx, gs, ge)) = interlude_now {
+            if self.interlude_slot_idx != Some(idx) {
+                self.interlude_slot_idx = Some(idx);
+                self.interlude_expand = 0.0;
+                self.interlude_expand_vel = 0.0;
+            }
+            self.last_interlude_timing = Some((gs, ge));
         }
+        let inter_target = if interlude_now.is_some() { 1.0_f32 } else { 0.0_f32 };
+        if (self.interlude_expand - inter_target).abs() > 0.004
+            || self.interlude_expand_vel.abs() > 0.01
+        {
+            let omega = 7.5_f32;
+            let diff = inter_target - self.interlude_expand;
+            let acc = omega * omega * diff - 2.0 * omega * self.interlude_expand_vel;
+            self.interlude_expand_vel += acc * dt;
+            self.interlude_expand =
+                (self.interlude_expand + self.interlude_expand_vel * dt).clamp(0.0, 1.0);
+            interlude_anim = true;
+        } else {
+            self.interlude_expand = inter_target;
+            self.interlude_expand_vel = 0.0;
+            if interlude_now.is_none() {
+                self.interlude_slot_idx = None;
+                self.last_interlude_timing = None;
+            }
+        }
+        let interlude_row_h = (base_sz * 1.35).clamp(32.0, 54.0);
+        let interlude_slot_total_h = (interlude_row_h + line_gap) * self.interlude_expand;
+
+        // Cached layout: only re-run ab_glyph text shaping when lyrics, width, font, or size actually change!
+        let anchor_offset = viewport_h * 0.50;
+        let cache_key = LayoutCacheKey {
+            lyrics_fingerprint: lyrics_fingerprint(docs),
+            wrap_w_x10: (wrap_w_safe * 10.0).round() as i32,
+            base_sz_x10: (base_sz * 10.0).round() as i32,
+            bg_sz_x10: (bg_sz * 10.0).round() as i32,
+            line_gap_x10: (line_gap * 10.0).round() as i32,
+            is_synced,
+            font_sig: font_metrics_signature(ctx, &font_id),
+        };
+
+        if self.layout_cache_key != Some(cache_key) || self.cached_lines.len() != line_count {
+            let base_painter = ui.painter_at(viewport_rect);
+            self.cached_lines.clear();
+            self.cached_lines.reserve(line_count);
+            for (i, line) in docs.lines.iter().enumerate() {
+                let next_ts = docs
+                    .lines
+                    .get(i + 1)
+                    .map(|nl| nl.time_secs)
+                    .unwrap_or(line.time_secs + 3.2);
+                let raw_spans = effective_line_spans(line, next_ts, is_synced);
+                let is_pure_dots = line.text.trim() == "• • •";
+
+                let (spans, lead_rows, lead_h) = if is_pure_dots {
+                    (Vec::new(), Vec::new(), (base_sz * 1.45).clamp(32.0, 56.0))
+                } else {
+                    let norm_spans =
+                        split_overlong_spans(&base_painter, &raw_spans, &font_id, wrap_w_safe);
+                    let rows = layout_span_rows(&base_painter, &norm_spans, &font_id, wrap_w_safe);
+                    let h = (rows.len().max(1) as f32) * line_step_h;
+                    (norm_spans, rows, h)
+                };
+
+                let raw_bg_spans = if !line.bg_spans.is_empty() {
+                    line.bg_spans.clone()
+                } else if !line.bg_text.is_empty() {
+                    crate::lyrics::synthesize_proportional_word_spans(
+                        &line.bg_text,
+                        line.time_secs,
+                        line.end_secs.max(next_ts),
+                    )
+                } else {
+                    Vec::new()
+                };
+                let (bg_spans, bg_rows, bg_h) = if !raw_bg_spans.is_empty() {
+                    let norm_bg = split_overlong_spans(
+                        &base_painter,
+                        &raw_bg_spans,
+                        &bg_font_id,
+                        wrap_w_safe,
+                    );
+                    let rows = layout_span_rows(&base_painter, &norm_bg, &bg_font_id, wrap_w_safe);
+                    let h = 5.0 + (rows.len() as f32) * bg_step_h;
+                    (norm_bg, rows, h)
+                } else {
+                    (Vec::new(), Vec::new(), 0.0)
+                };
+
+                let block_h = lead_h + bg_h;
+                self.cached_lines.push(MeasuredLine {
+                    spans,
+                    lead_rows,
+                    bg_spans,
+                    bg_rows,
+                    lead_h,
+                    block_h,
+                    base_y: 0.0,
+                    is_pure_dots,
+                });
+            }
+            self.layout_cache_key = Some(cache_key);
+            #[cfg(test)]
+            {
+                self.layout_cache_rebuilds += 1;
+            }
+        }
+
+        let mut cursor_y = if is_synced { anchor_offset } else { 28.0_f32 };
+        let mut interlude_base_y: Option<f32> = None;
+        for (i, ml) in self.cached_lines.iter_mut().enumerate() {
+            if self.interlude_slot_idx == Some(i) && interlude_slot_total_h > 0.5 {
+                interlude_base_y = Some(cursor_y);
+                cursor_y += interlude_slot_total_h;
+            }
+            ml.base_y = cursor_y;
+            cursor_y += ml.block_h + line_gap;
+        }
+        let measured = &self.cached_lines;
         let total_content_h =
             cursor_y + if is_synced { anchor_offset } else { viewport_h * 0.35 };
 
@@ -527,23 +401,52 @@ impl SpicyKaraokeState {
             self.transition_elapsed += dt;
         }
 
-        // Mouse wheel manual scroll
+        let max_cam = (total_content_h - viewport_h).max(0.0);
+        // Mouse wheel + anchored middle-button drag manual scroll (continues outside pane)
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let pointer_in_vp = pointer_pos.map(|p| viewport_rect.contains(p)).unwrap_or(false);
+        let mut mid_pan_dy = 0.0_f32;
+        let pan_delta_key = egui::Id::new("void_mid_pan_delta");
+        let pan_target_key = egui::Id::new("void_mid_pan_target_id");
+        let my_lyr_id = egui::Id::new("void_mid_pan_sa").with("spicy_karaoke_lyrics");
+        if let Some(pan) = ctx.data(|d| d.get_temp::<crate::ui::AnchoredMidPan>(pan_delta_key)) {
+            let locked = ctx
+                .data(|d| d.get_temp::<Option<egui::Id>>(pan_target_key))
+                .flatten();
+            let layer_ok = pan
+                .layer
+                .filter(|l| l.order != egui::Order::Tooltip)
+                .map_or(true, |l| l == ui.layer_id());
+            let should_claim = match locked {
+                Some(id) => id == my_lyr_id,
+                None => layer_ok && viewport_rect.contains(pan.anchor),
+            };
+            if should_claim {
+                if locked.is_none() {
+                    ctx.data_mut(|d| d.insert_temp(pan_target_key, Some(my_lyr_id)));
+                }
+                mid_pan_dy = pan.delta.y;
+                ctx.data_mut(|d| d.remove_temp::<crate::ui::AnchoredMidPan>(pan_delta_key));
+            }
+        }
         let wheel_dy = if pointer_in_vp {
             ctx.input(|i| {
-                if i.smooth_scroll_delta.y.abs() > 0.1 {
-                    i.smooth_scroll_delta.y
-                } else {
+                if i.raw_scroll_delta.y.abs() > 0.05 {
                     i.raw_scroll_delta.y
+                } else {
+                    i.smooth_scroll_delta.y
                 }
             })
         } else {
             0.0
         };
-        if wheel_dy.abs() > 0.1 {
-            self.manual_cooldown = 4.2;
-            self.camera_vel = -wheel_dy * 12.0;
+        if mid_pan_dy.abs() > 0.001 || wheel_dy.abs() > 0.05 {
+            if self.manual_cooldown <= 0.0 {
+                self.manual_target_y = self.camera_y;
+            }
+            self.manual_cooldown = 4.5;
+            self.manual_target_y =
+                (self.manual_target_y - mid_pan_dy - wheel_dy * 1.65).clamp(0.0, max_cam);
             for m in &mut self.motions {
                 m.stagger_delay = 0.0;
             }
@@ -552,12 +455,20 @@ impl SpicyKaraokeState {
             self.manual_cooldown = (self.manual_cooldown - dt).max(0.0);
         }
 
-        let mut animating = false;
-        let max_cam = (total_content_h - viewport_h).max(0.0);
+        let mut animating = interlude_anim;
         if !self.positions_initialized && !measured.is_empty() {
             if is_synced && focus_idx < measured.len() {
-                let focus_center = measured[focus_idx].base_y + measured[focus_idx].block_h * 0.5;
+                let focus_center = if interlude_now.is_some() {
+                    interlude_base_y
+                        .map(|iy| iy + (interlude_row_h * self.interlude_expand) * 0.5)
+                        .unwrap_or_else(|| {
+                            measured[focus_idx].base_y + measured[focus_idx].block_h * 0.5
+                        })
+                } else {
+                    measured[focus_idx].base_y + measured[focus_idx].block_h * 0.5
+                };
                 self.camera_y = (focus_center - anchor_offset).clamp(0.0, max_cam);
+                self.manual_target_y = self.camera_y;
                 self.camera_vel = 0.0;
             }
             for (i, m) in self.motions.iter_mut().enumerate() {
@@ -567,8 +478,17 @@ impl SpicyKaraokeState {
             }
             self.positions_initialized = true;
         }
+        let mut out_camera_vel = 0.0_f32;
         if is_synced && self.manual_cooldown <= 0.0 && focus_idx < measured.len() {
-            let focus_center = measured[focus_idx].base_y + measured[focus_idx].block_h * 0.5;
+            let focus_center = if interlude_now.is_some() {
+                interlude_base_y
+                    .map(|iy| iy + (interlude_row_h * self.interlude_expand) * 0.5)
+                    .unwrap_or_else(|| {
+                        measured[focus_idx].base_y + measured[focus_idx].block_h * 0.5
+                    })
+            } else {
+                measured[focus_idx].base_y + measured[focus_idx].block_h * 0.5
+            };
             let target_cam = (focus_center - anchor_offset).clamp(0.0, max_cam);
             let omega = 6.2_f32;
             let diff = target_cam - self.camera_y;
@@ -576,24 +496,25 @@ impl SpicyKaraokeState {
                 let acc = omega * omega * diff - 2.0 * omega * self.camera_vel;
                 self.camera_vel += acc * dt;
                 self.camera_y = (self.camera_y + self.camera_vel * dt).clamp(0.0, max_cam);
+                out_camera_vel = self.camera_vel;
                 animating = true;
             } else {
                 self.camera_y = target_cam;
                 self.camera_vel = 0.0;
             }
         } else {
-            if self.camera_vel.abs() > 0.2 {
-                self.camera_y = (self.camera_y + self.camera_vel * dt).clamp(0.0, max_cam);
-                self.camera_vel *= (-10.0 * dt).exp();
+            self.manual_target_y = self.manual_target_y.clamp(0.0, max_cam);
+            let diff = self.manual_target_y - self.camera_y;
+            if diff.abs() > 0.25 {
+                self.camera_y = (self.camera_y + diff * (1.0 - (-16.0 * dt).exp())).clamp(0.0, max_cam);
+                out_camera_vel = diff * 14.0;
                 animating = true;
             } else {
-                self.camera_vel = 0.0;
+                self.camera_y = self.manual_target_y;
             }
-            if !is_synced && line_count > 0 {
-                // Static lyrics stay at top unless scrolled
-                self.camera_y = self.camera_y.clamp(0.0, max_cam);
-            }
+            self.camera_vel = 0.0;
         }
+        let camera_vel = out_camera_vel.clamp(-2800.0, 2800.0);
 
         // Initialize or step per-line springs (with cascade stagger delay!)
         for (i, m) in self.motions.iter_mut().enumerate() {
@@ -836,30 +757,87 @@ impl SpicyKaraokeState {
             );
         }
 
-        // Pass 4: Real GPU letter-exact additive glow for active lines & interlude dots
-        if !perf_mode && (!active_indices.is_empty() || interlude_now.is_some()) {
-            emit_begin_offscreen_layer(&painter, viewport_rect);
-            if let Some((inter_idx, gap_s, gap_e)) = interlude_now {
+        let interlude_draw_box: Option<(usize, f64, f64, Rect, Rect)> = if self.interlude_expand > 0.06
+        {
+            if let (Some(inter_idx), Some((gap_s, gap_e))) = (
+                self.interlude_slot_idx,
+                interlude_now
+                    .map(|(_, s, e)| (s, e))
+                    .or(self.last_interlude_timing),
+            ) {
                 if inter_idx < measured.len() && inter_idx < self.motions.len() {
-                    let row_top = top_origin + self.motions[inter_idx].y_pos - (base_sz * 1.45) - 6.0;
-                    let d_rect = Rect::from_min_size(
-                        Pos2::new(col_left, row_top),
-                        Vec2::new(max_col_w, base_sz * 1.4),
-                    );
-                    paint_interlude_dots(
-                        &painter,
-                        d_rect,
-                        h_inset,
-                        docs.lines[inter_idx].opposite_aligned,
-                        base_sz,
-                        adj_time,
-                        gap_s,
-                        gap_e,
-                        ink_rgb,
-                        1.0,
-                        true,
-                    );
+                    if inter_idx > 0 {
+                        let prev_bottom = top_origin
+                            + self.motions[inter_idx - 1].y_pos
+                            + measured[inter_idx - 1].block_h;
+                        let next_top = top_origin + self.motions[inter_idx].y_pos;
+                        let avail_h = (next_top - prev_bottom).max(0.0);
+                        if avail_h >= 16.0 {
+                            let gap_mid = (prev_bottom + next_top) * 0.5;
+                            let d_rect = Rect::from_center_size(
+                                Pos2::new(col_left + max_col_w * 0.5, gap_mid),
+                                Vec2::new(max_col_w, interlude_row_h.min(avail_h)),
+                            );
+                            let clip_top = prev_bottom.max(viewport_rect.top());
+                            let clip_bot = next_top.min(viewport_rect.bottom());
+                            if clip_bot > clip_top + 2.0 {
+                                let clip_r = Rect::from_min_max(
+                                    Pos2::new(col_left, clip_top),
+                                    Pos2::new(col_left + max_col_w, clip_bot),
+                                );
+                                Some((inter_idx, gap_s, gap_e, d_rect, clip_r))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        let next_top = top_origin + self.motions[0].y_pos;
+                        let slot_cy = next_top - (line_gap + interlude_row_h * 0.5) * self.interlude_expand;
+                        let d_rect = Rect::from_center_size(
+                            Pos2::new(col_left + max_col_w * 0.5, slot_cy),
+                            Vec2::new(max_col_w, interlude_row_h),
+                        );
+                        let clip_bot = next_top.min(viewport_rect.bottom());
+                        if clip_bot > viewport_rect.top() + 2.0 {
+                            let clip_r = Rect::from_min_max(
+                                Pos2::new(col_left, viewport_rect.top()),
+                                Pos2::new(col_left + max_col_w, clip_bot),
+                            );
+                            Some((inter_idx, gap_s, gap_e, d_rect, clip_r))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
                 }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Pass 4: Real GPU letter-exact additive glow for active lines & interlude dots
+        if !perf_mode && (!active_indices.is_empty() || interlude_draw_box.is_some()) {
+            emit_begin_offscreen_layer(&painter, viewport_rect);
+            if let Some((inter_idx, gap_s, gap_e, d_rect, clip_r)) = interlude_draw_box {
+                let clip_p = painter.with_clip_rect(clip_r);
+                paint_interlude_dots(
+                    &clip_p,
+                    d_rect,
+                    h_inset,
+                    docs.lines[inter_idx].opposite_aligned,
+                    base_sz,
+                    adj_time,
+                    gap_s,
+                    gap_e,
+                    ink_rgb,
+                    self.interlude_expand,
+                    true,
+                );
             }
             for &i in &active_indices {
                 let ml = &measured[i];
@@ -907,29 +885,25 @@ impl SpicyKaraokeState {
         }
 
         // Pass 5: Crisp Foreground active lines + active interlude dots
-        if let Some((inter_idx, gap_s, gap_e)) = interlude_now {
-            if inter_idx < measured.len() && inter_idx < self.motions.len() {
-                let row_top = top_origin + self.motions[inter_idx].y_pos - (base_sz * 1.45) - 6.0;
-                let d_rect = Rect::from_min_size(
-                    Pos2::new(col_left, row_top),
-                    Vec2::new(max_col_w, base_sz * 1.4),
-                );
-                let edge_m = viewport_edge_mask(d_rect.center().y, viewport_rect);
-                paint_interlude_dots(
-                    &painter,
-                    d_rect,
-                    h_inset,
-                    docs.lines[inter_idx].opposite_aligned,
-                    base_sz,
-                    adj_time,
-                    gap_s,
-                    gap_e,
-                    ink_rgb,
-                    edge_m,
-                    false,
-                );
-                animating = true;
-            }
+        if let Some((inter_idx, gap_s, gap_e, d_rect, clip_r)) = interlude_draw_box {
+            let edge_m = viewport_edge_mask(d_rect.center().y, viewport_rect);
+            let clip_p = painter.with_clip_rect(clip_r);
+            paint_interlude_dots(
+                &clip_p,
+                d_rect,
+                h_inset,
+                docs.lines[inter_idx].opposite_aligned,
+                base_sz,
+                adj_time,
+                gap_s,
+                gap_e,
+                ink_rgb,
+                edge_m * self.interlude_expand,
+                false,
+            );
+            animating = true;
+        } else if interlude_now.is_some() {
+            animating = true;
         }
 
         for &i in &active_indices {
@@ -1064,6 +1038,7 @@ impl SpicyKaraokeState {
             );
             if resp.clicked() {
                 self.manual_cooldown = 0.0;
+                self.camera_vel = 0.0;
                 animating = true;
             }
         }
@@ -1071,6 +1046,7 @@ impl SpicyKaraokeState {
         SpicyKaraokeOutput {
             clicked_seek_secs,
             animating,
+            camera_vel,
         }
     }
 }
@@ -1089,13 +1065,77 @@ fn effective_line_spans(line: &LyricLine, next_ts: f64, is_synced: bool) -> Vec<
             line.end_secs.max(next_ts),
         )
     } else {
-        vec![LyricWordSpan {
-            start_secs: 0.0,
-            end_secs: 1.0,
-            text: line.text.clone(),
-            is_part_of_word: false,
-        }]
+        crate::lyrics::synthesize_proportional_word_spans(&line.text, 0.0, 1.0)
     }
+}
+
+fn split_overlong_spans(
+    painter: &Painter,
+    spans: &[LyricWordSpan],
+    font_id: &FontId,
+    wrap_w: f32,
+) -> Vec<LyricWordSpan> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let measure_w = |txt: &str| -> f32 {
+        painter
+            .layout_no_wrap(txt.to_string(), font_id.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let mut out = Vec::with_capacity(spans.len());
+    let mut grp: Vec<&LyricWordSpan> = Vec::new();
+    for sp in spans {
+        grp.push(sp);
+        if !sp.is_part_of_word {
+            let grp_w: f32 = grp.iter().map(|s| measure_w(&s.text)).sum();
+            if grp_w <= wrap_w {
+                out.extend(grp.drain(..).cloned());
+            } else {
+                for gsp in grp.drain(..) {
+                    if measure_w(&gsp.text) <= wrap_w || gsp.text.chars().count() <= 1 {
+                        out.push(gsp.clone());
+                        continue;
+                    }
+                    let total_chars = gsp.text.chars().count().max(1) as f64;
+                    let dt = gsp.end_secs - gsp.start_secs;
+                    let mut cur = String::new();
+                    let mut start_ch = 0usize;
+                    let mut cur_ch = 0usize;
+                    for ch in gsp.text.chars() {
+                        let cand = format!("{cur}{ch}");
+                        if !cur.is_empty() && measure_w(&cand) > wrap_w {
+                            let s0 = gsp.start_secs + dt * (start_ch as f64 / total_chars);
+                            let s1 = gsp.start_secs + dt * (cur_ch as f64 / total_chars);
+                            out.push(LyricWordSpan {
+                                start_secs: s0,
+                                end_secs: s1.max(s0 + 0.01),
+                                text: std::mem::take(&mut cur),
+                                is_part_of_word: false,
+                            });
+                            start_ch = cur_ch;
+                        }
+                        cur.push(ch);
+                        cur_ch += 1;
+                    }
+                    if !cur.is_empty() {
+                        let s0 = gsp.start_secs + dt * (start_ch as f64 / total_chars);
+                        out.push(LyricWordSpan {
+                            start_secs: s0,
+                            end_secs: gsp.end_secs.max(s0 + 0.01),
+                            text: cur,
+                            is_part_of_word: gsp.is_part_of_word,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !grp.is_empty() {
+        out.extend(grp.into_iter().cloned());
+    }
+    out
 }
 
 fn layout_span_rows(
@@ -1421,18 +1461,23 @@ fn paint_active_rows_group(
             let bounce = spicy_word_bounce(adj_time, w_start, w_end);
 
             if glow_pass {
-                // Only draw glowing letters for actively singing or settling words
+                // Keep sung words on the active line softly glowing while actively singing word peaks at 1.0
                 let singing_now = adj_time > w_start - 0.04 && adj_time < w_end + 0.28;
-                if !singing_now || sp.text.trim().is_empty() {
+                let already_sung = adj_time >= w_end + 0.28;
+                if (!singing_now && !already_sung) || sp.text.trim().is_empty() {
                     continue;
                 }
-                let u = ((adj_time - w_start) / w_dur).clamp(0.0, 1.0) as f32;
-                let glow_env = if u < 0.16 {
-                    u / 0.16
-                } else if adj_time <= w_end {
-                    1.0
+                let glow_env = if adj_time >= w_end + 0.28 {
+                    0.38
                 } else {
-                    (1.0 - (adj_time - w_end) / 0.28).clamp(0.0, 1.0) as f32
+                    let u = ((adj_time - w_start) / w_dur).clamp(0.0, 1.0) as f32;
+                    if u < 0.16 {
+                        u / 0.16
+                    } else if adj_time <= w_end {
+                        1.0
+                    } else {
+                        ((1.0 - (adj_time - w_end) / 0.28) as f32).clamp(0.38, 1.0)
+                    }
                 };
                 if glow_env > 0.02 {
                     let g_boost = if w_dur >= 0.55 { 1.0 } else { 0.72 };
@@ -1731,10 +1776,131 @@ fn paint_interlude_dots(
         let wave_y = -((adj_time as f32 * 2.6 + idx as f32 * 1.15).sin()) * r_base * 0.35 * env;
         let center = Pos2::new(start_x + idx as f32 * spacing, cy + wave_y);
         let a = if glow_only {
-            0.85 * frac * env
+            0.85 * frac * env * edge_mask
         } else {
             (0.28 + 0.72 * frac) * env * edge_mask
         };
         painter.circle_filled(center, r, spicy_ink(ink_rgb, a));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsynced_effective_line_spans_tokenizes_words() {
+        let line = LyricLine {
+            time_secs: 0.0,
+            end_secs: 0.0,
+            text: "Every flicker settles into calm gold light".to_string(),
+            word_spans: Vec::new(),
+            bg_text: String::new(),
+            bg_spans: Vec::new(),
+            opposite_aligned: false,
+            has_explicit_end: false,
+        };
+        let spans = effective_line_spans(&line, 10.0, false);
+        assert!(spans.len() > 1, "unsynced line should tokenize into multiple words");
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, line.text);
+    }
+
+    #[test]
+    fn split_overlong_spans_wraps_long_word_inside_bounds() {
+        let ctx = egui::Context::default();
+        let long_word = "supercalifragilisticexpialidociousunbrokenlongstring";
+        let spans = vec![LyricWordSpan {
+            start_secs: 0.0,
+            end_secs: 2.0,
+            text: long_word.to_string(),
+            is_part_of_word: false,
+        }];
+        let mut split_count = 0usize;
+        let mut joined = String::new();
+        let mut max_piece_w = 0.0_f32;
+        let wrap_w = 90.0_f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let font_id = FontId::proportional(20.0);
+            let pieces = split_overlong_spans(&painter, &spans, &font_id, wrap_w);
+            split_count = pieces.len();
+            for p in &pieces {
+                joined.push_str(&p.text);
+                let w = painter
+                    .layout_no_wrap(p.text.clone(), font_id.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                max_piece_w = max_piece_w.max(w);
+            }
+        });
+        assert!(split_count > 1, "overlong word should split into multiple segments");
+        assert_eq!(joined, long_word);
+        assert!(max_piece_w <= wrap_w + 1.0, "piece width {max_piece_w} exceeded {wrap_w}");
+    }
+
+    #[test]
+    fn layout_cache_hits_same_width_and_invalidates_on_resize() {
+        let ctx = egui::Context::default();
+        crate::ui::apply_font_choice(&ctx, crate::i18n::FontChoice::SoftSans);
+        let docs = LyricsDocument {
+            is_synced: true,
+            source_label: String::new(),
+            user_offset_secs: 0.0,
+            attribution: None,
+            lines: vec![
+                LyricLine {
+                    time_secs: 1.0,
+                    end_secs: 3.0,
+                    text: "First synced line".to_string(),
+                    word_spans: Vec::new(),
+                    bg_text: String::new(),
+                    bg_spans: Vec::new(),
+                    opposite_aligned: false,
+                    has_explicit_end: true,
+                },
+                LyricLine {
+                    time_secs: 3.5,
+                    end_secs: 6.0,
+                    text: "Second synced line".to_string(),
+                    word_spans: Vec::new(),
+                    bg_text: String::new(),
+                    bg_spans: Vec::new(),
+                    opposite_aligned: false,
+                    has_explicit_end: true,
+                },
+            ],
+        };
+        let mut st = SpicyKaraokeState::new();
+        for (frame_idx, width) in [720.0_f32, 720.0_f32, 720.0_f32, 500.0_f32]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = st.draw(
+                            ui,
+                            ctx,
+                            &docs,
+                            1,
+                            1.5 + frame_idx as f64 * 0.1,
+                            0.016,
+                            false,
+                            1.0,
+                            false,
+                            Color32::WHITE,
+                            [255, 255, 255],
+                            "Back",
+                        );
+                    });
+                },
+            );
+        }
+        assert_eq!(st.layout_cache_rebuilds, 2);
     }
 }

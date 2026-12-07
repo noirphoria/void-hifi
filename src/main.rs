@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod app;
 mod audio;
 mod config;
 mod discord_rpc;
 mod error_log;
+mod gpu;
 mod i18n;
 mod lyrics;
 mod models;
@@ -12,13 +16,11 @@ mod scanner;
 mod stats;
 mod streaming;
 mod taskbar;
+mod taskbar_widget;
 mod ui;
 mod updater;
 
-use app::VoidHiFiApp;
-use egui::{IconData, ViewportBuilder};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 fn parse_screenshot_dir() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
@@ -34,46 +36,33 @@ fn parse_screenshot_dir() -> Option<PathBuf> {
     None
 }
 
-fn main() -> eframe::Result<()> {
+#[cfg(target_os = "windows")]
+fn harden_windows_dll_search_order() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::{
+        LoadLibraryExW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    // Prevent proxy/injector DLLs sitting next to the exe (e.g. OptiScaler d3d12.dll / dxgi.dll
+    // on Desktop) from hijacking wgpu's GPU initialization.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = LoadLibraryExW(w!("dxgi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = LoadLibraryExW(w!("d3d12.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = LoadLibraryExW(w!("vulkan-1.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "windows")]
+    harden_windows_dll_search_order();
     error_log::install_panic_hook();
     let screenshot_dir = parse_screenshot_dir();
-    let icon_rgba = ui::icons::generate_void_v_icon_rgba(64);
-    let app_icon = Arc::new(IconData {
-        rgba: icon_rgba,
-        width: 64,
-        height: 64,
-    });
-
-    #[cfg(target_os = "macos")]
-    let viewport = ViewportBuilder::default()
-        .with_title("VOID")
-        .with_icon(app_icon)
-        .with_decorations(true)
-        .with_transparent(false)
-        .with_fullsize_content_view(true)
-        .with_title_shown(false)
-        .with_titlebar_shown(false)
-        .with_titlebar_buttons_shown(true)
-        .with_inner_size([1120.0, 700.0])
-        .with_min_inner_size([310.0, 330.0]);
-
-    #[cfg(not(target_os = "macos"))]
-    let viewport = ViewportBuilder::default()
-        .with_title("VOID")
-        .with_icon(app_icon)
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_inner_size([1120.0, 700.0])
-        .with_min_inner_size([310.0, 330.0]);
-
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "VOID",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(VoidHiFiApp::new_with_mode(cc, screenshot_dir)))),
-    )
+    if screenshot_dir.is_some() {
+        config::disable_disk_writes();
+    } else if !taskbar::acquire_single_instance_or_activate() {
+        return;
+    }
+    if let Err(err) = gpu::runner::run_void_app(screenshot_dir) {
+        error_log::record("main.runner", &err);
+    }
 }
