@@ -266,7 +266,15 @@ pub fn apply_windows_dwm_rounding(window: &dyn raw_window_handle::HasWindowHandl
 }
 
 pub fn dispatch_widget_action(act: TaskbarAction, wake_ui: bool) {
-    dispatch_external_action(act, wake_ui);
+    #[cfg(target_os = "windows")]
+    {
+        dispatch_external_action(act, wake_ui);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = wake_ui;
+        PENDING_TASKBAR_ACTION.store(act as u8, Ordering::Release);
+    }
 }
 
 #[cfg(target_os = "windows")]
