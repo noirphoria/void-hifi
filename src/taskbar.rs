@@ -225,17 +225,150 @@ pub fn take_taskbar_action() -> Option<TaskbarAction> {
     }
 }
 
-/// Ensures only one VOID Hi-Fi instance runs at a time on Windows.
-/// Returns `true` if this process acquired the single-instance mutex,
-/// or `false` if another instance is already running (after signalling it to restore/focus).
+pub fn supports_system_tray() -> bool {
+    cfg!(target_os = "windows")
+}
+
+pub fn supports_taskbar_widget() -> bool {
+    cfg!(target_os = "windows")
+}
+
+pub fn supports_global_hotkeys() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Ensures only one VOID Hi-Fi instance runs at a time.
+/// Returns `true` if this process acquired the single-instance lock/mutex,
+/// or `false` if another instance is already running (on Windows, after signalling it to restore/focus).
 pub fn acquire_single_instance_or_activate() -> bool {
     #[cfg(target_os = "windows")]
     {
         win_impl::acquire_single_instance_or_activate_win()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    {
+        unix_impl::acquire_single_instance_unix()
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
     {
         true
+    }
+}
+
+#[allow(dead_code)]
+pub fn release_single_instance_lock() {
+    #[cfg(unix)]
+    {
+        unix_impl::release_single_instance_unix();
+    }
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use std::fs::{self, OpenOptions};
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+
+    extern "C" {
+        fn getuid() -> u32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    static LOCK_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+    pub(super) fn default_lock_path() -> PathBuf {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = runtime_dir.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                return PathBuf::from(format!("{trimmed}/void-hifi.lock"));
+            }
+        }
+        let uid = unsafe { getuid() };
+        PathBuf::from(format!("/tmp/void-hifi-{uid}.lock"))
+    }
+
+    fn is_pid_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let rc = unsafe { kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        matches!(
+            std::io::Error::last_os_error().kind(),
+            ErrorKind::PermissionDenied
+        )
+    }
+
+    pub(super) fn acquire_lock_at(lock_path: &Path) -> bool {
+        let my_pid = std::process::id() as i32;
+        for _attempt in 0..2 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{my_pid}");
+                    let _ = file.flush();
+                    let cell = LOCK_PATH.get_or_init(|| Mutex::new(None));
+                    if let Ok(mut guard) = cell.lock() {
+                        *guard = Some(lock_path.to_path_buf());
+                    }
+                    return true;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    let contents = fs::read_to_string(lock_path).unwrap_or_default();
+                    if let Ok(existing_pid) = contents.trim().parse::<i32>() {
+                        if existing_pid == my_pid {
+                            return true;
+                        }
+                        if is_pid_alive(existing_pid) {
+                            return false;
+                        }
+                        // Stale PID from a crashed/exited instance: clean up and retry.
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
+                    // Empty or partially written lockfile: avoid racing an instance mid-startup.
+                    let recently_created = fs::metadata(lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                        .map(|age| age < Duration::from_secs(2))
+                        .unwrap_or(false);
+                    if recently_created {
+                        return false;
+                    }
+                    let _ = fs::remove_file(lock_path);
+                }
+                Err(_) => {
+                    // Fail open if filesystem/permissions prevent lock creation.
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn acquire_single_instance_unix() -> bool {
+        let path = default_lock_path();
+        acquire_lock_at(&path)
+    }
+
+    pub(super) fn release_single_instance_unix() {
+        if let Some(cell) = LOCK_PATH.get() {
+            if let Ok(mut guard) = cell.lock() {
+                if let Some(path) = guard.take() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
     }
 }
 
@@ -293,10 +426,11 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        CreateRoundRectRgn, DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, PtInRect,
-        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC,
+        CreateRoundRectRgn, DeleteDC, DeleteObject, DrawTextW, EndPaint, GetMonitorInfoW,
+        InvalidateRect, MonitorFromPoint, PtInRect, SelectObject, SetBkMode, SetTextColor,
+        SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+        DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::Com::{
@@ -447,7 +581,7 @@ mod win_impl {
             if let Ok(mut g) = m.lock() {
                 g.is_playing = is_playing;
                 crate::taskbar_widget::sync_taskbar_widget(
-                    true,
+                    crate::taskbar_widget::is_taskbar_widget_enabled(),
                     g.has_track,
                     is_playing,
                     &g.title,
@@ -1068,7 +1202,7 @@ mod win_impl {
                             let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                         std::thread::spawn(|| {
-                            std::thread::sleep(Duration::from_millis(350));
+                            std::thread::sleep(Duration::from_millis(1500));
                             std::process::exit(0);
                         });
                     }
@@ -1114,10 +1248,33 @@ mod win_impl {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let scr_w = GetSystemMetrics(SM_CXFULLSCREEN).max(640);
-        let scr_h = GetSystemMetrics(SM_CYFULLSCREEN).max(480);
-        let px = (pt.x - TRAY_POPUP_W / 2).clamp(8, (scr_w - TRAY_POPUP_W - 8).max(8));
-        let py = (pt.y - TRAY_POPUP_H - 12).clamp(8, (scr_h - TRAY_POPUP_H - 8).max(8));
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (min_x, max_x, min_y, max_y) = {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let wr = mi.rcWork;
+                (
+                    wr.left + 8,
+                    (wr.right - TRAY_POPUP_W - 8).max(wr.left + 8),
+                    wr.top + 8,
+                    (wr.bottom - TRAY_POPUP_H - 8).max(wr.top + 8),
+                )
+            } else {
+                let scr_w = GetSystemMetrics(SM_CXFULLSCREEN).max(640);
+                let scr_h = GetSystemMetrics(SM_CYFULLSCREEN).max(480);
+                (
+                    8,
+                    (scr_w - TRAY_POPUP_W - 8).max(8),
+                    8,
+                    (scr_h - TRAY_POPUP_H - 8).max(8),
+                )
+            }
+        };
+        let px = (pt.x - TRAY_POPUP_W / 2).clamp(min_x, max_x);
+        let py = (pt.y - TRAY_POPUP_H - 12).clamp(min_y, max_y);
 
         if let Ok(popup) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -2082,5 +2239,38 @@ impl TaskbarThumbToolbar {
                 win_impl::restore_main_window_win();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_capability_flags_match_target_os() {
+        let expected = cfg!(target_os = "windows");
+        assert_eq!(supports_system_tray(), expected);
+        assert_eq!(supports_taskbar_widget(), expected);
+        assert_eq!(supports_global_hotkeys(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lockfile_cleans_stale_pid_and_blocks_live_pid() {
+        let tmp = std::env::temp_dir().join(format!(
+            "void_hifi_lock_test_{}.lock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        // Stale PID (non-existent process) should be cleaned up and acquired.
+        std::fs::write(&tmp, "99999999\n").expect("write stale lock");
+        assert!(unix_impl::acquire_lock_at(&tmp));
+        let stored = std::fs::read_to_string(&tmp).expect("read lock");
+        assert_eq!(stored.trim(), std::process::id().to_string());
+
+        // Cleanup
+        unix_impl::release_single_instance_unix();
+        assert!(!tmp.exists());
     }
 }

@@ -20,8 +20,8 @@ use crate::gpu::shaders::{
 use crate::ui::diffuse::CoverPalette;
 use crate::ui::spicy_karaoke::KaraokeBlurMarker;
 
-pub const DIFFUSE_FBO_W: u32 = 1280;
-pub const DIFFUSE_FBO_H: u32 = 720;
+pub const DIFFUSE_FBO_W: u32 = 640;
+pub const DIFFUSE_FBO_H: u32 = 360;
 const DIFFUSE_FBO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 const BLEND_PREMUL_OVER: wgpu::BlendState = wgpu::BlendState {
@@ -162,6 +162,10 @@ impl UploadedTex {
         src: Option<&(usize, usize, Arc<Vec<u8>>, u64)>,
     ) -> bool {
         let Some((w, h, bytes, gen_id)) = src else {
+            if self.width > 1 || self.height > 1 || self.gen_id != 0 {
+                *self = Self::new_dummy(device, queue, label, [0, 0, 0, 0]);
+                return true;
+            }
             return false;
         };
         if self.gen_id == *gen_id || *w == 0 || *h == 0 || bytes.len() < w * h * 4 {
@@ -320,8 +324,13 @@ impl GpuCompositor {
         height: u32,
         pixels_per_point: f32,
     ) -> Result<Self, String> {
+        let backends = if cfg!(target_os = "linux") {
+            wgpu::Backends::PRIMARY | wgpu::Backends::GL
+        } else {
+            wgpu::Backends::PRIMARY
+        };
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends,
             ..Default::default()
         });
         let surface = instance
@@ -400,6 +409,7 @@ impl GpuCompositor {
             address_mode_v: wgpu::AddressMode::MirrorRepeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -1052,6 +1062,16 @@ impl GpuCompositor {
         self.has_ui_layer
     }
 
+    pub fn poll_reclaim(&self) {
+        self.device.poll(wgpu::Maintain::Poll);
+    }
+
+    pub fn release_transient_targets(&mut self) {
+        self.karaoke_blur = None;
+        self.capture_target = None;
+        self.device.poll(wgpu::Maintain::Poll);
+    }
+
     pub fn is_vsync_fifo(&self) -> bool {
         self.surface_config.present_mode == wgpu::PresentMode::Fifo
     }
@@ -1191,10 +1211,6 @@ impl GpuCompositor {
         let sound_live = telemetry.is_sound_live();
         let live_rms = telemetry.live_rms();
 
-        self.live.anim_time += dt;
-        let star_speed = 1.0 + live_rms * 2.2;
-        self.live.starfield_time += dt * star_speed;
-
         let d = &self.latest_scene.diffuse;
         self.live.beat.step(
             dt,
@@ -1205,11 +1221,11 @@ impl GpuCompositor {
             d.live_beats_strength,
         );
 
-        let s_min = d.speed_min.clamp(0.02, 1.5);
-        let s_max = d.speed_max.clamp(s_min, 2.5);
-        let beat_drive =
-            (self.live.beat.smooth_bass * 0.70 + self.live.beat.smooth_rms * 0.45).clamp(0.0, 1.0);
-        let cur_speed = s_min + (s_max - s_min) * beat_drive;
+        self.live.anim_time += dt;
+        let star_speed = 1.0 + self.live.beat.smooth_rms * 2.2;
+        self.live.starfield_time += dt * star_speed;
+
+        let cur_speed = self.live.beat.diffuse_speed(d.speed_min, d.speed_max);
         self.live.diffuse_time += dt * cur_speed * 0.65;
 
         let pal_alpha = 1.0 - (-3.6 * dt).exp();
@@ -1506,6 +1522,21 @@ impl GpuCompositor {
         self.has_ui_layer = true;
     }
 
+    /// Applies egui `TexturesDelta` while minimized or hidden in tray so freed textures
+    /// (e.g. cleared ThumbAtlas) never leak in VRAM and newly uploaded fonts/covers survive restore.
+    pub fn apply_textures_delta(&mut self, textures_delta: &TexturesDelta) {
+        for (id, delta) in &textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.device, &self.queue, *id, delta);
+        }
+        for id in &textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+        if !textures_delta.free.is_empty() {
+            self.device.poll(wgpu::Maintain::Poll);
+        }
+    }
+
     pub fn render_frame(&mut self, capture_rgba: bool) -> Result<Option<(u32, u32, Vec<u8>)>, wgpu::SurfaceError> {
         if self.width == 0 || self.height == 0 {
             return Ok(None);
@@ -1531,7 +1562,7 @@ impl GpuCompositor {
 
         self.write_pass_uniforms();
 
-        // Pass 0: Low-res Diffuse FBO (480x270) when Diffuse Fluid or Spicy is active
+        // Pass 0: Low-res Diffuse FBO (640x360) when Diffuse Fluid or Spicy is active
         match self.latest_scene.bg_mode {
             BackgroundGpuMode::DiffuseFluid => {
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1842,7 +1873,12 @@ impl GpuCompositor {
                 d.brightness,
                 d.saturation,
             ],
-            v2: [d.warp_strength, shell_aspect, 0.0, 0.0],
+            v2: [
+                d.warp_strength,
+                shell_aspect,
+                if d.perf { 1.0 } else { 0.0 },
+                0.0,
+            ],
             c_primary: [pal.primary[0], pal.primary[1], pal.primary[2], 1.0],
             c_secondary: [pal.secondary[0], pal.secondary[1], pal.secondary[2], 1.0],
             c_tertiary: [pal.tertiary[0], pal.tertiary[1], pal.tertiary[2], 1.0],

@@ -191,11 +191,16 @@ pub fn resolve_cli_binary(bin: &str) -> PathBuf {
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/opt/local/bin"),
             PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/bin"),
             PathBuf::from("/snap/bin"),
+            PathBuf::from("/var/lib/flatpak/exports/bin"),
             PathBuf::from("/run/current-system/sw/bin"),
         ]);
         if let Some(home) = dirs::home_dir() {
             extra_dirs.push(home.join(".local").join("bin"));
+            extra_dirs.push(home.join(".local").join("pipx").join("venvs").join("yt-dlp").join("bin"));
+            extra_dirs.push(home.join(".nix-profile").join("bin"));
             extra_dirs.push(home.join(".cargo").join("bin"));
             #[cfg(target_os = "macos")]
             for py_ver in ["3.14", "3.13", "3.12", "3.11", "3.10", "3.9"] {
@@ -214,6 +219,19 @@ pub fn resolve_cli_binary(bin: &str) -> PathBuf {
     }
 
     PathBuf::from(bin)
+}
+
+/// Cached cross-platform `curl` path kept for compatibility with callers that still query it.
+#[allow(dead_code)]
+pub fn resolved_curl_binary() -> &'static Path {
+    static CURL: OnceLock<PathBuf> = OnceLock::new();
+    CURL.get_or_init(|| {
+        if cfg!(target_os = "windows") {
+            PathBuf::from("curl.exe")
+        } else {
+            resolve_cli_binary("curl")
+        }
+    })
 }
 
 pub fn is_cli_binary_available(bin: &str) -> bool {
@@ -237,6 +255,15 @@ pub fn is_cli_binary_available(bin: &str) -> bool {
         cmd.creation_flags(0x0800_0000);
     }
     cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn is_curl_available() -> bool {
+    let p = resolved_curl_binary();
+    if p.is_absolute() && p.is_file() {
+        return true;
+    }
+    is_cli_binary_available("curl")
 }
 
 pub fn check_tools_available() -> (bool, bool) {
@@ -489,9 +516,9 @@ pub fn fetch_ytm_track_by_url_native(url: &str) -> Result<YtMusicTrack, String> 
         .ok_or_else(|| "Unsupported YouTube URL".to_string())?;
     let oembed_url = format!(
         "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={}&format=json",
-        url_encode_form(&vid)
+        crate::http::url_encode(&vid)
     );
-    let (status, body) = curl_http_request("GET", &oembed_url, &[], None)?;
+    let (status, body) = http_request_status("GET", &oembed_url, &[], None)?;
     if !(200..300).contains(&status) {
         return Err(format!("YouTube metadata lookup failed (HTTP {status})"));
     }
@@ -606,7 +633,7 @@ fn upgrade_ytm_thumb_url(url: &str) -> String {
     if let Some(pos) = url.rfind("=w") {
         let suffix = &url[pos..];
         if suffix.contains("-h") {
-            return format!("{}=w544-h544-l90-rj", &url[..pos]);
+            return format!("{}=w800-h800-l90-rj", &url[..pos]);
         }
     }
     url.to_string()
@@ -813,13 +840,8 @@ pub fn parse_innertube_songs_json(json_str: &str) -> Result<YtmSearchPage, Strin
 }
 
 fn innertube_songs_request(query: &str, continuation: Option<&str>) -> Result<YtmSearchPage, String> {
-    use std::io::Write;
     let (url, payload) = if let Some(ctok) = continuation {
-        let encoded = ctok
-            .replace('%', "%25")
-            .replace('&', "%26")
-            .replace('=', "%3D")
-            .replace('+', "%2B");
+        let encoded = crate::http::url_encode(ctok);
         (
             format!(
                 "https://music.youtube.com/youtubei/v1/search?ctoken={encoded}&continuation={encoded}&type=next&prettyPrint=false"
@@ -853,64 +875,27 @@ fn innertube_songs_request(query: &str, continuation: Option<&str>) -> Result<Yt
         )
     };
 
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| format!("InnerTube payload error: {e}"))?;
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "10",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "-H",
-        "Origin: https://music.youtube.com",
-        "-H",
-        "Referer: https://music.youtube.com/",
-        "-H",
-        "X-YouTube-Client-Name: 67",
-        "-H",
-        "X-YouTube-Client-Version: 1.20250501.01.00",
-        "--data-binary",
-        "@-",
-        &url,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let body_str =
+        serde_json::to_string(&payload).map_err(|e| format!("InnerTube payload error: {e}"))?;
+    let headers = [
+        (
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        ),
+        ("Origin", "https://music.youtube.com"),
+        ("Referer", "https://music.youtube.com/"),
+        ("X-YouTube-Client-Name", "67"),
+        ("X-YouTube-Client-Version", "1.20250501.01.00"),
+    ];
+    let resp = crate::http::post_json(&url, &headers, &body_str, 10)
+        .map_err(|e| format!("YouTube Music network error: {e}"))?;
+    if !resp.is_success() || resp.body.is_empty() {
+        return Err(format!(
+            "InnerTube search request failed (HTTP {})",
+            resp.status
+        ));
     }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("InnerTube curl spawn error: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes);
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("InnerTube curl wait error: {e}"))?;
-    if !out.status.success() || out.stdout.is_empty() {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err_txt.is_empty() {
-            "InnerTube search request failed".to_string()
-        } else {
-            format!("YouTube Music network error: {err_txt}")
-        });
-    }
-    let text = String::from_utf8(out.stdout).map_err(|_| "Invalid UTF-8 from InnerTube".to_string())?;
-    parse_innertube_songs_json(&text)
+    parse_innertube_songs_json(&resp.text())
 }
 
 pub fn search_ytmusic_songs_batch(
@@ -1123,7 +1108,6 @@ fn fetch_liked_music_innertube_with_cookies(
     start: usize,
     count: usize,
 ) -> Result<Vec<YtMusicTrack>, String> {
-    use std::io::Write;
     let content = std::fs::read_to_string(cookie_path)
         .map_err(|e| format!("Failed to read cookies.txt: {e}"))?;
     let (sapisid, cookie_hdr) = parse_netscape_cookies_text(&content)?;
@@ -1136,11 +1120,15 @@ fn fetch_liked_music_innertube_with_cookies(
     let digest = sha1_hex(format!("{ts} {sapisid} {origin}").as_bytes());
     let auth_hdr = format!("SAPISIDHASH {ts}_{digest}");
 
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
+    let headers = [
+        ("Origin", "https://music.youtube.com"),
+        ("Referer", "https://music.youtube.com/"),
+        ("X-Origin", "https://music.youtube.com"),
+        ("X-YouTube-Client-Name", "67"),
+        ("X-YouTube-Client-Version", "1.20241118.01.00"),
+        ("Authorization", auth_hdr.as_str()),
+        ("Cookie", cookie_hdr.as_str()),
+    ];
 
     for browse_id in ["FEmusic_liked_videos", "VLLM"] {
         let payload = serde_json::json!({
@@ -1154,58 +1142,21 @@ fn fetch_liked_music_innertube_with_cookies(
                 }
             }
         });
-        let body_bytes = serde_json::to_vec(&payload)
+        let body_str = serde_json::to_string(&payload)
             .map_err(|e| format!("InnerTube browse payload error: {e}"))?;
 
-        let mut cmd = Command::new(curl_bin);
-        cmd.args([
-            "-sS",
-            "--max-time",
-            "12",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            "Origin: https://music.youtube.com",
-            "-H",
-            "Referer: https://music.youtube.com/",
-            "-H",
-            "X-Origin: https://music.youtube.com",
-            "-H",
-            "X-YouTube-Client-Name: 67",
-            "-H",
-            "X-YouTube-Client-Version: 1.20241118.01.00",
-            "-H",
-            &format!("Authorization: {auth_hdr}"),
-            "-H",
-            &format!("Cookie: {cookie_hdr}"),
-            "--data-binary",
-            "@-",
+        let Ok(resp) = crate::http::post_json(
             "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-
-        let Ok(mut child) = cmd.spawn() else {
+            &headers,
+            &body_str,
+            12,
+        ) else {
             continue;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&body_bytes);
-        }
-        let Ok(out) = child.wait_with_output() else {
-            continue;
-        };
-        if !out.status.success() || out.stdout.is_empty() {
+        if !resp.is_success() || resp.body.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
             continue;
         };
         let mut tracks = Vec::new();
@@ -1217,22 +1168,6 @@ fn fetch_liked_music_innertube_with_cookies(
     }
 
     Err("No liked tracks returned for cookies.txt session".to_string())
-}
-
-fn url_encode_form(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
 }
 
 fn url_decode_form(s: &str) -> String {
@@ -1266,62 +1201,23 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn curl_http_request(
+fn http_request_status(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Result<(u16, String), String> {
-    use std::io::Write;
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
+    let resp = if method.eq_ignore_ascii_case("POST") {
+        crate::http::post_bytes(url, headers, body.unwrap_or(&[]), 15)?
     } else {
-        "curl"
+        crate::http::get(url, headers, 15)?
     };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args(["-sS", "--max-time", "15", "-X", method]);
-    for (k, v) in headers {
-        cmd.arg("-H").arg(format!("{k}: {v}"));
-    }
-    if body.is_some() {
-        cmd.args(["--data-binary", "@-"]);
-    }
-    cmd.args(["-w", "\n__VOID_HTTP_STATUS:%{http_code}", url])
-        .stdin(if body.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("HTTP curl spawn error: {e}"))?;
-    if let Some(b) = body {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b);
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("HTTP curl wait error: {e}"))?;
-    let full = String::from_utf8_lossy(&out.stdout);
-    let Some((resp_body, code_str)) = full.rsplit_once("\n__VOID_HTTP_STATUS:") else {
-        return Err("HTTP request failed".to_string());
-    };
-    let status: u16 = code_str.trim().parse().unwrap_or(0);
-    Ok((status, resp_body.to_string()))
+    Ok((resp.status, resp.text()))
 }
 
 fn fetch_google_account_label(access_token: &str) -> String {
     let auth_hdr = format!("Bearer {access_token}");
-    let Ok((status, body)) = curl_http_request(
+    let Ok((status, body)) = http_request_status(
         "GET",
         "https://www.googleapis.com/oauth2/v2/userinfo",
         &[("Authorization", auth_hdr.as_str())],
@@ -1375,11 +1271,11 @@ pub fn run_google_oauth_flow() -> Result<GoogleOAuthSession, String> {
     let scope = "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/userinfo.email";
     let auth_url = format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
-        url_encode_form(VOID_GOOGLE_CLIENT_ID),
-        url_encode_form(&redirect_uri),
-        url_encode_form(scope),
-        url_encode_form(&challenge),
-        url_encode_form(&state),
+        crate::http::url_encode(VOID_GOOGLE_CLIENT_ID),
+        crate::http::url_encode(&redirect_uri),
+        crate::http::url_encode(scope),
+        crate::http::url_encode(&challenge),
+        crate::http::url_encode(&state),
     );
     crate::updater::open_external_url(&auth_url);
 
@@ -1450,14 +1346,14 @@ pub fn run_google_oauth_flow() -> Result<GoogleOAuthSession, String> {
 
     let form = format!(
         "client_id={}&client_secret={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
-        url_encode_form(VOID_GOOGLE_CLIENT_ID),
-        url_encode_form(&secret),
-        url_encode_form(&code),
-        url_encode_form(&verifier),
-        url_encode_form(&redirect_uri),
+        crate::http::url_encode(VOID_GOOGLE_CLIENT_ID),
+        crate::http::url_encode(&secret),
+        crate::http::url_encode(&code),
+        crate::http::url_encode(&verifier),
+        crate::http::url_encode(&redirect_uri),
     );
 
-    let (status, body) = curl_http_request(
+    let (status, body) = http_request_status(
         "POST",
         "https://oauth2.googleapis.com/token",
         &[("Content-Type", "application/x-www-form-urlencoded")],
@@ -1506,15 +1402,15 @@ pub fn refresh_google_oauth_token(sess: &GoogleOAuthSession) -> Result<GoogleOAu
 
     let mut form = format!(
         "client_id={}&refresh_token={}&grant_type=refresh_token",
-        url_encode_form(VOID_GOOGLE_CLIENT_ID),
-        url_encode_form(rt),
+        crate::http::url_encode(VOID_GOOGLE_CLIENT_ID),
+        crate::http::url_encode(rt),
     );
     if let Some(secret) = google_client_secret() {
         form.push_str("&client_secret=");
-        form.push_str(&url_encode_form(&secret));
+        form.push_str(&crate::http::url_encode(&secret));
     }
 
-    let (status, body) = curl_http_request(
+    let (status, body) = http_request_status(
         "POST",
         "https://oauth2.googleapis.com/token",
         &[("Content-Type", "application/x-www-form-urlencoded")],
@@ -1653,11 +1549,11 @@ pub fn fetch_liked_music_google_oauth(
     );
     if let Some(pt) = page_token.map(str::trim).filter(|s| !s.is_empty()) {
         url.push_str("&pageToken=");
-        url.push_str(&url_encode_form(pt));
+        url.push_str(&crate::http::url_encode(pt));
     }
 
     let auth_hdr = format!("Bearer {}", active.access_token);
-    let (mut status, mut body) = curl_http_request(
+    let (mut status, mut body) = http_request_status(
         "GET",
         &url,
         &[("Authorization", auth_hdr.as_str())],
@@ -1668,7 +1564,7 @@ pub fn fetch_liked_music_google_oauth(
         active = next_sess.clone();
         refreshed = Some(next_sess);
         let retry_hdr = format!("Bearer {}", active.access_token);
-        let retry = curl_http_request(
+        let retry = http_request_status(
             "GET",
             &url,
             &[("Authorization", retry_hdr.as_str())],
@@ -1840,36 +1736,16 @@ fn fetch_youtube_visitor_data() -> Result<String, String> {
         }
     }
 
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "5",
-        "-H",
-        "User-Agent: Mozilla/5.0",
+    let resp = crate::http::get(
         "https://www.youtube.com/sw.js_data",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        &[("User-Agent", "Mozilla/5.0")],
+        5,
+    )
+    .map_err(|e| format!("visitorData HTTP error: {e}"))?;
+    if !resp.is_success() || resp.body.is_empty() {
+        return Err(format!("visitorData request failed (HTTP {})", resp.status));
     }
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("visitorData curl error: {e}"))?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return Err("visitorData request failed".to_string());
-    }
-    let raw = String::from_utf8(out.stdout).map_err(|_| "visitorData UTF-8 error".to_string())?;
+    let raw = resp.text();
     let trimmed = raw.trim_start_matches(")]}'").trim();
     let val: serde_json::Value =
         serde_json::from_str(trimmed).map_err(|e| format!("visitorData JSON error: {e}"))?;
@@ -1969,7 +1845,7 @@ pub fn select_best_audio_url_from_player_json_with_mode(
         .ok_or_else(|| "No direct audio URL in InnerTube player".to_string())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn select_best_audio_url_from_player_json(json_str: &str) -> Result<String, String> {
     select_best_audio_url_from_player_json_with_mode(json_str, false)
 }
@@ -1978,7 +1854,6 @@ fn resolve_stream_url_innertube_visionos(
     video_id: &str,
     prefer_symphonia_native: bool,
 ) -> Result<String, String> {
-    use std::io::Write;
     let vd = fetch_youtube_visitor_data()?;
     let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
     let payload = serde_json::json!({
@@ -1999,66 +1874,34 @@ fn resolve_stream_url_innertube_visionos(
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| format!("Player payload error: {e}"))?;
-
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "6",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        &format!("User-Agent: {ua}"),
-        "-H",
-        "X-YouTube-Client-Name: 101",
-        "-H",
-        "X-YouTube-Client-Version: 1.02",
-        "-H",
-        &format!("X-Goog-Visitor-Id: {vd}"),
-        "--data-binary",
-        "@-",
+    let body_str =
+        serde_json::to_string(&payload).map_err(|e| format!("Player payload error: {e}"))?;
+    let headers = [
+        ("User-Agent", ua),
+        ("X-YouTube-Client-Name", "101"),
+        ("X-YouTube-Client-Version", "1.02"),
+        ("X-Goog-Visitor-Id", vd.as_str()),
+    ];
+    let resp = crate::http::post_json(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        &headers,
+        &body_str,
+        6,
+    )
+    .map_err(|e| format!("InnerTube player HTTP error: {e}"))?;
+    if !resp.is_success() || resp.body.is_empty() {
+        return Err(format!(
+            "InnerTube player request failed (HTTP {})",
+            resp.status
+        ));
     }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("InnerTube player curl spawn error: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes);
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("InnerTube player curl wait error: {e}"))?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return Err("InnerTube player request failed".to_string());
-    }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|_| "InnerTube player UTF-8 error".to_string())?;
-    select_best_audio_url_from_player_json_with_mode(&text, prefer_symphonia_native)
+    select_best_audio_url_from_player_json_with_mode(&resp.text(), prefer_symphonia_native)
 }
 
 fn resolve_stream_url_innertube_ios(
     video_id: &str,
     prefer_symphonia_native: bool,
 ) -> Result<String, String> {
-    use std::io::Write;
     let vd = fetch_youtube_visitor_data().unwrap_or_default();
     let ua = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
     let payload = serde_json::json!({
@@ -2079,60 +1922,84 @@ fn resolve_stream_url_innertube_ios(
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| format!("iOS player payload error: {e}"))?;
-
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "6",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        &format!("User-Agent: {ua}"),
-        "-H",
-        "X-YouTube-Client-Name: 5",
-        "-H",
-        "X-YouTube-Client-Version: 19.29.1",
-        "--data-binary",
-        "@-",
-        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-    ]);
+    let body_str =
+        serde_json::to_string(&payload).map_err(|e| format!("iOS player payload error: {e}"))?;
+    let mut headers = vec![
+        ("User-Agent", ua),
+        ("X-YouTube-Client-Name", "5"),
+        ("X-YouTube-Client-Version", "19.29.1"),
+    ];
     if !vd.is_empty() {
-        cmd.arg("-H").arg(format!("X-Goog-Visitor-Id: {vd}"));
+        headers.push(("X-Goog-Visitor-Id", vd.as_str()));
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let resp = crate::http::post_json(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        &headers,
+        &body_str,
+        6,
+    )
+    .map_err(|e| format!("InnerTube iOS HTTP error: {e}"))?;
+    if !resp.is_success() || resp.body.is_empty() {
+        return Err(format!(
+            "InnerTube iOS player request failed (HTTP {})",
+            resp.status
+        ));
     }
+    select_best_audio_url_from_player_json_with_mode(&resp.text(), prefer_symphonia_native)
+}
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("InnerTube iOS curl spawn error: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes);
+/// InnerTube `ANDROID_VR` client: returns direct HTTPS adaptive audio URLs without PO-Token
+/// or JS signature deciphering, working reliably on Linux/macOS/Windows even when `VISIONOS`/`IOS`
+/// return `LOGIN_REQUIRED`.
+fn resolve_stream_url_innertube_android_vr(
+    video_id: &str,
+    prefer_symphonia_native: bool,
+) -> Result<String, String> {
+    let vd = fetch_youtube_visitor_data().unwrap_or_default();
+    let ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    let payload = serde_json::json!({
+        "videoId": video_id,
+        "context": {
+            "client": {
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.60.19",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "hl": "en",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "visitorData": vd,
+                "userAgent": ua
+            }
+        },
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let body_str =
+        serde_json::to_string(&payload).map_err(|e| format!("ANDROID_VR payload error: {e}"))?;
+    let mut headers = vec![
+        ("User-Agent", ua),
+        ("X-YouTube-Client-Name", "28"),
+        ("X-YouTube-Client-Version", "1.60.19"),
+    ];
+    if !vd.is_empty() {
+        headers.push(("X-Goog-Visitor-Id", vd.as_str()));
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("InnerTube iOS curl wait error: {e}"))?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return Err("InnerTube iOS player request failed".to_string());
+    let resp = crate::http::post_json(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        &headers,
+        &body_str,
+        6,
+    )
+    .map_err(|e| format!("InnerTube ANDROID_VR HTTP error: {e}"))?;
+    if !resp.is_success() || resp.body.is_empty() {
+        return Err(format!(
+            "InnerTube ANDROID_VR player request failed (HTTP {})",
+            resp.status
+        ));
     }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|_| "InnerTube iOS UTF-8 error".to_string())?;
-    select_best_audio_url_from_player_json_with_mode(&text, prefer_symphonia_native)
+    select_best_audio_url_from_player_json_with_mode(&resp.text(), prefer_symphonia_native)
 }
 
 fn extract_first_http_url(out: &str) -> Option<String> {
@@ -2149,23 +2016,37 @@ pub fn resolve_stream_audio_url(video_id: &str, auth: &YtMusicAuthMode) -> Resul
 
     let prefer_native = !is_cli_binary_available("ffmpeg");
 
-    // 0a. Fast native InnerTube VISIONOS resolver (~160ms vs ~2.2s yt-dlp subprocess)
-    let mut visionos_fallback: Option<String> = None;
-    if let Ok(url) = resolve_stream_url_innertube_visionos(video_id, prefer_native) {
-        let is_webm_opus = url.contains("mime=audio%2Fwebm") || url.contains("mime=audio/webm");
+    // 0a. Fast native InnerTube ANDROID_VR resolver (works reliably on Linux/macOS/Windows without PO-Token)
+    let mut fallback_non_native: Option<String> = None;
+    if let Ok(url) = resolve_stream_url_innertube_android_vr(video_id, prefer_native) {
+        let u_low = url.to_ascii_lowercase();
+        let is_webm_opus = u_low.contains("mime=audio%2fwebm") || u_low.contains("mime=audio/webm");
         if !prefer_native || !is_webm_opus {
             put_cached_stream_url(video_id, &url);
             return Ok(url);
         }
-        visionos_fallback = Some(url);
+        fallback_non_native = Some(url);
     }
 
-    // 0b. Fast native InnerTube iOS resolver (consistently provides Symphonia-native M4A/AAC streams)
+    // 0b. Fast native InnerTube VISIONOS resolver (~160ms vs ~2.2s yt-dlp subprocess)
+    if let Ok(url) = resolve_stream_url_innertube_visionos(video_id, prefer_native) {
+        let u_low = url.to_ascii_lowercase();
+        let is_webm_opus = u_low.contains("mime=audio%2fwebm") || u_low.contains("mime=audio/webm");
+        if !prefer_native || !is_webm_opus {
+            put_cached_stream_url(video_id, &url);
+            return Ok(url);
+        }
+        if fallback_non_native.is_none() {
+            fallback_non_native = Some(url);
+        }
+    }
+
+    // 0c. Fast native InnerTube iOS resolver (consistently provides Symphonia-native M4A/AAC streams)
     if let Ok(url) = resolve_stream_url_innertube_ios(video_id, prefer_native) {
         put_cached_stream_url(video_id, &url);
         return Ok(url);
     }
-    if let Some(url) = visionos_fallback {
+    if let Some(url) = fallback_non_native {
         put_cached_stream_url(video_id, &url);
         return Ok(url);
     }
@@ -2215,7 +2096,7 @@ pub fn resolve_stream_audio_url(video_id: &str, auth: &YtMusicAuthMode) -> Resul
     if let Ok(out) = run_ytdlp_capture(
         &[
             "--extractor-args",
-            "youtube:player_client=android,ios,web",
+            "youtube:player_client=android_vr,android,ios,web",
             "-f",
             if prefer_native {
                 "bestaudio[ext=m4a]/bestaudio/best"
@@ -2257,7 +2138,10 @@ pub fn resolve_ytm_or_search_audio_url(
         return Ok(cached);
     }
     let query = format!("{} - {}", artist.trim(), title.trim());
-    let tracks = search_ytmusic(&query, auth)?;
+    // Try fast InnerTube search first (works without yt-dlp), then fall back to yt-dlp search.
+    let tracks = search_ytmusic_songs_batch(&query, None, 5, auth, 1)
+        .map(|page| page.tracks)
+        .or_else(|_| search_ytmusic(&query, auth))?;
     let first = tracks
         .first()
         .ok_or_else(|| format!("No playable YouTube Music match for {query}"))?;
@@ -2328,7 +2212,7 @@ fn prune_cover_cache_if_needed(dir: &Path) {
 }
 
 pub fn fetch_remote_cover_rgba(url: &str) -> Option<(usize, usize, Vec<u8>)> {
-    fetch_remote_cover_rgba_sized(url, 512)
+    fetch_remote_cover_rgba_sized(url, 800)
 }
 
 pub fn fetch_remote_cover_rgba_sized(url: &str, max_px: u32) -> Option<(usize, usize, Vec<u8>)> {
@@ -2349,43 +2233,35 @@ pub fn fetch_remote_cover_rgba_sized(url: &str, max_px: u32) -> Option<(usize, u
     let raw_bytes = if !bytes.is_empty() {
         bytes
     } else {
-        let curl_bin = if cfg!(target_os = "windows") {
-            "curl.exe"
-        } else {
-            "curl"
-        };
-        let mut cmd = Command::new(curl_bin);
-        cmd.args(["-sS", "-L", "--max-time", "6", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd.output().ok()?;
-        if !out.status.success() || out.stdout.is_empty() {
+        let resp = crate::http::get_limited(url, &[], 6, 16 * 1024 * 1024).ok()?;
+        if !resp.is_success() || resp.body.is_empty() {
             return None;
         }
-        let _ = std::fs::write(&cache_path, &out.stdout);
+        let _ = std::fs::write(&cache_path, &resp.body);
         prune_cover_cache_if_needed(&cover_cache_dir());
-        out.stdout
+        resp.body
     };
 
     let img = image::load_from_memory(&raw_bytes).ok()?;
     let (w, h) = (img.width(), img.height());
-    let square = if w != h {
-        let side = w.min(h);
-        let x = (w - side) / 2;
-        let y = (h - side) / 2;
-        img.crop_imm(x, y, side, side)
+    // Standard YouTube 480x360 hqdefault thumbnails include 45px black letterbox bars top/bottom
+    let unletterboxed = if w == 480 && h == 360 && url.contains("ytimg.com") {
+        img.crop_imm(0, 45, 480, 270)
     } else {
         img
     };
+    let (uw, uh) = (unletterboxed.width(), unletterboxed.height());
+    let square = if uw != uh {
+        let side = uw.min(uh);
+        let x = (uw - side) / 2;
+        let y = (uh - side) / 2;
+        unletterboxed.crop_imm(x, y, side, side)
+    } else {
+        unletterboxed
+    };
     let max_px = max_px.max(32);
     let resized = if square.width() > max_px || square.height() > max_px {
-        square.thumbnail(max_px, max_px)
+        square.resize(max_px, max_px, image::imageops::FilterType::Lanczos3)
     } else {
         square
     };
@@ -2490,7 +2366,7 @@ mod tests {
         assert_eq!(parse_mm_ss_duration("not_time"), None);
         assert_eq!(
             upgrade_ytm_thumb_url("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"),
-            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+            "https://lh3.googleusercontent.com/abc=w800-h800-l90-rj"
         );
     }
 
@@ -2548,7 +2424,7 @@ mod tests {
         assert_eq!(page.tracks[0].duration_secs, 383.0);
         assert_eq!(
             page.tracks[0].thumbnail_url.as_deref(),
-            Some("https://yt3.googleusercontent.com/xyz=w544-h544-l90-rj")
+            Some("https://yt3.googleusercontent.com/xyz=w800-h800-l90-rj")
         );
         assert_eq!(page.continuation.as_deref(), Some("CONT_TOKEN_123"));
     }

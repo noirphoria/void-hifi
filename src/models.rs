@@ -194,12 +194,28 @@ fn split_artist_tokens(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle_ascii_lower: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_ascii_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    for i in 0..=(hb.len() - nb.len()) {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nb.len())
+            && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn extract_feat_segment_from_title(title: &str) -> Option<String> {
-    let lower = title.to_lowercase();
     for marker in [
         "(feat.", "(feat ", "[feat.", "[feat ", "(ft.", "(ft ", "[ft.", "[ft ", " feat. ", " ft. ",
     ] {
-        if let Some(byte_pos) = lower.find(marker) {
+        if let Some(byte_pos) = find_ascii_case_insensitive(title, marker) {
             let after = &title[byte_pos + marker.len()..];
             let end_idx = after.find([')', ']']).unwrap_or(after.len());
             let inner = after[..end_idx].trim();
@@ -303,6 +319,7 @@ pub enum NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SidebarTabId {
     AllTracks,
+    Search,
     Albums,
     Favorites,
     Artists,
@@ -318,8 +335,9 @@ pub enum SidebarTabId {
 }
 
 impl SidebarTabId {
-    pub const ALL: [SidebarTabId; 13] = [
+    pub const ALL: [SidebarTabId; 14] = [
         SidebarTabId::AllTracks,
+        SidebarTabId::Search,
         SidebarTabId::Albums,
         SidebarTabId::Favorites,
         SidebarTabId::Artists,
@@ -367,6 +385,7 @@ pub enum CenterMode {
     YandexMusic,
     Tidal,
     Qobuz,
+    Search,
 }
 
 impl CenterMode {
@@ -386,6 +405,7 @@ impl CenterMode {
             CenterMode::YandexMusic => 10,
             CenterMode::Tidal => 11,
             CenterMode::Qobuz => 12,
+            CenterMode::Search => 13,
         }
     }
 

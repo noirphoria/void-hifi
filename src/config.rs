@@ -13,10 +13,62 @@ use crate::ui::visualizer::VisualizerStyle;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
+
+const MAX_LYRICS_OFFSETS_STORED: usize = 2_000;
+const LYRICS_OFFSET_MIN_MS: i32 = -30_000;
+const LYRICS_OFFSET_MAX_MS: i32 = 30_000;
+
+#[cfg(unix)]
+fn enforce_owner_only_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn enforce_owner_only_permissions(_path: &Path) {}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        enforce_owner_only_permissions(path);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)
+    }
+}
+
+fn sanitize_lyrics_offsets(map: &mut HashMap<String, i32>) {
+    map.retain(|k, v| {
+        if k.trim().is_empty() || *v == 0 {
+            return false;
+        }
+        *v = (*v).clamp(LYRICS_OFFSET_MIN_MS, LYRICS_OFFSET_MAX_MS);
+        true
+    });
+    if map.len() > MAX_LYRICS_OFFSETS_STORED {
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        let excess = keys.len().saturating_sub(MAX_LYRICS_OFFSETS_STORED);
+        for key in keys.into_iter().take(excess) {
+            map.remove(&key);
+        }
+    }
+}
 
 static DISK_WRITES_DISABLED: AtomicBool = AtomicBool::new(false);
 
@@ -342,6 +394,10 @@ pub struct UiPreferences {
     pub lyrics_font_scale: f32,
     pub karaoke_show_extra_tools: bool,
     pub enable_spicy_lyrics: bool,
+    #[serde(default)]
+    pub lyrics_show_romanization: bool,
+    #[serde(default)]
+    pub lyrics_show_translation: bool,
 
     pub enable_ui_sounds: bool,
     pub mute_ui_sounds_during_playback: bool,
@@ -375,12 +431,12 @@ pub struct UiPreferences {
 
 impl Default for UiPreferences {
     fn default() -> Self {
-        // FIRST LAUNCH: every optional visual effect, extra badge, or sound starts cleanly OFF / neutral!
+        // FIRST LAUNCH: flagship visuals enabled cleanly out of the box while keeping heavy extras optional.
         Self {
-            show_list_covers: false,
+            show_list_covers: true,
             show_track_numbers: false,
             show_genre_column: false,
-            show_album_subtitle: false,
+            show_album_subtitle: true,
             show_quality_column: false,
             show_duration_column: true,
             show_badges: false,
@@ -388,13 +444,13 @@ impl Default for UiPreferences {
             row_scale: 1.0,
             deck_cover_size: 40.0,
 
-            dynamic_cover_theme: false,
+            dynamic_cover_theme: true,
             diffuse_smear: 0.65,
 
             audio_reactive_bg: false,
             audio_react_strength: 0.70,
 
-            enable_bloom: false,
+            enable_bloom: true,
             bloom_strength: 0.55,
 
             enable_starfield: false,
@@ -419,6 +475,8 @@ impl Default for UiPreferences {
             lyrics_font_scale: 1.0,
             karaoke_show_extra_tools: false,
             enable_spicy_lyrics: true,
+            lyrics_show_romanization: false,
+            lyrics_show_translation: false,
 
             enable_ui_sounds: false,
             mute_ui_sounds_during_playback: true,
@@ -454,6 +512,76 @@ pub struct SavedStreamTrack {
     pub cover_url: Option<String>,
 }
 
+/// Per-output-device EQ profile persisted by audio output device name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceEqProfile {
+    pub preset_name: String,
+    pub autoeq_id: Option<String>,
+    pub gains: [f32; 10],
+    pub enabled: bool,
+}
+
+impl Default for DeviceEqProfile {
+    fn default() -> Self {
+        Self {
+            preset_name: "Flat".to_string(),
+            autoeq_id: None,
+            gains: [0.0; 10],
+            enabled: false,
+        }
+    }
+}
+
+/// Scrobbling settings for Last.fm and ListenBrainz.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrobbleConfig {
+    pub lastfm_enabled: bool,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_session_key: String,
+    pub lastfm_username: String,
+    pub listenbrainz_enabled: bool,
+    pub listenbrainz_token: String,
+}
+
+impl ScrobbleConfig {
+    pub fn lastfm_ready(&self) -> bool {
+        self.lastfm_enabled
+            && !self.lastfm_api_key.trim().is_empty()
+            && !self.lastfm_api_secret.trim().is_empty()
+            && !self.lastfm_session_key.trim().is_empty()
+    }
+
+    pub fn listenbrainz_ready(&self) -> bool {
+        self.listenbrainz_enabled && !self.listenbrainz_token.trim().is_empty()
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.lastfm_ready() || self.listenbrainz_ready()
+    }
+}
+
+/// OpenSubsonic / Navidrome / Jellyfin-Subsonic self-hosted server configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubsonicConfig {
+    pub enabled: bool,
+    pub server_url: String,
+    pub username: String,
+    pub password: String,
+    pub server_name: String,
+}
+
+impl SubsonicConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.server_url.trim().is_empty()
+            && !self.username.trim().is_empty()
+            && !self.password.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -480,6 +608,18 @@ pub struct AppConfig {
     pub eq_preset: EqPreset,
     pub eq_preamp_db: f32,
     pub eq_bands_db: [f32; EQ_BANDS],
+    #[serde(default = "default_true")]
+    pub auto_preamp: bool,
+    #[serde(default)]
+    pub active_autoeq_id: Option<String>,
+    #[serde(default)]
+    pub device_eq_profiles: HashMap<String, DeviceEqProfile>,
+    #[serde(default)]
+    pub lyrics_offsets_ms: HashMap<String, i32>,
+    #[serde(default)]
+    pub scrobble: ScrobbleConfig,
+    #[serde(default)]
+    pub subsonic: SubsonicConfig,
     pub acoustic_mode: OutputAcousticMode,
     #[serde(default)]
     pub crossfade_secs: f32,
@@ -497,6 +637,8 @@ pub struct AppConfig {
     pub sidebar_library_collapsed: bool,
     #[serde(default)]
     pub sidebar_smart_collapsed: bool,
+    #[serde(default)]
+    pub sidebar_playlists_collapsed: bool,
     pub ytmusic_auth: YtMusicAuthMode,
     pub stream_view_mode: LibraryViewMode,
     pub stream_show_covers: bool,
@@ -553,6 +695,12 @@ impl Default for AppConfig {
             eq_preset: EqPreset::Flat,
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; EQ_BANDS],
+            auto_preamp: true,
+            active_autoeq_id: None,
+            device_eq_profiles: HashMap::new(),
+            lyrics_offsets_ms: HashMap::new(),
+            scrobble: ScrobbleConfig::default(),
+            subsonic: SubsonicConfig::default(),
             acoustic_mode: OutputAcousticMode::Direct,
             crossfade_secs: 0.0,
             normalize_loudness: false,
@@ -571,6 +719,7 @@ impl Default for AppConfig {
             smart_playlists: default_smart_playlists(),
             sidebar_library_collapsed: false,
             sidebar_smart_collapsed: false,
+            sidebar_playlists_collapsed: false,
             ytmusic_auth: YtMusicAuthMode::Guest,
             stream_view_mode: LibraryViewMode::List,
             stream_show_covers: true,
@@ -641,7 +790,8 @@ impl AppConfig {
                         "config.load",
                         &format!("Failed to parse settings_v2.json: {err}"),
                     );
-                    let _ = fs::write(path.with_extension("json.corrupt.bak"), &bytes);
+                    let corrupt_path = path.with_extension("json.corrupt.bak");
+                    let _ = write_private_bytes(&corrupt_path, &bytes);
                     fs::read(&bak_path)
                         .ok()
                         .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
@@ -668,6 +818,12 @@ impl AppConfig {
         for b in cfg.eq_bands_db.iter_mut() {
             *b = b.clamp(-12.0, 12.0);
         }
+        for profile in cfg.device_eq_profiles.values_mut() {
+            for g in profile.gains.iter_mut() {
+                *g = g.clamp(-12.0, 12.0);
+            }
+        }
+        sanitize_lyrics_offsets(&mut cfg.lyrics_offsets_ms);
         cfg.crossfade_secs = cfg.crossfade_secs.clamp(0.0, 10.0);
 
         if let Ok(cache_bytes) = fs::read(Self::library_cache_path()) {
@@ -696,11 +852,24 @@ impl AppConfig {
                     id,
                     visible: id.default_visible(),
                 };
-                if id == SidebarTabId::Albums {
+                if id == SidebarTabId::Search {
                     let pos = self
                         .sidebar_tabs
                         .iter()
                         .position(|e| e.id == SidebarTabId::AllTracks)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    self.sidebar_tabs.insert(pos, entry);
+                } else if id == SidebarTabId::Albums {
+                    let pos = self
+                        .sidebar_tabs
+                        .iter()
+                        .position(|e| e.id == SidebarTabId::Search)
+                        .or_else(|| {
+                            self.sidebar_tabs
+                                .iter()
+                                .position(|e| e.id == SidebarTabId::AllTracks)
+                        })
                         .map(|i| i + 1)
                         .unwrap_or(0);
                     self.sidebar_tabs.insert(pos, entry);
@@ -925,23 +1094,57 @@ impl AppConfig {
         shared.cv.notify_one();
     }
 
+    pub fn lyrics_offset_ms(&self, track_key: &str) -> i32 {
+        self.lyrics_offsets_ms.get(track_key).copied().unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_lyrics_offset_ms(&mut self, track_key: &str, offset_ms: i32) {
+        let clamped = offset_ms.clamp(LYRICS_OFFSET_MIN_MS, LYRICS_OFFSET_MAX_MS);
+        if clamped == 0 {
+            self.lyrics_offsets_ms.remove(track_key);
+        } else {
+            self.lyrics_offsets_ms.insert(track_key.to_string(), clamped);
+            if self.lyrics_offsets_ms.len() > MAX_LYRICS_OFFSETS_STORED {
+                sanitize_lyrics_offsets(&mut self.lyrics_offsets_ms);
+            }
+        }
+        self.save();
+    }
+
     fn write_config_to_disk(cfg: &AppConfig) {
         if disk_writes_disabled() {
             return;
         }
         let path = Self::settings_path();
-        if let Ok(json) = serde_json::to_vec_pretty(cfg) {
+        let needs_offset_sanitize = cfg.lyrics_offsets_ms.len() > MAX_LYRICS_OFFSETS_STORED
+            || cfg.lyrics_offsets_ms.values().any(|&v| {
+                v == 0 || !(LYRICS_OFFSET_MIN_MS..=LYRICS_OFFSET_MAX_MS).contains(&v)
+            });
+        let json_res = if needs_offset_sanitize {
+            let mut sanitized = cfg.clone();
+            sanitize_lyrics_offsets(&mut sanitized.lyrics_offsets_ms);
+            serde_json::to_vec_pretty(&sanitized)
+        } else {
+            serde_json::to_vec_pretty(cfg)
+        };
+        if let Ok(json) = json_res {
             if path.exists() {
-                let _ = fs::copy(&path, path.with_extension("json.bak"));
+                let bak_path = path.with_extension("json.bak");
+                if fs::copy(&path, &bak_path).is_ok() {
+                    enforce_owner_only_permissions(&bak_path);
+                }
             }
             let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
+            if write_private_bytes(&tmp, &json).is_ok() {
                 if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::write(&path, &json);
+                    let _ = write_private_bytes(&path, &json);
                     let _ = fs::remove_file(&tmp);
+                } else {
+                    enforce_owner_only_permissions(&path);
                 }
             } else {
-                let _ = fs::write(&path, &json);
+                let _ = write_private_bytes(&path, &json);
             }
         }
     }
@@ -1166,10 +1369,15 @@ impl SessionState {
         let path = Self::session_path();
         if let Ok(json) = serde_json::to_vec_pretty(st) {
             let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
+            if write_private_bytes(&tmp, &json).is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = write_private_bytes(&path, &json);
+                    let _ = fs::remove_file(&tmp);
+                } else {
+                    enforce_owner_only_permissions(&path);
+                }
             } else {
-                let _ = fs::write(&path, &json);
+                let _ = write_private_bytes(&path, &json);
             }
         }
     }
@@ -1343,5 +1551,101 @@ mod tests {
 
         let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize empty legacy json");
         assert_eq!(legacy.ui_prefs.graphics_mode, DiffuseGraphicsMode::Blur);
+    }
+
+    #[test]
+    fn flagship_ui_defaults_and_new_feature_configs_roundtrip() {
+        let prefs = UiPreferences::default();
+        assert!(prefs.show_list_covers);
+        assert!(prefs.dynamic_cover_theme);
+        assert!(prefs.enable_bloom);
+        assert!(prefs.show_album_subtitle);
+
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
+        assert!(legacy.auto_preamp);
+        assert!(legacy.active_autoeq_id.is_none());
+        assert!(legacy.device_eq_profiles.is_empty());
+        assert!(legacy.lyrics_offsets_ms.is_empty());
+        assert!(!legacy.scrobble.any_active());
+        assert!(!legacy.subsonic.is_configured());
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_preamp = false;
+        cfg.active_autoeq_id = Some("sennheiser-hd650".to_string());
+        cfg.device_eq_profiles.insert(
+            "USB DAC".to_string(),
+            DeviceEqProfile {
+                preset_name: "AutoEQ".to_string(),
+                autoeq_id: Some("sennheiser-hd650".to_string()),
+                gains: [1.5, 0.5, 0.0, -0.5, 0.0, 1.0, 2.0, 1.5, 0.5, -1.0],
+                enabled: true,
+            },
+        );
+        cfg.lyrics_offsets_ms
+            .insert("track://demo".to_string(), -450);
+        cfg.scrobble = ScrobbleConfig {
+            lastfm_enabled: true,
+            lastfm_api_key: "key".to_string(),
+            lastfm_api_secret: "secret".to_string(),
+            lastfm_session_key: "sk".to_string(),
+            lastfm_username: "audiophile".to_string(),
+            listenbrainz_enabled: true,
+            listenbrainz_token: "lb-tok".to_string(),
+        };
+        cfg.subsonic = SubsonicConfig {
+            enabled: true,
+            server_url: "https://navidrome.local".to_string(),
+            username: "void".to_string(),
+            password: "pw".to_string(),
+            server_name: "Home Navidrome".to_string(),
+        };
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(!decoded.auto_preamp);
+        assert_eq!(decoded.active_autoeq_id.as_deref(), Some("sennheiser-hd650"));
+        assert_eq!(decoded.device_eq_profiles["USB DAC"].preset_name, "AutoEQ");
+        assert_eq!(decoded.lyrics_offset_ms("track://demo"), -450);
+        assert!(decoded.scrobble.lastfm_ready());
+        assert!(decoded.scrobble.listenbrainz_ready());
+        assert!(decoded.subsonic.is_configured());
+    }
+
+    #[test]
+    fn sanitize_lyrics_offsets_clamps_and_caps_entries() {
+        let mut map = HashMap::new();
+        map.insert("zero".to_string(), 0);
+        map.insert("z_too_high".to_string(), 999_999);
+        map.insert("z_too_low".to_string(), -999_999);
+        for i in 0..(MAX_LYRICS_OFFSETS_STORED + 50) {
+            map.insert(format!("track_{i:05}"), 150);
+        }
+        sanitize_lyrics_offsets(&mut map);
+        assert!(!map.contains_key("zero"));
+        assert_eq!(map.get("z_too_high"), Some(&LYRICS_OFFSET_MAX_MS));
+        assert_eq!(map.get("z_too_low"), Some(&LYRICS_OFFSET_MIN_MS));
+        assert_eq!(map.len(), MAX_LYRICS_OFFSETS_STORED);
+    }
+
+    #[test]
+    fn sanitize_sidebar_tabs_inserts_search_after_all_tracks() {
+        let mut cfg = AppConfig::default();
+        cfg.sidebar_tabs.retain(|e| e.id != SidebarTabId::Search);
+        assert!(!cfg.sidebar_tabs.iter().any(|e| e.id == SidebarTabId::Search));
+
+        cfg.sanitize_sidebar_tabs();
+        let all_pos = cfg
+            .sidebar_tabs
+            .iter()
+            .position(|e| e.id == SidebarTabId::AllTracks)
+            .expect("AllTracks present");
+        let search_pos = cfg
+            .sidebar_tabs
+            .iter()
+            .position(|e| e.id == SidebarTabId::Search)
+            .expect("Search inserted");
+        assert_eq!(search_pos, all_pos + 1);
+        assert!(cfg.sidebar_tabs[search_pos].visible);
+        assert_eq!(cfg.sidebar_tabs.len(), SidebarTabId::ALL.len());
     }
 }

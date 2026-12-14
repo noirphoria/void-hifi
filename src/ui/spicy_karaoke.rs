@@ -4,6 +4,7 @@ use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Galley, Painter, Pos2, Rect,
     RichText, Sense, Stroke, Ui, Vec2,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Marker emitted inside egui paint stream so the wgpu compositor can bracket
@@ -59,7 +60,6 @@ struct VisualSpanRow {
     indices: Vec<usize>,
     galleys: Vec<Arc<Galley>>,
     xs: Vec<f32>,
-    ws: Vec<f32>,
     row_w: f32,
 }
 
@@ -68,7 +68,9 @@ struct MeasuredLine {
     lead_rows: Vec<VisualSpanRow>,
     bg_spans: Vec<LyricWordSpan>,
     bg_rows: Vec<VisualSpanRow>,
+    sub_galleys: Vec<Arc<Galley>>,
     lead_h: f32,
+    bg_h: f32,
     block_h: f32,
     base_y: f32,
     is_pure_dots: bool,
@@ -88,6 +90,8 @@ struct LayoutCacheKey {
     bg_sz_x10: i32,
     line_gap_x10: i32,
     is_synced: bool,
+    show_romanization: bool,
+    show_translation: bool,
     font_sig: u64,
 }
 
@@ -106,6 +110,12 @@ fn lyrics_fingerprint(docs: &LyricsDocument) -> u64 {
         mix(&l.end_secs.to_bits().to_le_bytes());
         mix(l.text.as_bytes());
         mix(l.bg_text.as_bytes());
+        if let Some(ref r) = l.romanized {
+            mix(r.as_bytes());
+        }
+        if let Some(ref t) = l.translated {
+            mix(t.as_bytes());
+        }
         mix(&l.word_spans.len().to_le_bytes());
         mix(&l.bg_spans.len().to_le_bytes());
     }
@@ -129,6 +139,99 @@ fn font_metrics_signature(ctx: &Context, font_id: &FontId) -> u64 {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShapedChar {
+    chr: char,
+    base_x: f32,
+    adv_w: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ShapedWord {
+    chars: Vec<ShapedChar>,
+    word_w: f32,
+    word_h: f32,
+}
+
+#[derive(Default)]
+struct SizedLetterBucket {
+    words: HashMap<String, Arc<ShapedWord>>,
+    chars: HashMap<char, Arc<Galley>>,
+}
+
+#[derive(Default)]
+struct ActiveLetterCache {
+    font_sig: u64,
+    buckets: Vec<(i32, SizedLetterBucket)>,
+}
+
+impl ActiveLetterCache {
+    fn clear(&mut self) {
+        self.buckets.clear();
+    }
+
+    fn sync_font(&mut self, font_sig: u64) {
+        if self.font_sig != font_sig {
+            self.font_sig = font_sig;
+            self.buckets.clear();
+        }
+    }
+
+    fn bucket_mut(&mut self, sz_x10: i32) -> &mut SizedLetterBucket {
+        if let Some(pos) = self.buckets.iter().position(|(k, _)| *k == sz_x10) {
+            if pos != 0 {
+                let entry = self.buckets.remove(pos);
+                self.buckets.insert(0, entry);
+            }
+            return &mut self.buckets[0].1;
+        }
+        if self.buckets.len() >= 32 {
+            self.buckets.pop();
+        }
+        self.buckets.insert(0, (sz_x10, SizedLetterBucket::default()));
+        &mut self.buckets[0].1
+    }
+
+    fn shaped_word(&mut self, painter: &Painter, text: &str, eff_sz: f32) -> Arc<ShapedWord> {
+        let sz_x10 = (eff_sz * 10.0).round() as i32;
+        let q_sz = (sz_x10 as f32) * 0.1;
+        let bucket = self.bucket_mut(sz_x10);
+        if let Some(sw) = bucket.words.get(text) {
+            return Arc::clone(sw);
+        }
+        let font_id = spicy_bold_font(q_sz);
+        let shaped = Arc::new(extract_shaped_word(painter, text, &font_id));
+        for ch in &shaped.chars {
+            if !ch.chr.is_whitespace() && !bucket.chars.contains_key(&ch.chr) {
+                let g = painter.layout_no_wrap(
+                    ch.chr.to_string(),
+                    font_id.clone(),
+                    Color32::PLACEHOLDER,
+                );
+                bucket.chars.insert(ch.chr, g);
+            }
+        }
+        bucket.words.insert(text.to_string(), Arc::clone(&shaped));
+        shaped
+    }
+
+    fn char_galley(&mut self, painter: &Painter, chr: char, eff_sz: f32) -> Arc<Galley> {
+        let sz_x10 = (eff_sz * 10.0).round() as i32;
+        let q_sz = (sz_x10 as f32) * 0.1;
+        let bucket = self.bucket_mut(sz_x10);
+        if let Some(g) = bucket.chars.get(&chr) {
+            return Arc::clone(g);
+        }
+        let g = painter.layout_no_wrap(
+            chr.to_string(),
+            spicy_bold_font(q_sz),
+            Color32::PLACEHOLDER,
+        );
+        bucket.chars.insert(chr, Arc::clone(&g));
+        g
+    }
+}
+
 pub struct SpicyKaraokeState {
     track_ticket: u64,
     line_count: usize,
@@ -146,6 +249,7 @@ pub struct SpicyKaraokeState {
     last_interlude_timing: Option<(f64, f64)>,
     layout_cache_key: Option<LayoutCacheKey>,
     cached_lines: Vec<MeasuredLine>,
+    letter_cache: ActiveLetterCache,
     #[cfg(test)]
     pub layout_cache_rebuilds: u64,
 }
@@ -175,6 +279,7 @@ impl SpicyKaraokeState {
             last_interlude_timing: None,
             layout_cache_key: None,
             cached_lines: Vec::new(),
+            letter_cache: ActiveLetterCache::default(),
             #[cfg(test)]
             layout_cache_rebuilds: 0,
         }
@@ -197,6 +302,17 @@ impl SpicyKaraokeState {
         self.last_interlude_timing = None;
         self.layout_cache_key = None;
         self.cached_lines.clear();
+        self.cached_lines.shrink_to_fit();
+        self.letter_cache.clear();
+        self.motions.shrink_to_fit();
+    }
+
+    pub fn on_seek(&mut self) {
+        self.manual_cooldown = 0.0;
+        self.camera_vel = 0.0;
+        for m in &mut self.motions {
+            m.stagger_delay = 0.0;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -211,6 +327,8 @@ impl SpicyKaraokeState {
         compact: bool,
         font_mul: f32,
         perf_mode: bool,
+        show_romanization: bool,
+        show_translation: bool,
         accent: Color32,
         ink_rgb: [u8; 3],
         back_to_current_label: &str,
@@ -227,21 +345,25 @@ impl SpicyKaraokeState {
         let max_col_w = (avail_w - if compact { 20.0 } else { 44.0 }).clamp(120.0, 860.0);
         let h_inset = if compact { 8.0_f32 } else { 14.0_f32 };
         let wrap_w = (max_col_w - h_inset * 2.0 - 10.0).max(80.0);
-        // Reserve ~6% horizontal headroom so scaling active line up by 1.045x never wraps or clips
-        let wrap_w_safe = (wrap_w * 0.94).max(76.0);
+        // Reserve 10% horizontal headroom so active-line scaling + per-letter wave breathing never wraps or clips
+        let wrap_w_safe = (wrap_w * 0.90).max(76.0);
         let col_left = viewport_rect.left() + ((avail_w - max_col_w) * 0.5).max(0.0);
 
         let is_synced = docs.is_synced;
-        let base_sz = (wrap_w * 0.078).clamp(
+        let raw_base_sz = (wrap_w * 0.078).clamp(
             if compact { 22.0 } else { 28.0 },
             if compact { 32.0 } else { 44.0 },
         ) * font_mul
             * if is_synced { 1.0 } else { 0.80 };
+        // Quantize to 0.1px once so layout_span_rows and ActiveLetterCache share exact widths
+        let base_sz = (raw_base_sz * 10.0).round() * 0.1;
         let font_id = spicy_bold_font(base_sz);
         let line_step_h = (base_sz * 1.18).max(22.0);
-        let bg_sz = (base_sz * 0.72).clamp(13.0, 29.0);
+        let bg_sz = ((base_sz * 0.72).clamp(13.0, 29.0) * 10.0).round() * 0.1;
         let bg_font_id = spicy_bold_font(bg_sz);
         let bg_step_h = (bg_sz * 1.18).max(16.0);
+        let sub_sz = (base_sz * 0.44).clamp(11.5, 17.5);
+        let sub_font_id = FontId::proportional(sub_sz);
         let line_gap = if compact { 18.0_f32 } else { 26.0_f32 };
 
         let adj_time = docs.adjusted_time(pos_secs);
@@ -292,6 +414,8 @@ impl SpicyKaraokeState {
 
         // Cached layout: only re-run ab_glyph text shaping when lyrics, width, font, or size actually change!
         let anchor_offset = viewport_h * 0.50;
+        let font_sig = font_metrics_signature(ctx, &font_id);
+        self.letter_cache.sync_font(font_sig);
         let cache_key = LayoutCacheKey {
             lyrics_fingerprint: lyrics_fingerprint(docs),
             wrap_w_x10: (wrap_w_safe * 10.0).round() as i32,
@@ -299,7 +423,9 @@ impl SpicyKaraokeState {
             bg_sz_x10: (bg_sz * 10.0).round() as i32,
             line_gap_x10: (line_gap * 10.0).round() as i32,
             is_synced,
-            font_sig: font_metrics_signature(ctx, &font_id),
+            show_romanization,
+            show_translation,
+            font_sig,
         };
 
         if self.layout_cache_key != Some(cache_key) || self.cached_lines.len() != line_count {
@@ -350,13 +476,48 @@ impl SpicyKaraokeState {
                     (Vec::new(), Vec::new(), 0.0)
                 };
 
-                let block_h = lead_h + bg_h;
+                let mut sub_galleys: Vec<Arc<Galley>> = Vec::new();
+                let mut sub_h = 0.0_f32;
+                if !is_pure_dots {
+                    if show_romanization {
+                        if let Some(ref rom) = line.romanized {
+                            if !rom.trim().is_empty() {
+                                let g = base_painter.layout(
+                                    rom.clone(),
+                                    sub_font_id.clone(),
+                                    Color32::PLACEHOLDER,
+                                    wrap_w_safe,
+                                );
+                                sub_h += 4.0 + g.size().y;
+                                sub_galleys.push(g);
+                            }
+                        }
+                    }
+                    if show_translation {
+                        if let Some(ref tr) = line.translated {
+                            if !tr.trim().is_empty() {
+                                let g = base_painter.layout(
+                                    tr.clone(),
+                                    sub_font_id.clone(),
+                                    Color32::PLACEHOLDER,
+                                    wrap_w_safe,
+                                );
+                                sub_h += 4.0 + g.size().y;
+                                sub_galleys.push(g);
+                            }
+                        }
+                    }
+                }
+
+                let block_h = lead_h + bg_h + sub_h;
                 self.cached_lines.push(MeasuredLine {
                     spans,
                     lead_rows,
                     bg_spans,
                     bg_rows,
+                    sub_galleys,
                     lead_h,
+                    bg_h,
                     block_h,
                     base_y: 0.0,
                     is_pure_dots,
@@ -385,9 +546,22 @@ impl SpicyKaraokeState {
 
         // Detect active-line transitions to trigger SpicyLyrics staggered cascade wave
         if is_synced && self.last_active_idx != active_idx {
+            let jumped_far = match (self.last_active_idx, active_idx) {
+                (Some(prev), Some(next)) => prev.abs_diff(next) > 1,
+                _ => false,
+            };
             self.last_active_idx = active_idx;
             self.transition_elapsed = 0.0;
-            if let Some(a) = active_idx {
+            if jumped_far {
+                // On seeks / large jumps, immediately clear stale highlight focus on old lines
+                for (i, m) in self.motions.iter_mut().enumerate() {
+                    if active_idx != Some(i) {
+                        m.focus = 0.0;
+                        m.focus_vel = 0.0;
+                    }
+                    m.stagger_delay = 0.0;
+                }
+            } else if let Some(a) = active_idx {
                 for (i, m) in self.motions.iter_mut().enumerate() {
                     let delta = (i as isize - a as isize).clamp(0, 8) as f32;
                     m.stagger_delay = if self.manual_cooldown <= 0.0 {
@@ -599,10 +773,15 @@ impl SpicyKaraokeState {
             }
         }
 
-        // Bucket visible lines for SpicyLyrics 5-pass GPU blur + letter-glow rendering
-        let mut blur_buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()]; // [far, mid, near]
-        let mut active_indices: Vec<usize> = Vec::new();
-        let mut hovered_indices: Vec<usize> = Vec::new();
+        // Bucket visible lines for SpicyLyrics 5-pass GPU blur + letter-glow rendering.
+        // Smoothly crossfade entering/leaving active (and hovered) lines between their GPU blur
+        // bucket and the crisp foreground layer so there is never a 1-frame blur pop.
+        const FOCUS_BLUR_CROSSFADE_END: f32 = 0.45;
+        const HOVER_BLUR_CROSSFADE_END: f32 = 0.35;
+
+        let mut blur_buckets: [Vec<(usize, f32)>; 3] = [Vec::new(), Vec::new(), Vec::new()]; // [far, mid, near]
+        let mut active_entries: Vec<(usize, f32)> = Vec::new();
+        let mut hovered_entries: Vec<(usize, f32)> = Vec::new();
 
         for i in 0..line_count {
             let ml = &measured[i];
@@ -613,27 +792,52 @@ impl SpicyKaraokeState {
             {
                 continue;
             }
+            let dist = active_idx
+                .or_else(|| interlude_now.map(|(idx, _, _)| idx))
+                .map(|a| (i as isize - a as isize).unsigned_abs())
+                .unwrap_or(i.min(3));
+            let bucket_idx = match dist {
+                0 | 1 => 2,
+                2 => 1,
+                _ => 0,
+            };
+
             let is_active = active_idx == Some(i);
-            if is_active || m.focus > 0.04 {
-                active_indices.push(i);
-            } else if m.hover_t > 0.12 {
-                hovered_indices.push(i);
-            } else if !is_synced {
-                hovered_indices.push(i);
-            } else {
-                let dist = active_idx
-                    .or_else(|| interlude_now.map(|(idx, _, _)| idx))
-                    .map(|a| (i as isize - a as isize).unsigned_abs())
-                    .unwrap_or(i.min(3));
-                match dist {
-                    0 | 1 => blur_buckets[2].push(i),
-                    2 => blur_buckets[1].push(i),
-                    _ => blur_buckets[0].push(i),
+            if is_active || m.focus > 0.004 {
+                if perf_mode || ml.is_pure_dots {
+                    active_entries.push((i, 1.0));
+                } else {
+                    let crisp_w = smoothstep01((m.focus / FOCUS_BLUR_CROSSFADE_END).clamp(0.0, 1.0));
+                    let blur_w = 1.0 - crisp_w;
+                    if crisp_w > 0.004 {
+                        active_entries.push((i, crisp_w));
+                    }
+                    if blur_w > 0.004 {
+                        blur_buckets[bucket_idx].push((i, blur_w));
+                    }
                 }
+            } else if !is_synced {
+                hovered_entries.push((i, 1.0));
+            } else if m.hover_t > 0.005 {
+                if perf_mode {
+                    hovered_entries.push((i, 1.0));
+                } else {
+                    let crisp_w =
+                        smoothstep01((m.hover_t / HOVER_BLUR_CROSSFADE_END).clamp(0.0, 1.0));
+                    let blur_w = 1.0 - crisp_w;
+                    if crisp_w > 0.004 {
+                        hovered_entries.push((i, crisp_w));
+                    }
+                    if blur_w > 0.004 {
+                        blur_buckets[bucket_idx].push((i, blur_w));
+                    }
+                }
+            } else {
+                blur_buckets[bucket_idx].push((i, 1.0));
             }
         }
 
-        // Compute inactive line opacity (matching SpicyLyrics depth hierarchy + anticipation ramp)
+        // Compute inactive line opacity (sharper depth focus hierarchy + anticipation ramp)
         let inactive_alpha_for = |i: usize, m: &SpicyLineMotion, row_center_y: f32| -> f32 {
             let edge_m = viewport_edge_mask(row_center_y, viewport_rect);
             if !is_synced {
@@ -646,34 +850,34 @@ impl SpicyKaraokeState {
                 .unwrap_or(i.min(3));
             let mut base_a = if is_sung {
                 match dist {
-                    0 | 1 => 0.28,
-                    2 => 0.21,
-                    _ => 0.15,
+                    0 | 1 => 0.22,
+                    2 => 0.13,
+                    _ => 0.08,
                 }
             } else {
                 match dist {
-                    0 | 1 => 0.48,
-                    2 => 0.34,
-                    _ => 0.22,
+                    0 | 1 => 0.32,
+                    2 => 0.19,
+                    _ => 0.11,
                 }
             };
             if active_idx.map(|a| a + 1 == i).unwrap_or(false) {
                 let until = docs.lines[i].time_secs - adj_time;
                 if (0.0..=0.35).contains(&until) {
                     let ant = (1.0 - until / 0.35) as f32;
-                    base_a = (base_a + 0.14 * ant).min(0.62);
+                    base_a = (base_a + 0.10 * ant).min(0.42);
                 }
             }
-            ((base_a + (0.94 - base_a) * m.hover_t) * edge_m).clamp(0.0, 1.0)
+            ((base_a + (0.92 - base_a) * m.hover_t) * edge_m).clamp(0.0, 1.0)
         };
 
         let painter = ui.painter_at(viewport_rect);
 
         // Pass 1..3: Blurred inactive lines (real GPU Gaussian blur FBO passes!)
-        let bucket_radii = [4.6_f32, 2.6_f32, 1.15_f32];
+        let bucket_radii = [5.2_f32, 3.0_f32, 1.45_f32];
         if perf_mode {
             for bucket in &blur_buckets {
-                for &i in bucket {
+                for &(i, weight) in bucket {
                     let ml = &measured[i];
                     let m = &self.motions[i];
                     let row_top = top_origin + m.y_pos;
@@ -681,7 +885,7 @@ impl SpicyKaraokeState {
                         Pos2::new(col_left, row_top),
                         Vec2::new(max_col_w, ml.block_h),
                     );
-                    let a = inactive_alpha_for(i, m, row_rect.center().y);
+                    let a = (inactive_alpha_for(i, m, row_rect.center().y) * weight).clamp(0.0, 1.0);
                     paint_static_measured_line(
                         &painter,
                         row_rect,
@@ -702,7 +906,7 @@ impl SpicyKaraokeState {
                     continue;
                 }
                 emit_begin_offscreen_layer(&painter, viewport_rect);
-                for &i in bucket {
+                for &(i, weight) in bucket {
                     let ml = &measured[i];
                     let m = &self.motions[i];
                     let row_top = top_origin + m.y_pos;
@@ -716,6 +920,7 @@ impl SpicyKaraokeState {
                         // Edge mask is applied in the GPU composite pass
                         a = (a / edge_m).clamp(0.0, 1.0);
                     }
+                    a = (a * weight).clamp(0.0, 1.0);
                     paint_static_measured_line(
                         &painter,
                         row_rect,
@@ -734,7 +939,7 @@ impl SpicyKaraokeState {
         }
 
         // Hovered / Static crisp inactive lines
-        for &i in &hovered_indices {
+        for &(i, weight) in &hovered_entries {
             let ml = &measured[i];
             let m = &self.motions[i];
             let row_top = top_origin + m.y_pos;
@@ -742,7 +947,7 @@ impl SpicyKaraokeState {
                 Pos2::new(col_left, row_top),
                 Vec2::new(max_col_w, ml.block_h),
             );
-            let a = inactive_alpha_for(i, m, row_rect.center().y);
+            let a = (inactive_alpha_for(i, m, row_rect.center().y) * weight).clamp(0.0, 1.0);
             paint_static_measured_line(
                 &painter,
                 row_rect,
@@ -821,7 +1026,7 @@ impl SpicyKaraokeState {
         };
 
         // Pass 4: Real GPU letter-exact additive glow for active lines & interlude dots
-        if !perf_mode && (!active_indices.is_empty() || interlude_draw_box.is_some()) {
+        if !perf_mode && (!active_entries.is_empty() || interlude_draw_box.is_some()) {
             emit_begin_offscreen_layer(&painter, viewport_rect);
             if let Some((inter_idx, gap_s, gap_e, d_rect, clip_r)) = interlude_draw_box {
                 let clip_p = painter.with_clip_rect(clip_r);
@@ -839,7 +1044,7 @@ impl SpicyKaraokeState {
                     true,
                 );
             }
-            for &i in &active_indices {
+            for &(i, crisp_w) in &active_entries {
                 let ml = &measured[i];
                 let m = &self.motions[i];
                 let row_top = top_origin + m.y_pos;
@@ -864,6 +1069,7 @@ impl SpicyKaraokeState {
                 } else {
                     paint_active_measured_line(
                         &painter,
+                        &mut self.letter_cache,
                         row_rect,
                         h_inset,
                         row_top,
@@ -876,12 +1082,12 @@ impl SpicyKaraokeState {
                         adj_time,
                         m.focus,
                         ink_rgb,
-                        1.0,
+                        crisp_w,
                         true,
                     );
                 }
             }
-            emit_composite_blurred_layer(&painter, viewport_rect, 10.5, 0.58, true);
+            emit_composite_blurred_layer(&painter, viewport_rect, 10.5, 0.78, true);
         }
 
         // Pass 5: Crisp Foreground active lines + active interlude dots
@@ -906,7 +1112,7 @@ impl SpicyKaraokeState {
             animating = true;
         }
 
-        for &i in &active_indices {
+        for &(i, crisp_w) in &active_entries {
             let ml = &measured[i];
             let m = &self.motions[i];
             let row_top = top_origin + m.y_pos;
@@ -932,6 +1138,7 @@ impl SpicyKaraokeState {
             } else {
                 paint_active_measured_line(
                     &painter,
+                    &mut self.letter_cache,
                     row_rect,
                     h_inset,
                     row_top,
@@ -944,7 +1151,7 @@ impl SpicyKaraokeState {
                     adj_time,
                     m.focus,
                     ink_rgb,
-                    edge_m,
+                    edge_m * crisp_w,
                     false,
                 );
             }
@@ -1086,55 +1293,79 @@ fn split_overlong_spans(
     };
     let mut out = Vec::with_capacity(spans.len());
     let mut grp: Vec<&LyricWordSpan> = Vec::new();
+    let flush_grp = |grp: &mut Vec<&LyricWordSpan>, out: &mut Vec<LyricWordSpan>| {
+        if grp.is_empty() {
+            return;
+        }
+        let grp_w: f32 = grp.iter().map(|s| measure_w(&s.text)).sum();
+        if grp_w <= wrap_w {
+            out.extend(grp.drain(..).cloned());
+            return;
+        }
+        let mut cur_line_w = 0.0_f32;
+        for gsp in grp.drain(..) {
+            let sp_w = measure_w(&gsp.text);
+            if sp_w <= wrap_w || gsp.text.chars().count() <= 1 {
+                if cur_line_w > 0.0 && cur_line_w + sp_w > wrap_w {
+                    if let Some(prev) = out.last_mut() {
+                        prev.is_part_of_word = false;
+                    }
+                    cur_line_w = 0.0;
+                }
+                out.push(gsp.clone());
+                cur_line_w += sp_w;
+                if !gsp.is_part_of_word {
+                    cur_line_w = 0.0;
+                }
+                continue;
+            }
+            if cur_line_w > 0.0 {
+                if let Some(prev) = out.last_mut() {
+                    prev.is_part_of_word = false;
+                }
+                cur_line_w = 0.0;
+            }
+            let total_chars = gsp.text.chars().count().max(1) as f64;
+            let dt = gsp.end_secs - gsp.start_secs;
+            let mut cur = String::new();
+            let mut start_ch = 0usize;
+            let mut cur_ch = 0usize;
+            for ch in gsp.text.chars() {
+                let cand = format!("{cur}{ch}");
+                if !cur.is_empty() && measure_w(&cand) > wrap_w {
+                    let s0 = gsp.start_secs + dt * (start_ch as f64 / total_chars);
+                    let s1 = gsp.start_secs + dt * (cur_ch as f64 / total_chars);
+                    out.push(LyricWordSpan {
+                        start_secs: s0,
+                        end_secs: s1.max(s0 + 0.01),
+                        text: std::mem::take(&mut cur),
+                        is_part_of_word: false,
+                    });
+                    start_ch = cur_ch;
+                }
+                cur.push(ch);
+                cur_ch += 1;
+            }
+            if !cur.is_empty() {
+                let s0 = gsp.start_secs + dt * (start_ch as f64 / total_chars);
+                let tail_w = measure_w(&cur);
+                out.push(LyricWordSpan {
+                    start_secs: s0,
+                    end_secs: gsp.end_secs.max(s0 + 0.01),
+                    text: cur,
+                    is_part_of_word: gsp.is_part_of_word,
+                });
+                cur_line_w = if gsp.is_part_of_word { tail_w } else { 0.0 };
+            }
+        }
+    };
     for sp in spans {
         grp.push(sp);
         if !sp.is_part_of_word {
-            let grp_w: f32 = grp.iter().map(|s| measure_w(&s.text)).sum();
-            if grp_w <= wrap_w {
-                out.extend(grp.drain(..).cloned());
-            } else {
-                for gsp in grp.drain(..) {
-                    if measure_w(&gsp.text) <= wrap_w || gsp.text.chars().count() <= 1 {
-                        out.push(gsp.clone());
-                        continue;
-                    }
-                    let total_chars = gsp.text.chars().count().max(1) as f64;
-                    let dt = gsp.end_secs - gsp.start_secs;
-                    let mut cur = String::new();
-                    let mut start_ch = 0usize;
-                    let mut cur_ch = 0usize;
-                    for ch in gsp.text.chars() {
-                        let cand = format!("{cur}{ch}");
-                        if !cur.is_empty() && measure_w(&cand) > wrap_w {
-                            let s0 = gsp.start_secs + dt * (start_ch as f64 / total_chars);
-                            let s1 = gsp.start_secs + dt * (cur_ch as f64 / total_chars);
-                            out.push(LyricWordSpan {
-                                start_secs: s0,
-                                end_secs: s1.max(s0 + 0.01),
-                                text: std::mem::take(&mut cur),
-                                is_part_of_word: false,
-                            });
-                            start_ch = cur_ch;
-                        }
-                        cur.push(ch);
-                        cur_ch += 1;
-                    }
-                    if !cur.is_empty() {
-                        let s0 = gsp.start_secs + dt * (start_ch as f64 / total_chars);
-                        out.push(LyricWordSpan {
-                            start_secs: s0,
-                            end_secs: gsp.end_secs.max(s0 + 0.01),
-                            text: cur,
-                            is_part_of_word: gsp.is_part_of_word,
-                        });
-                    }
-                }
-            }
+            flush_grp(&mut grp, &mut out);
         }
     }
-    if !grp.is_empty() {
-        out.extend(grp.into_iter().cloned());
-    }
+    flush_grp(&mut grp, &mut out);
     out
 }
 
@@ -1181,14 +1412,12 @@ fn layout_span_rows(
         .into_iter()
         .map(|indices| {
             let mut xs = Vec::with_capacity(indices.len());
-            let mut ws = Vec::with_capacity(indices.len());
             let mut galleys = Vec::with_capacity(indices.len());
             let mut x = 0.0_f32;
             for &si in &indices {
                 let g = Arc::clone(&all_galleys[si]);
                 let w = g.size().x;
                 xs.push(x);
-                ws.push(w);
                 galleys.push(g);
                 x += w;
             }
@@ -1196,7 +1425,6 @@ fn layout_span_rows(
                 indices,
                 galleys,
                 xs,
-                ws,
                 row_w: x,
             }
         })
@@ -1271,11 +1499,27 @@ fn paint_static_measured_line(
             }
         }
     }
+    if !ml.sub_galleys.is_empty() {
+        let mut sy = top_y + ml.lead_h + ml.bg_h;
+        for (idx, g) in ml.sub_galleys.iter().enumerate() {
+            sy += 4.0;
+            let sub_a = alpha * if idx == 0 { 0.72 } else { 0.80 };
+            let sub_col = spicy_ink(ink_rgb, sub_a);
+            let gx = if line.opposite_aligned {
+                (row_rect.right() - h_inset - g.size().x).max(row_rect.left() + h_inset)
+            } else {
+                row_rect.left() + h_inset
+            };
+            painter.galley(Pos2::new(gx, sy), Arc::clone(g), sub_col);
+            sy += g.size().y;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_active_measured_line(
     painter: &Painter,
+    letter_cache: &mut ActiveLetterCache,
     row_rect: Rect,
     h_inset: f32,
     top_y: f32,
@@ -1293,6 +1537,7 @@ fn paint_active_measured_line(
 ) {
     paint_active_rows_group(
         painter,
+        letter_cache,
         row_rect,
         h_inset,
         top_y,
@@ -1300,6 +1545,7 @@ fn paint_active_measured_line(
         base_sz,
         line.opposite_aligned,
         false,
+        line.end_secs,
         &ml.spans,
         &ml.lead_rows,
         adj_time,
@@ -1311,6 +1557,7 @@ fn paint_active_measured_line(
     if !ml.bg_rows.is_empty() {
         paint_active_rows_group(
             painter,
+            letter_cache,
             row_rect,
             h_inset,
             top_y + ml.lead_h + 5.0,
@@ -1318,6 +1565,7 @@ fn paint_active_measured_line(
             bg_sz,
             line.opposite_aligned,
             true,
+            line.end_secs,
             &ml.bg_spans,
             &ml.bg_rows,
             adj_time,
@@ -1327,11 +1575,686 @@ fn paint_active_measured_line(
             glow_pass,
         );
     }
+    if !glow_pass && !ml.sub_galleys.is_empty() {
+        let mut sy = top_y + ml.lead_h + ml.bg_h;
+        for (idx, g) in ml.sub_galleys.iter().enumerate() {
+            sy += 4.0;
+            let base_sub = if idx == 0 { 0.68 } else { 0.80 };
+            let sub_a = (base_sub * (0.45 + 0.55 * focus) * edge_mask).clamp(0.0, 1.0);
+            let sub_col = spicy_ink(ink_rgb, sub_a);
+            let gx = if line.opposite_aligned {
+                (row_rect.right() - h_inset - g.size().x).max(row_rect.left() + h_inset)
+            } else {
+                row_rect.left() + h_inset
+            };
+            painter.galley(Pos2::new(gx, sy), Arc::clone(g), sub_col);
+            sy += g.size().y;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RowWaveSpan {
+    start_secs: f64,
+    end_secs: f64,
+    is_part_of_word: bool,
+    visible_chars: usize,
+    sx: f32,
+    sw: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LetterLayoutSlot {
+    chr: char,
+    /// Positioned left x relative to word/span origin (exact shaped kerning + word-local symmetric push).
+    x: f32,
+    /// Logical glyph advance width at canonical `eff_sz`.
+    adv_w: f32,
+    /// Combined vertical lift in pixels (`<= 0.0` when lifted: RefreshedLift + RefreshedEmphasis).
+    y_lift: f32,
+    /// Per-character sweep progress in `[0.0, 1.0]`.
+    char_p: f32,
+    /// Per-character RefreshedEmphasis swell amount in `[0.0, 1.0]`.
+    emphasis: f32,
+    /// Smooth continuous per-glyph vertex scale in `[1.0, 1.14]`, matched to horizontal push.
+    scale: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ComputedWordLetters {
+    slots: Vec<LetterLayoutSlot>,
+    /// Total word-local symmetric horizontal expansion (centered around 0; never propagates to following words).
+    #[cfg(test)]
+    total_extra: f32,
+}
+
+#[inline]
+fn smoothstep01(u: f32) -> f32 {
+    let t = u.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Spicy Lyrics Bloom Renderer (`RefreshedLift`): analytic underdamped spring response
+/// (`Omega = 5.0 rad/s`, `Damping = 0.93`). Rises smoothly once with zero initial slope
+/// and settles gently at `1.0` without nervous up-and-down hopping.
+#[inline]
+fn get_refreshed_lift(elapsed_s: f32) -> f32 {
+    const OMEGA: f32 = 5.0;
+    const DAMPING: f32 = 0.93;
+
+    if !elapsed_s.is_finite() || elapsed_s <= 0.0 {
+        return 0.0;
+    }
+    if elapsed_s >= 6.0 {
+        return 1.0;
+    }
+    let wd = OMEGA * (1.0 - DAMPING * DAMPING).sqrt();
+    let decay = (-DAMPING * OMEGA * elapsed_s).exp();
+    let lift = 1.0
+        - decay
+            * ((wd * elapsed_s).cos() + (DAMPING * OMEGA / wd) * (wd * elapsed_s).sin());
+    lift.max(0.0)
+}
+
+/// Exact CSS cubic-bezier easing curve `cubic-bezier(x1, y1, x2, y2)`.
+#[inline]
+fn cubic_bezier_ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |u: f32| ((ax * u + bx) * u + cx) * u;
+    let sample_dx = |u: f32| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let sample_y = |u: f32| ((ay * u + by) * u + cy) * u;
+
+    // Newton-Raphson with bisection safeguard for guaranteed convergence
+    let mut u = t;
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..8 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let d = sample_dx(u);
+        if d.abs() > 1e-5 {
+            let next = u - err / d;
+            if next > lo && next < hi {
+                u = next;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample_y(u)
+}
+
+/// Standard CSS `ease` = `cubic-bezier(0.25, 0.1, 0.25, 1.0)` used by Spicy Lyrics `RefreshedEmphasis`.
+#[inline]
+fn css_ease(t: f32) -> f32 {
+    cubic_bezier_ease(t, 0.25, 0.1, 0.25, 1.0)
+}
+
+/// Smooth emphasis intensity for a word duration:
+/// - Subtle micro-breath (`0.08..0.22`) on normal words (< 0.75s) for organic per-letter life
+/// - Held/emphasized vocal swell (`0.22..1.00`) scaling smoothly from `0.75s` to `1.80s`
+#[inline]
+fn word_emphasis_strength(word_dur: f32) -> f32 {
+    if word_dur >= 0.75 {
+        let u = smoothstep01(((word_dur - 0.75) / 1.05).clamp(0.0, 1.0));
+        0.22 + 0.78 * u
+    } else {
+        let u = smoothstep01(((word_dur - 0.15) / 0.60).clamp(0.0, 1.0));
+        0.08 + 0.14 * u
+    }
+}
+
+/// Per-letter `RefreshedEmphasis` envelope (`0.0..=1.0`) using staggered cubic-bezier attack & release:
+/// `stagger = min(0.40 * phase / n, 0.40)`, `hold_s = 2.0 * phase / n`, `phase = min(word_dur, 3.0)`.
+#[inline]
+fn letter_emphasis_envelope(
+    elapsed_word: f32,
+    word_dur: f32,
+    char_idx: usize,
+    char_count: usize,
+) -> f32 {
+    let n = char_count.max(1) as f32;
+    let phase = word_dur.clamp(0.08, 3.0);
+    let stagger = (0.40 * phase / n).min(0.40);
+    let hold_s = (2.0 * phase / n).clamp(0.09, 1.10);
+    let release_dur = (word_dur * 0.32).clamp(0.22, 0.50);
+    let rel_start = (word_dur - release_dur * 0.25).max(hold_s * 0.85);
+
+    let lt = elapsed_word - (char_idx as f32) * stagger;
+    if lt <= 0.0 {
+        return 0.0;
+    }
+    let attack = css_ease((lt / hold_s).clamp(0.0, 1.0));
+    let release = if lt <= rel_start {
+        1.0
+    } else {
+        1.0 - css_ease(((lt - rel_start) / release_dur).clamp(0.0, 1.0))
+    };
+    (attack * release).clamp(0.0, 1.0)
+}
+
+/// Extract exact font-shaped per-character `(base_x, adv_w)` from the full word galley so kerning
+/// stays intact across Latin, Cyrillic, and CJK. Falls back to non-negative prefix-width diffs if
+/// the glyph count ever diverges from `text.chars()`.
+fn extract_shaped_word(painter: &Painter, text: &str, font_id: &FontId) -> ShapedWord {
+    let word_galley = painter.layout_no_wrap(text.to_string(), font_id.clone(), Color32::PLACEHOLDER);
+    let word_h = word_galley.size().y;
+    let text_chars: Vec<char> = text.chars().collect();
+    let mut chars = Vec::with_capacity(text_chars.len());
+
+    if word_galley.rows.len() == 1 && word_galley.rows[0].glyphs.len() == text_chars.len() {
+        let mut prev_x = 0.0_f32;
+        for (i, g) in word_galley.rows[0].glyphs.iter().enumerate() {
+            let adv_w = if g.advance_width.is_finite() {
+                g.advance_width.max(0.0)
+            } else {
+                0.0
+            };
+            let raw_x = if g.pos.x.is_finite() { g.pos.x } else { prev_x };
+            let base_x = if i == 0 { raw_x } else { raw_x.max(prev_x) };
+            chars.push(ShapedChar {
+                chr: g.chr,
+                base_x,
+                adv_w,
+            });
+            prev_x = base_x;
+        }
+    } else {
+        let mut prev_w = 0.0_f32;
+        let mut prefix = String::with_capacity(text.len());
+        for ch in text_chars {
+            prefix.push(ch);
+            let next_w = painter
+                .layout_no_wrap(prefix.clone(), font_id.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x;
+            let next_w = if next_w.is_finite() {
+                next_w.max(prev_w)
+            } else {
+                prev_w
+            };
+            let adv_w = (next_w - prev_w).max(0.0);
+            chars.push(ShapedChar {
+                chr: ch,
+                base_x: prev_w,
+                adv_w,
+            });
+            prev_w = next_w;
+        }
+    }
+
+    let max_end = chars
+        .iter()
+        .map(|c| c.base_x + c.adv_w)
+        .fold(0.0_f32, f32::max);
+    let word_w = word_galley.size().x.max(max_end);
+
+    ShapedWord {
+        chars,
+        word_w,
+        word_h,
+    }
+}
+
+/// Spicy Lyrics `RefreshedSweep` reach spillover past a span's right edge (in leading-edge space):
+/// - Connected syllable (`is_part_of_word`): `0.25 * fade_w` (steady cadence across syllable seam)
+/// - Held/emphasized word (`dur >= 0.75s`): `0.25..0.12 * fade_w` (lingers warmly on long note)
+/// - Short word (`<= 2` visible chars): `0.50 * fade_w` (ensures short words light cleanly)
+/// - Normal word: `0.25 * fade_w`
+#[inline]
+fn span_sweep_reach(sp: &RowWaveSpan, fade_w: f32) -> f32 {
+    let dur = (sp.end_secs - sp.start_secs).max(0.025);
+    if sp.is_part_of_word {
+        0.25 * fade_w
+    } else if dur >= 0.75 {
+        let u = ((dur - 0.75) / 1.05).clamp(0.0, 1.0) as f32;
+        (0.25 - 0.13 * u) * fade_w
+    } else if sp.visible_chars <= 2 {
+        0.50 * fade_w
+    } else {
+        0.25 * fade_w
+    }
+}
+
+/// Compute continuous line-level `RefreshedSweep` wave centers across a visual row.
+/// Returns `edge_x` (center of the `fade_w` gradient band, where `fade_l = edge_x - half_feather`
+/// is 100% lit and `fade_r = edge_x + half_feather` is 0% lit).
+///
+/// Eliminates the first-span `sx - half_feather` velocity whip via a brief natural-cadence
+/// pre-lead entry, preserves exact C0 continuity & `Reach` spillover across words/syllables,
+/// isolates words across musical pauses (> 140ms), and finishes lighting the trailing fade at
+/// row/run end over `RushMs = 0.50s` with cubic ease-out (`Reach = 1.00 * fade_w`).
+fn compute_row_wave_edges(spans: &[RowWaveSpan], adj_time: f64, fade_w: f32) -> Vec<f32> {
+    let m = spans.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    const CONTIGUOUS_GAP_SECS: f64 = 0.14;
+    const RUSH_SECS: f64 = 0.50;
+
+    let half_feather = (fade_w * 0.5).max(1.0);
+    let mut edges = vec![0.0_f32; m];
+    let mut run_start = 0usize;
+
+    while run_start < m {
+        let mut run_end = run_start;
+        while run_end + 1 < m {
+            let cur = spans[run_end];
+            let nxt = spans[run_end + 1];
+            if cur.is_part_of_word || (nxt.start_secs - cur.end_secs) <= CONTIGUOUS_GAP_SECS {
+                run_end += 1;
+            } else {
+                break;
+            }
+        }
+
+        let sp0 = spans[run_start];
+        let reach_0 = span_sweep_reach(&sp0, fade_w);
+        // Entry lead matches normal reach so the first word sweeps at natural cadence instead of whipping.
+        let entry_lead = reach_0.min(0.25 * fade_w);
+        let gap_before = if run_start > 0 {
+            (sp0.start_secs - spans[run_start - 1].end_secs).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        let dur0 = (sp0.end_secs - sp0.start_secs).max(0.05);
+        let natural_speed = (sp0.sw as f64 / dur0).clamp(80.0, 360.0);
+        let pre_lead = ((entry_lead as f64) / natural_speed)
+            .clamp(0.035, 0.085)
+            .min(gap_before * 0.45);
+
+        let mut prev_to_head = sp0.sx + entry_lead;
+        let mut run_head = if adj_time <= sp0.start_secs - pre_lead {
+            sp0.sx - 0.5
+        } else if adj_time < sp0.start_secs {
+            let u = ((adj_time - (sp0.start_secs - pre_lead)) / pre_lead.max(1e-4))
+                .clamp(0.0, 1.0) as f32;
+            sp0.sx + entry_lead * smoothstep01(u)
+        } else {
+            prev_to_head
+        };
+
+        for k in run_start..=run_end {
+            let sp = spans[k];
+            let is_run_last = k == run_end;
+            let from_head = prev_to_head;
+            let reach_k = span_sweep_reach(&sp, fade_w);
+            let to_head = (sp.sx + sp.sw + reach_k).max(from_head);
+            prev_to_head = to_head;
+
+            if adj_time >= sp.end_secs {
+                let span_head = if is_run_last {
+                    // Row/run end: sweep full `1.00 * fade_w` past the end over `RushMs = 0.50s` (cubic ease-out)
+                    let rush_target = (sp.sx + sp.sw + fade_w + 4.0).max(to_head);
+                    let rush_u = ((adj_time - sp.end_secs) / RUSH_SECS).clamp(0.0, 1.0) as f32;
+                    let rush_ease = 1.0 - (1.0 - rush_u).powi(3);
+                    to_head + (rush_target - to_head) * rush_ease
+                } else {
+                    to_head
+                };
+                if span_head > run_head {
+                    run_head = span_head;
+                }
+            } else if adj_time > sp.start_secs {
+                let dur = (sp.end_secs - sp.start_secs).max(0.025);
+                let share = ((adj_time - sp.start_secs) / dur).clamp(0.0, 1.0) as f32;
+                let span_head = from_head + (to_head - from_head) * share;
+                if span_head > run_head {
+                    run_head = span_head;
+                }
+            }
+        }
+
+        let run_edge_x = run_head - half_feather;
+        for edge in &mut edges[run_start..=run_end] {
+            *edge = run_edge_x;
+        }
+        run_start = run_end + 1;
+    }
+
+    edges
+}
+
+/// Pure word-local per-letter layout solver (Spicy Lyrics `RefreshedLift` + `RefreshedEmphasis`):
+/// - One-way damped spring lift (`get_refreshed_lift`) so sung letters rise once and stay lifted.
+/// - Staggered cubic-bezier emphasis swell (`css_ease`) for held words + subtle micro-breath on normal words.
+/// - Strictly word-local symmetric horizontal neighbor push anchored at the center of THAT word
+///   (`dx_i = cum_before + 0.5 * extra_i - 0.5 * total_extra`): left letters nudge left, right
+///   letters nudge right, word center never drifts, and adjacent glyphs can NEVER overlap.
+#[allow(clippy::too_many_arguments)]
+fn compute_letter_layout(
+    chars: &[ShapedChar],
+    span_origin_x: f32,
+    start_secs: f64,
+    end_secs: f64,
+    adj_time: f64,
+    wave_x: f32,
+    fade_w: f32,
+    eff_sz: f32,
+    focus_vis: f32,
+) -> ComputedWordLetters {
+    let half_feather = (fade_w * 0.5).max(1.0);
+    let feather = (half_feather * 2.0).max(2.0);
+
+    let mut visible_count = 0usize;
+    let mut visible_w = 0.0_f32;
+    for ch in chars {
+        if !ch.chr.is_whitespace() {
+            visible_count += 1;
+            visible_w = visible_w.max(ch.base_x + ch.adv_w);
+        }
+    }
+    let visible_w = visible_w.max(1.0);
+    let dur_f64 = (end_secs - start_secs).max(0.025);
+    let word_dur = dur_f64 as f32;
+    let elapsed_word = (adj_time - start_secs) as f32;
+    let emph_strength = word_emphasis_strength(word_dur);
+
+    let mut char_ps = Vec::with_capacity(chars.len());
+    let mut y_lifts = Vec::with_capacity(chars.len());
+    let mut emphases = Vec::with_capacity(chars.len());
+    let mut scales = Vec::with_capacity(chars.len());
+    let mut extras = Vec::with_capacity(chars.len());
+    let mut total_extra = 0.0_f32;
+    let mut vi = 0usize;
+
+    for ch in chars {
+        let base_mid = span_origin_x + ch.base_x + ch.adv_w * 0.5;
+        let char_p = ((wave_x - (base_mid - half_feather)) / feather).clamp(0.0, 1.0);
+        char_ps.push(char_p);
+
+        if ch.chr.is_whitespace() {
+            y_lifts.push(0.0);
+            emphases.push(0.0);
+            scales.push(1.0);
+            extras.push(0.0);
+            continue;
+        }
+
+        let char_frac = (ch.base_x / visible_w).clamp(0.0, 0.92) as f64;
+        let letter_start_s = start_secs + dur_f64 * char_frac;
+        let lift = get_refreshed_lift((adj_time - letter_start_s) as f32);
+        let env = letter_emphasis_envelope(elapsed_word, word_dur, vi, visible_count);
+        let emphasis = (env * emph_strength).clamp(0.0, 1.0);
+        vi += 1;
+
+        let y_lift = -eff_sz * (0.0588 * lift + 0.040 * emphasis) * focus_vis;
+        let scale = (1.0 + 0.11 * emphasis * focus_vis).clamp(1.0, 1.14);
+        let extra = (scale - 1.0) * ch.adv_w;
+
+        y_lifts.push(y_lift);
+        emphases.push(emphasis);
+        scales.push(scale);
+        extras.push(extra);
+        total_extra += extra;
+    }
+
+    // Cap word-local outward expansion so neighboring words on the row never touch,
+    // scaling both `extra` and `(scale - 1.0)` together so swollen glyphs never collide.
+    let max_total_extra = (eff_sz * 0.44).min(visible_w * 0.14);
+    if total_extra > max_total_extra && total_extra > 1e-6 {
+        let s = max_total_extra / total_extra;
+        for (e, sc) in extras.iter_mut().zip(scales.iter_mut()) {
+            *e *= s;
+            *sc = (1.0 + (*sc - 1.0) * s).clamp(1.0, 1.14);
+        }
+        total_extra = max_total_extra;
+    }
+
+    // Exact bounding-box center anchor: `dx_first + dx_last == 0.0` at every staggered frame,
+    // while `dx_{i+1} - dx_i = 0.5 * (e_i + e_{i+1}) >= 0` guarantees zero glyph overlap.
+    let mut cum = 0.0_f32;
+    let mut raw_dxs = Vec::with_capacity(chars.len());
+    let mut first_vis_raw: Option<f32> = None;
+    let mut last_vis_raw: f32 = 0.0;
+    for (idx, ch) in chars.iter().enumerate() {
+        let e = extras[idx];
+        let raw = cum + 0.5 * e;
+        cum += e;
+        raw_dxs.push(raw);
+        if !ch.chr.is_whitespace() {
+            if first_vis_raw.is_none() {
+                first_vis_raw = Some(raw);
+            }
+            last_vis_raw = raw;
+        }
+    }
+    let center_shift = first_vis_raw
+        .map(|f| 0.5 * (f + last_vis_raw))
+        .unwrap_or(0.5 * total_extra);
+
+    let mut slots = Vec::with_capacity(chars.len());
+    for (idx, ch) in chars.iter().enumerate() {
+        let dx = if ch.chr.is_whitespace() {
+            0.0
+        } else {
+            raw_dxs[idx] - center_shift
+        };
+        slots.push(LetterLayoutSlot {
+            chr: ch.chr,
+            x: ch.base_x + dx,
+            adv_w: ch.adv_w,
+            y_lift: y_lifts[idx],
+            char_p: char_ps[idx],
+            emphasis: emphases[idx],
+            scale: scales[idx],
+        });
+    }
+
+    ComputedWordLetters {
+        slots,
+        #[cfg(test)]
+        total_extra,
+    }
+}
+
+/// Apply unified symmetric center-anchored horizontal push across a multi-syllable word group
+/// (`is_part_of_word` chain) so adjacent syllables never collide while the word center stays fixed.
+#[allow(clippy::too_many_arguments)]
+fn compute_syllable_group_layouts(
+    group_indices: &[usize],
+    spans: &[LyricWordSpan],
+    vrow_indices: &[usize],
+    shaped_words: &[Arc<ShapedWord>],
+    base_xs: &[f32],
+    wave_edges: &[f32],
+    adj_time: f64,
+    fade_w: f32,
+    eff_sz: f32,
+    focus_vis: f32,
+) -> Vec<ComputedWordLetters> {
+    if group_indices.len() == 1 {
+        let k = group_indices[0];
+        let sp = &spans[vrow_indices[k]];
+        return vec![compute_letter_layout(
+            &shaped_words[k].chars,
+            base_xs[k],
+            sp.start_secs,
+            sp.end_secs,
+            adj_time,
+            wave_edges[k],
+            fade_w,
+            eff_sz,
+            focus_vis,
+        )];
+    }
+
+    let half_feather = (fade_w * 0.5).max(1.0);
+    let feather = (half_feather * 2.0).max(2.0);
+    let group_origin_x = base_xs[group_indices[0]];
+
+    let mut group_visible_w = 0.0_f32;
+    for &k in group_indices {
+        let rel_origin = base_xs[k] - group_origin_x;
+        for ch in &shaped_words[k].chars {
+            if !ch.chr.is_whitespace() {
+                group_visible_w = group_visible_w.max(rel_origin + ch.base_x + ch.adv_w);
+            }
+        }
+    }
+    let group_visible_w = group_visible_w.max(1.0);
+
+    let mut per_span_extras: Vec<Vec<f32>> = Vec::with_capacity(group_indices.len());
+    let mut per_span_scales: Vec<Vec<f32>> = Vec::with_capacity(group_indices.len());
+    let mut per_span_ps: Vec<Vec<f32>> = Vec::with_capacity(group_indices.len());
+    let mut per_span_lifts: Vec<Vec<f32>> = Vec::with_capacity(group_indices.len());
+    let mut per_span_emphs: Vec<Vec<f32>> = Vec::with_capacity(group_indices.len());
+    let mut total_extra = 0.0_f32;
+
+    for &k in group_indices {
+        let sp = &spans[vrow_indices[k]];
+        let chars = &shaped_words[k].chars;
+        let mut vis_count = 0usize;
+        let mut vis_w = 0.0_f32;
+        for ch in chars {
+            if !ch.chr.is_whitespace() {
+                vis_count += 1;
+                vis_w = vis_w.max(ch.base_x + ch.adv_w);
+            }
+        }
+        let vis_w = vis_w.max(1.0);
+        let dur_f64 = (sp.end_secs - sp.start_secs).max(0.025);
+        let word_dur = dur_f64 as f32;
+        let elapsed_word = (adj_time - sp.start_secs) as f32;
+        let emph_strength = word_emphasis_strength(word_dur);
+
+        let mut ps = Vec::with_capacity(chars.len());
+        let mut lifts = Vec::with_capacity(chars.len());
+        let mut emphs = Vec::with_capacity(chars.len());
+        let mut scales = Vec::with_capacity(chars.len());
+        let mut extras = Vec::with_capacity(chars.len());
+        let mut vi = 0usize;
+
+        for ch in chars {
+            let base_mid = base_xs[k] + ch.base_x + ch.adv_w * 0.5;
+            let char_p = ((wave_edges[k] - (base_mid - half_feather)) / feather).clamp(0.0, 1.0);
+            ps.push(char_p);
+            if ch.chr.is_whitespace() {
+                lifts.push(0.0);
+                emphs.push(0.0);
+                scales.push(1.0);
+                extras.push(0.0);
+                continue;
+            }
+            let char_frac = (ch.base_x / vis_w).clamp(0.0, 0.92) as f64;
+            let letter_start_s = sp.start_secs + dur_f64 * char_frac;
+            let lift = get_refreshed_lift((adj_time - letter_start_s) as f32);
+            let env = letter_emphasis_envelope(elapsed_word, word_dur, vi, vis_count);
+            let emphasis = (env * emph_strength).clamp(0.0, 1.0);
+            vi += 1;
+
+            let y_lift = -eff_sz * (0.0588 * lift + 0.040 * emphasis) * focus_vis;
+            let scale = (1.0 + 0.11 * emphasis * focus_vis).clamp(1.0, 1.14);
+            let extra = (scale - 1.0) * ch.adv_w;
+            lifts.push(y_lift);
+            emphs.push(emphasis);
+            scales.push(scale);
+            extras.push(extra);
+            total_extra += extra;
+        }
+        per_span_ps.push(ps);
+        per_span_lifts.push(lifts);
+        per_span_emphs.push(emphs);
+        per_span_scales.push(scales);
+        per_span_extras.push(extras);
+    }
+
+    let max_total_extra = (eff_sz * 0.44).min(group_visible_w * 0.14);
+    if total_extra > max_total_extra && total_extra > 1e-6 {
+        let s = max_total_extra / total_extra;
+        for (extras, scales) in per_span_extras.iter_mut().zip(per_span_scales.iter_mut()) {
+            for (e, sc) in extras.iter_mut().zip(scales.iter_mut()) {
+                *e *= s;
+                *sc = (1.0 + (*sc - 1.0) * s).clamp(1.0, 1.14);
+            }
+        }
+        total_extra = max_total_extra;
+    }
+
+    let mut cum = 0.0_f32;
+    let mut per_span_raw: Vec<Vec<f32>> = Vec::with_capacity(group_indices.len());
+    let mut first_vis_raw: Option<f32> = None;
+    let mut last_vis_raw: f32 = 0.0;
+    for (gi, &k) in group_indices.iter().enumerate() {
+        let chars = &shaped_words[k].chars;
+        let mut raws = Vec::with_capacity(chars.len());
+        for (idx, ch) in chars.iter().enumerate() {
+            let e = per_span_extras[gi][idx];
+            let raw = cum + 0.5 * e;
+            cum += e;
+            raws.push(raw);
+            if !ch.chr.is_whitespace() {
+                if first_vis_raw.is_none() {
+                    first_vis_raw = Some(raw);
+                }
+                last_vis_raw = raw;
+            }
+        }
+        per_span_raw.push(raws);
+    }
+    let center_shift = first_vis_raw
+        .map(|f| 0.5 * (f + last_vis_raw))
+        .unwrap_or(0.5 * total_extra);
+
+    let mut out = Vec::with_capacity(group_indices.len());
+    for (gi, &k) in group_indices.iter().enumerate() {
+        let chars = &shaped_words[k].chars;
+        let mut slots = Vec::with_capacity(chars.len());
+        #[cfg(test)]
+        let mut span_extra = 0.0_f32;
+        for (idx, ch) in chars.iter().enumerate() {
+            #[cfg(test)]
+            {
+                span_extra += per_span_extras[gi][idx];
+            }
+            let dx = if ch.chr.is_whitespace() {
+                0.0
+            } else {
+                per_span_raw[gi][idx] - center_shift
+            };
+            slots.push(LetterLayoutSlot {
+                chr: ch.chr,
+                x: ch.base_x + dx,
+                adv_w: ch.adv_w,
+                y_lift: per_span_lifts[gi][idx],
+                char_p: per_span_ps[gi][idx],
+                emphasis: per_span_emphs[gi][idx],
+                scale: per_span_scales[gi][idx],
+            });
+        }
+        out.push(ComputedWordLetters {
+            slots,
+            #[cfg(test)]
+            total_extra: span_extra,
+        });
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_active_rows_group(
     painter: &Painter,
+    letter_cache: &mut ActiveLetterCache,
     row_rect: Rect,
     h_inset: f32,
     top_y: f32,
@@ -1339,6 +2262,7 @@ fn paint_active_rows_group(
     base_sz: f32,
     opposite_aligned: bool,
     is_bg: bool,
+    line_end_s: f64,
     spans: &[LyricWordSpan],
     visual_rows: &[VisualSpanRow],
     adj_time: f64,
@@ -1347,14 +2271,33 @@ fn paint_active_rows_group(
     edge_mask: f32,
     glow_pass: bool,
 ) {
-    let scale = 1.0 + 0.045 * focus;
-    let eff_sz = base_sz * scale;
-    let lit_peak = if is_bg { 0.72 } else { 1.0 };
-    let lit_rest = if is_bg { 0.24 } else { 0.28 };
+    // Keep canonical `base_sz` rock-steady across focus transitions (eliminates 0.5px snapping
+    // width jumps and ensures pixel-exact alignment during the blur-to-crisp crossfade).
+    let eff_sz = base_sz;
+
+    // Graceful `.Settling` tail after the line finishes singing (`~0.55s` smooth return to rest)
+    const SETTLE_GRACE_SECS: f64 = 0.55;
+    let group_end_s = spans.iter().map(|s| s.end_secs).fold(line_end_s, f64::max);
+    let settle_env = if adj_time > group_end_s {
+        let u = ((adj_time - group_end_s) / SETTLE_GRACE_SECS).clamp(0.0, 1.0) as f32;
+        1.0 - smoothstep01(u)
+    } else {
+        1.0
+    };
+    let focus_vis = (focus * settle_env).clamp(0.0, 1.0);
+
+    let lit_peak = if is_bg { 0.78 } else { 1.0 };
+    let lit_rest = if is_bg { 0.18 } else { 0.24 };
     let alpha_lit = (lit_rest + (lit_peak - lit_rest) * focus) * edge_mask;
-    let alpha_dim = (if is_bg { 0.26 } else { 0.38 }) * edge_mask;
-    let fade_w = (eff_sz * 1.45).max(20.0);
-    let half_fade = fade_w * 0.5;
+    // Active-line unsung dim alpha ~0.40 (matching Spicy Lyrics Mixed.css `--gradient-alpha-end: 0.4`)
+    let dim_rest = if is_bg { 0.18 } else { 0.30 };
+    let dim_peak = if is_bg { 0.28 } else { 0.40 };
+    let alpha_dim = (dim_rest + (dim_peak - dim_rest) * focus) * edge_mask;
+
+    // Spicy Lyrics Bloom Renderer fixed wide feather: `0.882 * eff_sz` (silky liquid-light edge)
+    let fade_w = (eff_sz * 0.882).max(12.0);
+    let half_feather = fade_w * 0.5;
+    let bg_glow_scale = if is_bg { 0.62 } else { 1.0 };
 
     for (vr_i, vrow) in visual_rows.iter().enumerate() {
         let m = vrow.indices.len();
@@ -1362,374 +2305,266 @@ fn paint_active_rows_group(
             continue;
         }
         let y_center = top_y + (vr_i as f32 + 0.5) * line_step_h;
-        let scaled_row_w = vrow.row_w * scale;
+
+        // Fetch cached full-word shaped character layouts at canonical `eff_sz`
+        let mut shaped_words: Vec<Arc<ShapedWord>> = Vec::with_capacity(m);
+        let mut base_xs = Vec::with_capacity(m);
+        let mut wave_inputs = Vec::with_capacity(m);
+        let mut base_cursor_x = 0.0_f32;
+        for k in 0..m {
+            let sp = &spans[vrow.indices[k]];
+            let sw = letter_cache.shaped_word(painter, &sp.text, eff_sz);
+            let w = sw.word_w;
+            let visible_chars = sw.chars.iter().filter(|c| !c.chr.is_whitespace()).count();
+            base_xs.push(base_cursor_x);
+            wave_inputs.push(RowWaveSpan {
+                start_secs: sp.start_secs,
+                end_secs: sp.end_secs,
+                is_part_of_word: sp.is_part_of_word,
+                visible_chars,
+                sx: base_cursor_x,
+                sw: w,
+            });
+            shaped_words.push(sw);
+            base_cursor_x += w;
+        }
+
+        let wave_edges = compute_row_wave_edges(&wave_inputs, adj_time, fade_w);
+
+        // Compute strictly word-local symmetric per-letter layouts (ZERO row-wide running_dx drift!)
+        let mut span_layouts: Vec<ComputedWordLetters> = Vec::with_capacity(m);
+        let mut k = 0usize;
+        while k < m {
+            let mut g_end = k;
+            while g_end + 1 < m && spans[vrow.indices[g_end]].is_part_of_word {
+                g_end += 1;
+            }
+            let group_indices: Vec<usize> = (k..=g_end).collect();
+            let computed_group = compute_syllable_group_layouts(
+                &group_indices,
+                spans,
+                &vrow.indices,
+                &shaped_words,
+                &base_xs,
+                &wave_edges,
+                adj_time,
+                fade_w,
+                eff_sz,
+                focus_vis,
+            );
+            span_layouts.extend(computed_group);
+            k = g_end + 1;
+        }
+
+        // Rock-steady row start (identical to static measured line; right-aligned duets never wobble)
         let row_start_x = if opposite_aligned {
-            (row_rect.right() - h_inset - scaled_row_w).max(row_rect.left() + h_inset)
+            (row_rect.right() - h_inset - base_cursor_x).max(row_rect.left() + h_inset)
         } else {
             row_rect.left() + h_inset
         };
 
-        // Pass 1: continuous per-word sweep edge
-        let mut raw_edges = vec![-1.0e6_f32; m];
-        let mut reached = -1.0e6_f32;
-        let mut carried = -1.0e6_f32;
-
+        // Paint each letter with exact kerning, one-way spring lift, word-local emphasis, and soft halo
         for k in 0..m {
-            let sp = &spans[vrow.indices[k]];
-            let sx = vrow.xs[k] * scale;
-            let sw = vrow.ws[k] * scale;
-            let is_row_end = k + 1 == m;
-            let char_len = sp.text.trim().chars().count();
-            let reach = if is_row_end {
-                1.0
-            } else if char_len <= 2 {
-                0.50
-            } else {
-                0.25
-            };
-            let start = sx - half_fade;
-            let from = if k == 0 { start } else { start.max(carried) };
-            let to = from.max(sx + sw + fade_w * reach - half_fade);
-            carried = to;
+            let sw = &shaped_words[k];
+            let word_h = sw.word_h;
+            let computed = &span_layouts[k];
+            let word_base_top = y_center - word_h * 0.5;
+            let wave_x = wave_edges[k];
+            let span_origin_x = base_xs[k];
 
-            let at = if adj_time >= sp.end_secs {
-                let lit_end = sx + sw + half_fade;
-                if is_row_end && to < lit_end {
-                    let rush = ((adj_time - sp.end_secs) / 0.45).clamp(0.0, 1.0) as f32;
-                    to + (lit_end - to) * rush
-                } else {
-                    to
-                }
-            } else if adj_time > sp.start_secs {
-                let share =
-                    ((adj_time - sp.start_secs) / (sp.end_secs - sp.start_secs).max(0.025))
-                        .clamp(0.0, 1.0) as f32;
-                from + (to - from) * share
-            } else {
-                -1.0e6
-            };
-            raw_edges[k] = at;
-            if at > reached {
-                reached = at;
-            }
-        }
-
-        // Pass 2: carry forward sung light & spill trailing fade smoothly onto next word
-        let mut final_edges = vec![-1.0e6_f32; m];
-        let mut before = -1.0e6_f32;
-        for k in 0..m {
-            let sp = &spans[vrow.indices[k]];
-            let at = raw_edges[k];
-            final_edges[k] = if adj_time >= sp.end_secs {
-                reached
-            } else if adj_time <= sp.start_secs {
-                before
-            } else {
-                at
-            };
-            if at > before {
-                before = at;
-            }
-        }
-
-        // Compute cohesive per-word timing so connected syllables bounce & settle together
-        let mut word_starts = vec![0.0_f64; m];
-        let mut word_ends = vec![0.0_f64; m];
-        let mut grp_start_idx = 0usize;
-        while grp_start_idx < m {
-            let mut grp_end_idx = grp_start_idx;
-            while grp_end_idx + 1 < m && spans[vrow.indices[grp_end_idx]].is_part_of_word {
-                grp_end_idx += 1;
-            }
-            let ws = spans[vrow.indices[grp_start_idx]].start_secs;
-            let we = spans[vrow.indices[grp_end_idx]].end_secs;
-            for idx in grp_start_idx..=grp_end_idx {
-                word_starts[idx] = ws;
-                word_ends[idx] = we;
-            }
-            grp_start_idx = grp_end_idx + 1;
-        }
-
-        // Render each word/syllable
-        for k in 0..m {
-            let sp = &spans[vrow.indices[k]];
-            let wx = row_start_x + vrow.xs[k] * scale;
-            let edge_screen_x = row_start_x + final_edges[k];
-            let w_start = word_starts[k];
-            let w_end = word_ends[k];
-            let w_dur = (w_end - w_start).max(0.03);
-            let bounce = spicy_word_bounce(adj_time, w_start, w_end);
-
-            if glow_pass {
-                // Keep sung words on the active line softly glowing while actively singing word peaks at 1.0
-                let singing_now = adj_time > w_start - 0.04 && adj_time < w_end + 0.28;
-                let already_sung = adj_time >= w_end + 0.28;
-                if (!singing_now && !already_sung) || sp.text.trim().is_empty() {
+            for (c_idx, slot) in computed.slots.iter().enumerate() {
+                if slot.chr.is_whitespace() {
                     continue;
                 }
-                let glow_env = if adj_time >= w_end + 0.28 {
-                    0.38
-                } else {
-                    let u = ((adj_time - w_start) / w_dur).clamp(0.0, 1.0) as f32;
-                    if u < 0.16 {
-                        u / 0.16
-                    } else if adj_time <= w_end {
-                        1.0
-                    } else {
-                        ((1.0 - (adj_time - w_end) / 0.28) as f32).clamp(0.38, 1.0)
+                let base_char_x = sw.chars[c_idx].base_x;
+                let char_screen_x = row_start_x + span_origin_x + slot.x;
+                let char_top_y = word_base_top + slot.y_lift;
+                let draw_pos = Pos2::new(char_screen_x, char_top_y);
+                let local_dx = slot.x - base_char_x;
+                let char_wave_screen_x = row_start_x + wave_x + local_dx;
+
+                if glow_pass {
+                    if focus_vis <= 0.004 || edge_mask <= 0.004 {
+                        continue;
                     }
-                };
-                if glow_env > 0.02 {
-                    let g_boost = if w_dur >= 0.55 { 1.0 } else { 0.72 };
-                    paint_letter_span(
+                    let lit_smooth = smoothstep01(slot.char_p);
+                    if lit_smooth <= 0.002 && slot.emphasis <= 0.002 {
+                        continue;
+                    }
+                    // Soft continuous halo matching Spicy Lyrics (`SungLetterGlow ≈ 0.18..0.20`,
+                    // `GlowAlpha = 0.50`), painted once into the 10.5px blurred FBO without double attenuation.
+                    let glow_raw = (0.18 * lit_smooth + 0.50 * slot.emphasis).clamp(0.0, 0.65);
+                    let glow_a =
+                        (glow_raw * bg_glow_scale * focus_vis * edge_mask).clamp(0.0, 0.65);
+                    if glow_a <= 0.004 {
+                        continue;
+                    }
+                    let char_galley = letter_cache.char_galley(painter, slot.chr, eff_sz);
+                    let scaled_galley =
+                        scale_char_galley(&char_galley, slot.scale, slot.adv_w * 0.5);
+                    painter.galley(draw_pos, scaled_galley, spicy_ink(ink_rgb, glow_a));
+                } else {
+                    let char_galley = letter_cache.char_galley(painter, slot.chr, eff_sz);
+                    paint_swept_char(
                         painter,
-                        sp,
-                        wx,
-                        y_center,
+                        draw_pos,
+                        char_screen_x,
+                        char_screen_x + slot.adv_w,
+                        char_top_y,
+                        char_top_y + word_h,
                         eff_sz,
-                        focus,
-                        bounce,
-                        edge_screen_x,
-                        half_fade,
+                        slot.scale,
+                        char_galley,
+                        char_wave_screen_x,
+                        half_feather,
                         ink_rgb,
-                        glow_env * g_boost * focus,
-                        0.0,
-                        true,
+                        alpha_lit,
+                        alpha_dim,
                     );
                 }
-            } else {
-                paint_letter_span(
-                    painter,
-                    sp,
-                    wx,
-                    y_center,
-                    eff_sz,
-                    focus,
-                    bounce,
-                    edge_screen_x,
-                    half_fade,
-                    ink_rgb,
-                    alpha_lit,
-                    alpha_dim,
-                    false,
-                );
             }
         }
     }
 }
 
+/// Smoothly scale a single-character `Galley`'s tessellated glyph vertices around
+/// `(pivot_x, baseline_y)` in local galley space. Preserves deferred texel UV normalization
+/// inside `epaint`'s tessellator (zero font re-rasterization, zero atlas churn, zero 0.5px snap).
+fn scale_char_galley(galley: &Arc<Galley>, scale: f32, pivot_x: f32) -> Arc<Galley> {
+    let scale = scale.clamp(1.0, 1.14);
+    if (scale - 1.0).abs() <= 1e-4 {
+        return Arc::clone(galley);
+    }
+    let mut scaled = (**galley).clone();
+    let mut overall_bounds = Rect::NOTHING;
+    for row in &mut scaled.rows {
+        if row.visuals.mesh.vertices.is_empty() {
+            continue;
+        }
+        let baseline_y = row
+            .glyphs
+            .first()
+            .map(|g| g.pos.y)
+            .unwrap_or(row.rect.height() * 0.78);
+        let pivot = Pos2::new(pivot_x, baseline_y);
+        let mut row_bounds = Rect::NOTHING;
+        for v in &mut row.visuals.mesh.vertices {
+            v.pos = pivot + (v.pos - pivot) * scale;
+            row_bounds.extend_with(v.pos);
+        }
+        if row_bounds.is_positive() {
+            row.visuals.mesh_bounds = row_bounds;
+            overall_bounds = overall_bounds.union(row_bounds);
+        }
+    }
+    if overall_bounds.is_positive() {
+        scaled.mesh_bounds = overall_bounds;
+    }
+    Arc::new(scaled)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_swept_galley(
+fn paint_swept_char(
     painter: &Painter,
     draw_pos: Pos2,
-    word_left: f32,
-    word_right: f32,
-    word_top: f32,
-    word_bottom: f32,
+    char_left: f32,
+    char_right: f32,
+    char_top: f32,
+    char_bottom: f32,
+    eff_sz: f32,
+    scale: f32,
     galley: Arc<Galley>,
     edge_x: f32,
-    half_fade: f32,
+    half_feather: f32,
     ink_rgb: [u8; 3],
     alpha_lit: f32,
     alpha_dim: f32,
 ) {
-    let fade_l = edge_x - half_fade;
-    let fade_r = edge_x + half_fade;
+    let scale = scale.clamp(1.0, 1.14);
+    let char_w = (char_right - char_left).max(0.0);
+    let scaled_galley = scale_char_galley(&galley, scale, char_w * 0.5);
+    let pad_x = (eff_sz * 0.16).clamp(3.0, 8.0) + 0.5 * (scale - 1.0) * char_w;
+    let box_l = char_left - pad_x;
+    let box_r = char_right + pad_x;
+    let fade_l = edge_x - half_feather;
+    let fade_r = edge_x + half_feather;
 
-    if fade_l >= word_right + 1.0 {
-        painter.galley(draw_pos, galley, spicy_ink(ink_rgb, alpha_lit));
+    if fade_l >= box_r {
+        if alpha_lit > 0.004 {
+            painter.galley(draw_pos, scaled_galley, spicy_ink(ink_rgb, alpha_lit));
+        }
         return;
     }
-    if fade_r <= word_left - 1.0 {
-        if alpha_dim > 0.005 {
-            painter.galley(draw_pos, galley, spicy_ink(ink_rgb, alpha_dim));
+    if fade_r <= box_l {
+        if alpha_dim > 0.004 {
+            painter.galley(draw_pos, scaled_galley, spicy_ink(ink_rgb, alpha_dim));
         }
         return;
     }
 
     let base_clip = painter.clip_rect();
-    let y_min = word_top - 10.0;
-    let y_max = word_bottom + 10.0;
+    let scale_pad_y = (scale - 1.0) * eff_sz;
+    let y_min = char_top - 14.0 - scale_pad_y;
+    let y_max = char_bottom + 14.0 + scale_pad_y * 0.5;
 
-    let left_end = fade_l.min(word_right + 2.0);
-    if left_end > word_left - 2.0 {
-        let c = Rect::from_min_max(Pos2::new(word_left - 2.0, y_min), Pos2::new(left_end, y_max))
+    // Snap slice boundaries onto exact physical pixel columns so contiguous scissor rects never
+    // overlap by 1px (bright seam) or gap by 1px (dark tear) while animating across subpixels.
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let snap = |x: f32| (x * ppp).round() / ppp;
+    let px_box_l = (box_l * ppp).floor() / ppp;
+    let px_box_r = (box_r * ppp).ceil() / ppp;
+    let px_band_l = snap(fade_l.max(box_l)).clamp(px_box_l, px_box_r);
+    let px_band_r = snap(fade_r.min(box_r)).clamp(px_band_l, px_box_r);
+
+    if alpha_lit > 0.004 && px_band_l > px_box_l {
+        let c = Rect::from_min_max(Pos2::new(px_box_l, y_min), Pos2::new(px_band_l, y_max))
             .intersect(base_clip);
-        if c.width() > 0.05 {
-            painter
-                .with_clip_rect(c)
-                .galley(draw_pos, Arc::clone(&galley), spicy_ink(ink_rgb, alpha_lit));
+        if c.width() > 0.04 {
+            painter.with_clip_rect(c).galley(
+                draw_pos,
+                Arc::clone(&scaled_galley),
+                spicy_ink(ink_rgb, alpha_lit),
+            );
         }
     }
 
-    let band_l = fade_l.max(word_left - 2.0);
-    let band_r = fade_r.min(word_right + 2.0);
-    if band_r > band_l + 0.05 {
-        const SLICES: usize = 14;
-        let step = (band_r - band_l) / (SLICES as f32);
+    let band_px = ((px_band_r - px_band_l) * ppp).round().max(0.0) as usize;
+    if band_px > 0 {
+        let slices = band_px.clamp(1, 10);
         let fade_span = (fade_r - fade_l).max(1.0);
-        for s in 0..SLICES {
-            let x0 = band_l + (s as f32) * step;
-            let x1 = if s + 1 == SLICES { band_r } else { x0 + step };
-            let xm = (x0 + x1) * 0.5;
+        for s in 0..slices {
+            let p0 = (s * band_px) / slices;
+            let p1 = ((s + 1) * band_px) / slices;
+            if p1 <= p0 {
+                continue;
+            }
+            let x0 = px_band_l + (p0 as f32) / ppp;
+            let x1 = px_band_l + (p1 as f32) / ppp;
+            let xm = 0.5 * (x0 + x1);
             let u = ((xm - fade_l) / fade_span).clamp(0.0, 1.0);
-            let a = alpha_lit + (alpha_dim - alpha_lit) * u;
+            let a = alpha_lit + (alpha_dim - alpha_lit) * smoothstep01(u);
             if a <= 0.004 {
                 continue;
             }
             let sc = Rect::from_min_max(Pos2::new(x0, y_min), Pos2::new(x1, y_max))
                 .intersect(base_clip);
             if sc.width() > 0.02 {
-                painter
-                    .with_clip_rect(sc)
-                    .galley(draw_pos, Arc::clone(&galley), spicy_ink(ink_rgb, a));
+                painter.with_clip_rect(sc).galley(
+                    draw_pos,
+                    Arc::clone(&scaled_galley),
+                    spicy_ink(ink_rgb, a),
+                );
             }
         }
     }
 
-    if alpha_dim > 0.005 {
-        let right_start = fade_r.max(word_left - 2.0);
-        if word_right + 2.0 > right_start {
-            let c = Rect::from_min_max(
-                Pos2::new(right_start, y_min),
-                Pos2::new(word_right + 2.0, y_max),
-            )
+    if alpha_dim > 0.004 && px_box_r > px_band_r {
+        let c = Rect::from_min_max(Pos2::new(px_band_r, y_min), Pos2::new(px_box_r, y_max))
             .intersect(base_clip);
-            if c.width() > 0.05 {
-                painter
-                    .with_clip_rect(c)
-                    .galley(draw_pos, galley, spicy_ink(ink_rgb, alpha_dim));
-            }
-        }
-    }
-}
-
-#[inline]
-fn spicy_word_bounce(adj_time: f64, word_start: f64, word_end: f64) -> f32 {
-    if adj_time <= word_start {
-        return 0.0;
-    }
-    let dur = (word_end - word_start).max(0.08);
-    if adj_time <= word_end {
-        let u = ((adj_time - word_start) / dur).clamp(0.0, 1.0) as f32;
-        if u < 0.28 {
-            let a = u / 0.28;
-            1.0 - (1.0 - a).powi(3)
-        } else if u < 0.82 {
-            1.0 - 0.12 * ((u - 0.28) / 0.54)
-        } else {
-            0.88 - 0.16 * ((u - 0.82) / 0.18)
-        }
-    } else {
-        let ret_u = ((adj_time - word_end) / 0.28).clamp(0.0, 1.0) as f32;
-        0.72 * 0.5 * (1.0 + (ret_u * std::f32::consts::PI).cos())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_letter_span(
-    painter: &Painter,
-    span: &LyricWordSpan,
-    word_origin_x: f32,
-    y_center: f32,
-    eff_sz: f32,
-    focus: f32,
-    word_bounce: f32,
-    edge_screen_x: f32,
-    half_fade: f32,
-    ink_rgb: [u8; 3],
-    alpha_lit: f32,
-    alpha_dim: f32,
-    glow_only: bool,
-) {
-    let chars: Vec<char> = span.text.chars().collect();
-    let n = chars.len();
-    if n == 0 {
-        return;
-    }
-
-    let base_font = spicy_bold_font(eff_sz);
-    let mut char_xs = Vec::with_capacity(n);
-    let mut char_ws = Vec::with_capacity(n);
-    let mut prev_x = 0.0_f32;
-    let mut byte_end = 0usize;
-    for &ch in &chars {
-        byte_end += ch.len_utf8();
-        let pref_g = painter.layout_no_wrap(
-            span.text[..byte_end].to_string(),
-            base_font.clone(),
-            Color32::PLACEHOLDER,
-        );
-        let next_x = pref_g.size().x;
-        let cw = (next_x - prev_x).max(if ch.is_whitespace() { eff_sz * 0.25 } else { 1.0 });
-        char_xs.push(prev_x);
-        char_ws.push(cw);
-        prev_x = next_x;
-    }
-
-    let dur = (span.end_secs - span.start_secs).max(0.05);
-    let is_held_syllable = dur >= 0.55;
-    let fade_span = (half_fade * 2.0).max(1.0);
-
-    for i in 0..n {
-        if chars[i].is_whitespace() {
-            continue;
-        }
-        let bw = char_ws[i];
-        let cx = word_origin_x + char_xs[i] + bw * 0.5;
-        let raw_u = ((edge_screen_x - (cx - half_fade)) / fade_span).clamp(0.0, 1.0);
-        let fill_t = raw_u * raw_u * (3.0 - 2.0 * raw_u);
-        if glow_only && fill_t <= 0.05 {
-            continue;
-        }
-        let char_alpha = alpha_dim + (alpha_lit - alpha_dim) * fill_t;
-
-        // SpicyLyrics active-word bounce-up & smooth return to baseline when the next word starts
-        let active_wave = if fill_t > 0.02 && fill_t < 0.98 {
-            (fill_t * std::f32::consts::PI).sin()
-        } else {
-            0.0
-        };
-        let wave_boost = if is_held_syllable { 0.065 } else { 0.040 };
-        let lift_px =
-            (-0.16 * eff_sz * word_bounce - wave_boost * eff_sz * active_wave * word_bounce.max(0.35))
-                * focus;
-        let pop_scale = 1.0
-            + (0.055 * word_bounce
-                + if is_held_syllable {
-                    0.030 * active_wave * word_bounce
-                } else {
-                    0.0
-                })
-                * focus;
-        let char_sz = eff_sz * pop_scale;
-
-        let char_font = spicy_bold_font(char_sz);
-        let lg = painter.layout_no_wrap(chars[i].to_string(), char_font, Color32::PLACEHOLDER);
-        let lw = lg.size().x;
-        let lh = lg.size().y;
-
-        let draw_x = word_origin_x + char_xs[i] + (bw - lw) * 0.5;
-        let draw_y = y_center - lh * 0.5 + lift_px;
-        let draw_pos = Pos2::new(draw_x, draw_y);
-
-        if lw > 4.0 && fill_t > 0.03 && fill_t < 0.97 && !glow_only {
-            paint_swept_galley(
-                painter,
-                draw_pos,
-                draw_x,
-                draw_x + lw,
-                draw_y,
-                draw_y + lh,
-                lg,
-                edge_screen_x,
-                half_fade,
-                ink_rgb,
-                alpha_lit,
-                alpha_dim,
-            );
-        } else if char_alpha > 0.005 {
-            painter.galley(draw_pos, lg, spicy_ink(ink_rgb, char_alpha));
+        if c.width() > 0.04 {
+            painter
+                .with_clip_rect(c)
+                .galley(draw_pos, scaled_galley, spicy_ink(ink_rgb, alpha_dim));
         }
     }
 }
@@ -1799,6 +2634,8 @@ mod tests {
             bg_spans: Vec::new(),
             opposite_aligned: false,
             has_explicit_end: false,
+            romanized: None,
+            translated: None,
         };
         let spans = effective_line_spans(&line, 10.0, false);
         assert!(spans.len() > 1, "unsynced line should tokenize into multiple words");
@@ -1858,6 +2695,8 @@ mod tests {
                     bg_spans: Vec::new(),
                     opposite_aligned: false,
                     has_explicit_end: true,
+                    romanized: None,
+                    translated: None,
                 },
                 LyricLine {
                     time_secs: 3.5,
@@ -1868,6 +2707,8 @@ mod tests {
                     bg_spans: Vec::new(),
                     opposite_aligned: false,
                     has_explicit_end: true,
+                    romanized: None,
+                    translated: None,
                 },
             ],
         };
@@ -1893,6 +2734,8 @@ mod tests {
                             false,
                             1.0,
                             false,
+                            false,
+                            false,
                             Color32::WHITE,
                             [255, 255, 255],
                             "Back",
@@ -1902,5 +2745,637 @@ mod tests {
             );
         }
         assert_eq!(st.layout_cache_rebuilds, 2);
+    }
+
+    #[test]
+    fn per_letter_zero_overlap_across_latin_cyrillic_cjk() {
+        let ctx = egui::Context::default();
+        crate::ui::apply_font_choice(&ctx, crate::i18n::FontChoice::SoftSans);
+        let eff_sz = 38.0_f32;
+        let fade_w = (eff_sz * 0.882).max(12.0);
+        let half_feather = fade_w * 0.5;
+        let words = ["waves", "помоги", "夜に駆ける"];
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let mut cache = ActiveLetterCache::default();
+
+            for word in words {
+                let shaped = cache.shaped_word(&painter, word, eff_sz);
+                assert_eq!(
+                    shaped.chars.len(),
+                    word.chars().count(),
+                    "every character in {word:?} must produce a shaped slot"
+                );
+
+                // Verify single-char galleys share identical row height for pixel-exact baseline alignment
+                for ch in &shaped.chars {
+                    let g = cache.char_galley(&painter, ch.chr, eff_sz);
+                    assert!(
+                        (g.size().y - shaped.word_h).abs() < 0.5,
+                        "char {:?} height {} drifted from word height {} in {word:?}",
+                        ch.chr,
+                        g.size().y,
+                        shaped.word_h
+                    );
+                }
+
+                // Sweep across a held word (full RefreshedEmphasis + RefreshedLift) at 25 steps and prove zero overlap
+                let start_s = 1.0_f64;
+                let end_s = 2.8_f64;
+                let start_x = -half_feather - 4.0;
+                let end_x = shaped.word_w + half_feather + 4.0;
+                for step in 0..=24 {
+                    let frac = step as f32 / 24.0;
+                    let wave_x = start_x + (end_x - start_x) * frac;
+                    let adj_time = start_s + (end_s - start_s) * (frac as f64);
+                    let computed = compute_letter_layout(
+                        &shaped.chars,
+                        0.0,
+                        start_s,
+                        end_s,
+                        adj_time,
+                        wave_x,
+                        fade_w,
+                        eff_sz,
+                        1.0,
+                    );
+                    assert_eq!(computed.slots.len(), shaped.chars.len());
+                    assert!(computed.total_extra >= 0.0);
+
+                    for i in 0..computed.slots.len().saturating_sub(1) {
+                        let cur = computed.slots[i];
+                        let nxt = computed.slots[i + 1];
+                        let native_dx = shaped.chars[i + 1].base_x - shaped.chars[i].base_x;
+                        let dyn_dx = nxt.x - cur.x;
+                        assert!(
+                            dyn_dx >= native_dx - 1e-4,
+                            "spacing shrank between {:?} and {:?} in {word:?} at step {step}: dyn={dyn_dx}, native={native_dx}",
+                            cur.chr,
+                            nxt.chr
+                        );
+                        let native_kern_tol = (shaped.chars[i].base_x + shaped.chars[i].adv_w
+                            - shaped.chars[i + 1].base_x)
+                            .max(0.0);
+                        let cur_scaled_right = cur.x + 0.5 * cur.adv_w * (1.0 + cur.scale);
+                        let nxt_scaled_left = nxt.x + 0.5 * nxt.adv_w * (1.0 - nxt.scale);
+                        assert!(
+                            cur_scaled_right <= nxt_scaled_left + native_kern_tol + 0.05,
+                            "scaled glyph overlap detected between {:?} (scale={:.3}) and {:?} (scale={:.3}) in {word:?} at step {step}: right={cur_scaled_right}, next_left={nxt_scaled_left}, kern_tol={native_kern_tol}",
+                            cur.chr,
+                            cur.scale,
+                            nxt.chr,
+                            nxt.scale
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn per_letter_emphasis_scale_peaks_and_returns_to_rest() {
+        let ctx = egui::Context::default();
+        crate::ui::apply_font_choice(&ctx, crate::i18n::FontChoice::SoftSans);
+        let eff_sz = 38.0_f32;
+        let fade_w = (eff_sz * 0.882).max(12.0);
+        let half_feather = fade_w * 0.5;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let mut cache = ActiveLetterCache::default();
+            let shaped = cache.shaped_word(&painter, "waves", eff_sz);
+
+            // Before word onset: every glyph sits cleanly at scale == 1.0
+            let before = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.8,
+                0.5,
+                -half_feather - 4.0,
+                fade_w,
+                eff_sz,
+                1.0,
+            );
+            for slot in &before.slots {
+                assert_eq!(slot.scale, 1.0, "scale before onset must be 1.0");
+            }
+
+            // Sustained emphasized note: smooth scale peaks > 1.05 and stays <= 1.14
+            let mut peak_scale = 1.0_f32;
+            for step in 0..=36 {
+                let t = 1.0 + (step as f64) * 0.05;
+                let computed = compute_letter_layout(
+                    &shaped.chars,
+                    0.0,
+                    1.0,
+                    2.8,
+                    t,
+                    shaped.word_w + half_feather,
+                    fade_w,
+                    eff_sz,
+                    1.0,
+                );
+                for slot in &computed.slots {
+                    assert!(
+                        (1.0..=1.14).contains(&slot.scale),
+                        "scale must stay clamped in 1.0..=1.14, got {}",
+                        slot.scale
+                    );
+                    peak_scale = peak_scale.max(slot.scale);
+                }
+            }
+            assert!(
+                peak_scale > 1.05,
+                "sustained emphasized note must swell scale > 1.05, got {peak_scale}"
+            );
+
+            // After release finishes: every glyph returns cleanly to 1.0
+            let after = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.8,
+                4.2,
+                shaped.word_w + half_feather + 4.0,
+                fade_w,
+                eff_sz,
+                1.0,
+            );
+            for slot in &after.slots {
+                assert_eq!(slot.scale, 1.0, "scale after release must return to 1.0");
+            }
+
+            // At rest (focus_vis == 0.0), even mid-word, scale stays 1.0
+            let at_rest = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.8,
+                1.9,
+                shaped.word_w * 0.5,
+                fade_w,
+                eff_sz,
+                0.0,
+            );
+            for slot in &at_rest.slots {
+                assert_eq!(slot.scale, 1.0, "scale at rest (focus_vis=0) must be 1.0");
+            }
+
+            // Verify scale_char_galley fast-paths 1.0 and scales mesh vertices smoothly around pivot
+            let ch = shaped.chars[0];
+            let base_g = cache.char_galley(&painter, ch.chr, eff_sz);
+            let same_g = scale_char_galley(&base_g, 1.0, ch.adv_w * 0.5);
+            assert!(Arc::ptr_eq(&base_g, &same_g), "scale=1.0 should reuse cached galley");
+
+            let target_scale = 1.11_f32;
+            let scaled_g = scale_char_galley(&base_g, target_scale, ch.adv_w * 0.5);
+            let base_bb = base_g.rows[0].visuals.mesh_bounds;
+            let scaled_bb = scaled_g.rows[0].visuals.mesh_bounds;
+            assert!(
+                (scaled_bb.width() - base_bb.width() * target_scale).abs() < 0.05,
+                "scaled mesh width {} should equal {} * {}",
+                scaled_bb.width(),
+                base_bb.width(),
+                target_scale
+            );
+            assert!(
+                (scaled_bb.height() - base_bb.height() * target_scale).abs() < 0.05,
+                "scaled mesh height {} should equal {} * {}",
+                scaled_bb.height(),
+                base_bb.height(),
+                target_scale
+            );
+        });
+    }
+
+    #[test]
+    fn per_letter_wave_progression_and_one_way_lift() {
+        let ctx = egui::Context::default();
+        crate::ui::apply_font_choice(&ctx, crate::i18n::FontChoice::SoftSans);
+        let eff_sz = 38.0_f32;
+        let fade_w = (eff_sz * 0.882).max(12.0);
+        let half_feather = fade_w * 0.5;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let font_id = spicy_bold_font(eff_sz);
+            let shaped = extract_shaped_word(&painter, "waves", &font_id);
+
+            // Before word starts: all letters dim and flat on baseline
+            let before = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.5,
+                0.5,
+                -half_feather - 2.0,
+                fade_w,
+                eff_sz,
+                1.0,
+            );
+            assert_eq!(before.total_extra, 0.0);
+            for slot in &before.slots {
+                assert_eq!(slot.char_p, 0.0);
+                assert_eq!(slot.y_lift, 0.0);
+                assert_eq!(slot.emphasis, 0.0);
+            }
+
+            // Mid-word wave centered right over 'v' (index 2)
+            let v_mid = shaped.chars[2].base_x + shaped.chars[2].adv_w * 0.5;
+            let mid = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.5,
+                1.75,
+                v_mid,
+                fade_w,
+                eff_sz,
+                1.0,
+            );
+            for i in 0..mid.slots.len() - 1 {
+                assert!(
+                    mid.slots[i].char_p >= mid.slots[i + 1].char_p,
+                    "per-letter progress must be monotonic left-to-right: {:?}",
+                    mid.slots
+                );
+            }
+            assert!(mid.slots[0].char_p > 0.90, "'w' should already be bright");
+            assert!(mid.slots[4].char_p < 0.35, "'s' should still be emerging");
+            assert!(
+                mid.slots[0].y_lift < -1.5,
+                "sung letter 'w' should stay gently lifted via RefreshedLift, got {}",
+                mid.slots[0].y_lift
+            );
+            assert!(mid.slots[0].emphasis > 0.3, "held word should build RefreshedEmphasis");
+            assert!(mid.total_extra > 0.0, "held word should apply symmetric local push");
+
+            // After word finishes (while line is still active, focus_vis = 1.0):
+            // Letters STAY gently lifted (one-way RefreshedLift, no typewriter drop-back!),
+            // while word-local emphasis & horizontal push release cleanly back to 0.
+            let after_sung = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.5,
+                4.0,
+                shaped.word_w + half_feather + 4.0,
+                fade_w,
+                eff_sz,
+                1.0,
+            );
+            assert_eq!(after_sung.total_extra, 0.0);
+            let expected_lift = -eff_sz * 0.0588;
+            for slot in &after_sung.slots {
+                assert_eq!(slot.char_p, 1.0);
+                assert_eq!(slot.emphasis, 0.0);
+                assert!(
+                    (slot.y_lift - expected_lift).abs() < 0.15,
+                    "sung letter should stay gently lifted near {expected_lift}, got {}",
+                    slot.y_lift
+                );
+            }
+
+            // When line settles (focus_vis -> 0.0): lift relaxes cleanly back to baseline 0.0
+            let settled = compute_letter_layout(
+                &shaped.chars,
+                0.0,
+                1.0,
+                2.5,
+                4.0,
+                shaped.word_w + half_feather + 4.0,
+                fade_w,
+                eff_sz,
+                0.0,
+            );
+            for slot in &settled.slots {
+                assert_eq!(slot.y_lift, 0.0);
+            }
+        });
+    }
+
+    #[test]
+    fn refreshed_lift_monotonic_and_settles_without_nan() {
+        assert_eq!(get_refreshed_lift(-1.0), 0.0);
+        assert_eq!(get_refreshed_lift(0.0), 0.0);
+        assert_eq!(get_refreshed_lift(f32::NAN), 0.0);
+        assert_eq!(get_refreshed_lift(f32::NEG_INFINITY), 0.0);
+        assert_eq!(get_refreshed_lift(f32::INFINITY), 0.0);
+
+        // Smooth C1 onset (near-zero initial slope) and monotonic rise up to spring settling peak
+        let mut prev = 0.0_f32;
+        for step in 1..=160 {
+            let t = step as f32 * 0.01; // 0.01s .. 1.60s (before wd*t = pi at 1.71s)
+            let v = get_refreshed_lift(t);
+            assert!(v.is_finite(), "lift must never be NaN/Inf at t={t}");
+            assert!(
+                v >= prev - 1e-6,
+                "RefreshedLift must rise monotonically through t={t}: prev={prev}, cur={v}"
+            );
+            prev = v;
+        }
+        // Check gentle initial slope (no abrupt infinite-slope kick)
+        assert!(
+            get_refreshed_lift(0.01) < 0.01,
+            "initial slope at t=0.01s should be gentle, got {}",
+            get_refreshed_lift(0.01)
+        );
+        // Settles cleanly to 1.0 with negligible underdamped overshoot (< 0.1%)
+        for t in [1.71_f32, 2.5, 4.0, 6.0, 12.0, 100.0] {
+            let v = get_refreshed_lift(t);
+            assert!(v.is_finite());
+            assert!(
+                (v - 1.0).abs() < 0.002,
+                "RefreshedLift should settle cleanly to 1.0 at t={t}, got {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn cubic_bezier_ease_endpoints_and_smoothness() {
+        assert_eq!(css_ease(-0.5), 0.0);
+        assert_eq!(css_ease(0.0), 0.0);
+        assert_eq!(css_ease(1.0), 1.0);
+        assert_eq!(css_ease(1.5), 1.0);
+        assert_eq!(css_ease(f32::NAN), 0.0);
+
+        // Strictly monotonic & smooth across 100 steps, with classic CSS ease shape (fast rise, soft landing)
+        let mut prev = 0.0_f32;
+        for step in 1..=100 {
+            let t = step as f32 / 100.0;
+            let y = css_ease(t);
+            assert!(y.is_finite());
+            assert!(
+                y >= prev && y <= 1.0 + 1e-5,
+                "css_ease must be monotonic in [0,1] at t={t}: prev={prev}, y={y}"
+            );
+            prev = y;
+        }
+        // CSS ease(0.5) ≈ 0.802 (faster early rise, gentler ease-out than linear)
+        let mid = css_ease(0.5);
+        assert!(
+            (0.75..=0.85).contains(&mid),
+            "css_ease(0.5) should match CSS ease (~0.802), got {mid}"
+        );
+        // Linear curve cubic_bezier(0,0,1,1) matches identity
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            assert!((cubic_bezier_ease(t, 0.0, 0.0, 1.0, 1.0) - t).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn word_local_symmetric_push_stays_centered_with_zero_downstream_drift() {
+        // Synthetic uniform word of 5 characters (each 20px wide, total width 100px, center at 50px)
+        let chars: Vec<ShapedChar> = ['s', 'p', 'i', 'c', 'y']
+            .iter()
+            .enumerate()
+            .map(|(i, &chr)| ShapedChar {
+                chr,
+                base_x: i as f32 * 20.0,
+                adv_w: 20.0,
+            })
+            .collect();
+        let eff_sz = 38.0_f32;
+        let fade_w = eff_sz * 0.882;
+
+        // Mid-stagger (t = 2.0s into [1.0, 3.0]): bounding box center stays anchored even while
+        // left letters have swelled ahead of right letters.
+        let staggered = compute_letter_layout(
+            &chars,
+            0.0,
+            1.0,
+            3.0,
+            2.0,
+            120.0,
+            fade_w,
+            eff_sz,
+            1.0,
+        );
+        assert!(staggered.total_extra > 0.5, "held word should expand locally");
+        let orig_center = 0.5 * (chars[0].base_x + chars[4].base_x + chars[4].adv_w);
+        let stag_center =
+            0.5 * (staggered.slots[0].x + staggered.slots[4].x + staggered.slots[4].adv_w);
+        assert!(
+            (stag_center - orig_center).abs() < 1e-3,
+            "staggered word center must stay anchored: orig={orig_center}, new={stag_center}"
+        );
+
+        // Full sustain (t = 2.5s into [1.0, 3.0]) once all letters have reached peak swell
+        let computed = compute_letter_layout(
+            &chars,
+            0.0,
+            1.0,
+            3.0,
+            2.5,
+            120.0,
+            fade_w,
+            eff_sz,
+            1.0,
+        );
+        assert!(computed.total_extra > 0.5, "held word should expand locally");
+
+        // Leftmost letter nudges left (< 0), rightmost letter nudges right (> base_x) symmetrically
+        let left_dx = computed.slots[0].x - chars[0].base_x;
+        let right_dx = computed.slots[4].x - chars[4].base_x;
+        assert!(left_dx < 0.0, "left edge should nudge left, got {left_dx}");
+        assert!(right_dx > 0.0, "right edge should nudge right, got {right_dx}");
+        assert!(
+            (left_dx + right_dx).abs() < 1e-3,
+            "outermost letter displacements must be symmetric: left={left_dx}, right={right_dx}"
+        );
+
+        // Exact center of the expanded word stays anchored at 50.0px!
+        let new_left_edge = computed.slots[0].x;
+        let new_right_edge = computed.slots[4].x + computed.slots[4].adv_w;
+        let new_center = 0.5 * (new_left_edge + new_right_edge);
+        assert!(
+            (new_center - orig_center).abs() < 1e-3,
+            "word center must stay anchored: orig={orig_center}, new={new_center}"
+        );
+
+        // Sum of signed displacements across symmetric uniform swell is 0
+        let dx_sum: f32 = computed
+            .slots
+            .iter()
+            .zip(chars.iter())
+            .map(|(s, c)| s.x - c.base_x)
+            .sum();
+        assert!(
+            dx_sum.abs() < 1e-3,
+            "symmetric push displacements must sum to 0, got sum={dx_sum}"
+        );
+
+        // Subsequent word placed at static base_x = 120.0 is 100% unaffected (zero row_running_dx!)
+        let next_word_origin = 120.0_f32;
+        let next_computed = compute_letter_layout(
+            &chars,
+            next_word_origin,
+            3.1,
+            3.5,
+            2.0,
+            120.0,
+            fade_w,
+            eff_sz,
+            1.0,
+        );
+        for (slot, ch) in next_computed.slots.iter().zip(chars.iter()) {
+            assert_eq!(
+                slot.x, ch.base_x,
+                "upcoming word must have zero horizontal drift while previous word swells"
+            );
+        }
+    }
+
+    #[test]
+    fn continuous_sweep_monotonic_no_first_word_whip_with_spillover_and_rush() {
+        let fade_w = 34.0_f32;
+        let half_feather = fade_w * 0.5;
+        // Multi-word row starting with a short opening word ("I ") followed by normal words
+        let spans = [
+            RowWaveSpan {
+                start_secs: 1.0,
+                end_secs: 1.20,
+                is_part_of_word: false,
+                visible_chars: 1, // short word ("I") -> Reach = 0.50 * fade_w
+                sx: 0.0,
+                sw: 14.0,
+            },
+            RowWaveSpan {
+                start_secs: 1.20,
+                end_secs: 1.70,
+                is_part_of_word: false,
+                visible_chars: 4, // normal word ("love") -> Reach = 0.25 * fade_w
+                sx: 14.0,
+                sw: 70.0,
+            },
+            RowWaveSpan {
+                start_secs: 1.70,
+                end_secs: 2.30,
+                is_part_of_word: false,
+                visible_chars: 5, // row-end word ("music") -> RushMs = 0.50s to 1.00 * fade_w
+                sx: 84.0,
+                sw: 90.0,
+            },
+        ];
+
+        // 1. Strict monotonicity across the entire timeline (before pre-lead -> after rush)
+        let mut prev_edge = f32::NEG_INFINITY;
+        for step in 0..=260 {
+            let t = 0.70 + (step as f64) * 0.01; // 0.70s .. 3.30s
+            let edges = compute_row_wave_edges(&spans, t, fade_w);
+            assert_eq!(edges[0], edges[1]);
+            assert_eq!(edges[1], edges[2]);
+            assert!(
+                edges[0] >= prev_edge - 1e-4,
+                "continuous row wave must be monotonic at t={t:.2}: prev={prev_edge}, cur={}",
+                edges[0]
+            );
+            prev_edge = edges[0];
+        }
+
+        // 2. No first-word velocity whip: opening word ("I") speed is smooth & comparable to word 2
+        let e_start = compute_row_wave_edges(&spans, 1.00, fade_w)[0];
+        let e_w1_end = compute_row_wave_edges(&spans, 1.20, fade_w)[0];
+        let e_w2_end = compute_row_wave_edges(&spans, 1.70, fade_w)[0];
+        let v1 = (e_w1_end - e_start) / 0.20;
+        let v2 = (e_w2_end - e_w1_end) / 0.50;
+        assert!(
+            v1 < v2 * 1.5,
+            "short opening word must not whip faster than normal cadence: v1={v1:.1} px/s, v2={v2:.1} px/s"
+        );
+
+        // 3. Smooth Reach spillover: at end of short word 1, leading edge spills ~0.50 * fade_w into word 2
+        let head_w1_end = e_w1_end + half_feather;
+        assert!(
+            (head_w1_end - (14.0 + 0.50 * fade_w)).abs() < 0.2,
+            "short word reach spillover should be 0.50*fade_w, got head={head_w1_end}"
+        );
+        // At end of normal word 2, leading edge spills ~0.25 * fade_w into word 3
+        let head_w2_end = e_w2_end + half_feather;
+        assert!(
+            (head_w2_end - (84.0 + 0.25 * fade_w)).abs() < 0.2,
+            "normal word reach spillover should be 0.25*fade_w, got head={head_w2_end}"
+        );
+
+        // 4. RushMs = 0.50s cubic ease-out finishes lighting trailing fade smoothly after row end
+        let e_row_end = compute_row_wave_edges(&spans, 2.30, fade_w)[2];
+        let e_rush_mid = compute_row_wave_edges(&spans, 2.55, fade_w)[2];
+        let e_rush_done = compute_row_wave_edges(&spans, 2.80, fade_w)[2];
+        assert!(
+            e_rush_mid > e_row_end + 10.0 && e_rush_mid < e_rush_done,
+            "RushMs cubic ease-out should progress smoothly through mid-rush: end={e_row_end}, mid={e_rush_mid}, done={e_rush_done}"
+        );
+        // After 0.50s rush, full trailing fade has swept past row end (`fade_l >= row_w`)
+        let fade_l_done = e_rush_done - half_feather;
+        assert!(
+            fade_l_done >= 84.0 + 90.0,
+            "row end must be 100% lit after RushMs=0.50s, got fade_l={fade_l_done}"
+        );
+    }
+
+    #[test]
+    fn row_wave_continuity_across_syllables_and_pause_isolation() {
+        let spans = [
+            RowWaveSpan {
+                start_secs: 1.0,
+                end_secs: 1.5,
+                is_part_of_word: true,
+                visible_chars: 2,
+                sx: 0.0,
+                sw: 46.0,
+            },
+            RowWaveSpan {
+                start_secs: 1.5,
+                end_secs: 2.0,
+                is_part_of_word: false,
+                visible_chars: 3,
+                sx: 46.0,
+                sw: 59.0,
+            },
+            RowWaveSpan {
+                start_secs: 2.6,
+                end_secs: 3.2,
+                is_part_of_word: false,
+                visible_chars: 5,
+                sx: 115.0,
+                sw: 95.0,
+            },
+        ];
+        let fade_w = 34.0_f32;
+        let half_feather = fade_w * 0.5;
+
+        // Before line starts: every span rests behind its own leading edge
+        let e0 = compute_row_wave_edges(&spans, 0.8, fade_w);
+        assert!(e0[0] < spans[0].sx - half_feather);
+        assert!(e0[2] < spans[2].sx - half_feather);
+
+        // Seamless syllable handoff across t = 1.5 ("wa" -> "ves")
+        let e_pre = compute_row_wave_edges(&spans, 1.499, fade_w);
+        let e_at = compute_row_wave_edges(&spans, 1.500, fade_w);
+        let e_post = compute_row_wave_edges(&spans, 1.501, fade_w);
+        assert_eq!(e_at[0], e_at[1], "connected syllables must share one continuous wave");
+        assert!((e_at[0] - e_pre[0]).abs() < 0.5, "handoff must not jump before seam");
+        assert!((e_post[1] - e_at[1]).abs() < 0.5, "handoff must not jump after seam");
+        assert!(e_post[1] > e_pre[0], "wave must advance monotonically across seam");
+
+        // During pause (t = 2.35): first word almost/fully finished rushing, post-pause word still isolated
+        let e_pause = compute_row_wave_edges(&spans, 2.35, fade_w);
+        assert!(
+            e_pause[1] >= spans[1].sx + spans[1].sw + half_feather,
+            "first word should finish settling during pause"
+        );
+        assert!(
+            e_pause[2] < spans[2].sx - half_feather,
+            "upcoming word after a musical pause must not ignite prematurely"
+        );
+
+        // Post-pause word ignites smoothly and settles after RushMs = 0.50s
+        let e_mid = compute_row_wave_edges(&spans, 2.9, fade_w);
+        assert!(e_mid[2] > spans[2].sx && e_mid[2] < spans[2].sx + spans[2].sw);
+        let e_done = compute_row_wave_edges(&spans, 3.75, fade_w);
+        assert!(e_done[2] >= spans[2].sx + spans[2].sw + half_feather);
     }
 }

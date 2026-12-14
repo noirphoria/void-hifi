@@ -12,6 +12,7 @@ pub enum Icon {
     ViewTiles,
     ViewCompact,
     MiniPlayer,
+    ExpandWindow,
     Fullscreen,
     FullscreenExit,
     Play,
@@ -61,6 +62,9 @@ pub enum Icon {
     Sparkle,
     Check,
     DragGrip,
+    SignalPath,
+    Keyboard,
+    Command,
 }
 
 /// Renders crisp, soft anti-aliased minimalist vector icons independent of font glyphs.
@@ -150,32 +154,39 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             }
         }
         Icon::MiniPlayer => {
-            // Pocket square MP3 player icon (rounded body + screen + clickwheel dot)
-            let body = Rect::from_center_size(center, Vec2::new(r * 1.38, r * 1.58));
-            painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
-            let scr = Rect::from_center_size(
-                Pos2::new(center.x, center.y - r * 0.28),
-                Vec2::new(r * 0.90, r * 0.56),
-            );
-            painter.rect_stroke(scr, CornerRadius::same(1), Stroke::new(sw * 0.85, color), egui::StrokeKind::Inside);
-            painter.circle_filled(Pos2::new(center.x, center.y + r * 0.36), r * 0.20, color);
+            draw_mini_player_icon(painter, center, size, color);
+        }
+        Icon::ExpandWindow => {
+            draw_expand_window_icon(painter, center, size, color);
         }
         Icon::Fullscreen => {
             let d = r * 0.72;
-            let arm = r * 0.36;
-            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = center + Vec2::new(sx * d, sy * d);
-                painter.line_segment([corner, corner + Vec2::new(-sx * arm, 0.0)], stroke);
-                painter.line_segment([corner, corner + Vec2::new(0.0, -sy * arm)], stroke);
-            }
-        }
-        Icon::FullscreenExit => {
-            let d = r * 0.32;
             let arm = r * 0.38;
             for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let corner = center + Vec2::new(sx * d, sy * d);
-                painter.line_segment([corner, corner + Vec2::new(sx * arm, 0.0)], stroke);
-                painter.line_segment([corner, corner + Vec2::new(0.0, sy * arm)], stroke);
+                painter.add(Shape::line(
+                    vec![
+                        corner + Vec2::new(-sx * arm, 0.0),
+                        corner,
+                        corner + Vec2::new(0.0, -sy * arm),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+        Icon::FullscreenExit => {
+            let d = r * 0.30;
+            let arm = r * 0.42;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + Vec2::new(sx * d, sy * d);
+                painter.add(Shape::line(
+                    vec![
+                        corner + Vec2::new(sx * arm, 0.0),
+                        corner,
+                        corner + Vec2::new(0.0, sy * arm),
+                    ],
+                    stroke,
+                ));
             }
         }
         Icon::Play => {
@@ -578,22 +589,7 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             painter.line_segment([Pos2::new(center.x - r * 0.68, y2), Pos2::new(center.x - r * 0.34, y2 + r * 0.28)], stroke);
         }
         Icon::Headphones => {
-            let mut headband = Vec::with_capacity(13);
-            for i in 0..=12 {
-                let ang = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 12.0);
-                headband.push(Pos2::new(
-                    center.x + ang.cos() * r * 0.72,
-                    center.y + r * 0.14 + ang.sin() * r * 0.78,
-                ));
-            }
-            painter.add(Shape::line(headband, stroke));
-            for sgn in [-1.0_f32, 1.0] {
-                let cup = Rect::from_center_size(
-                    Pos2::new(center.x + sgn * r * 0.66, center.y + r * 0.30),
-                    Vec2::new(r * 0.34, r * 0.64),
-                );
-                painter.rect_filled(cup, CornerRadius::same(3), color);
-            }
+            draw_headphones_icon(painter, center, size, color);
         }
         Icon::Speakers => {
             let cab = Rect::from_center_size(center, Vec2::new(r * 1.18, r * 1.58));
@@ -831,6 +827,198 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
                 painter.circle_filled(Pos2::new(center.x + dx, center.y + dy), rad, color);
             }
         }
+        Icon::SignalPath => {
+            draw_signal_path_icon(painter, center, size, color);
+        }
+        Icon::Keyboard => {
+            draw_keyboard_icon(painter, center, size, color);
+        }
+        Icon::Command => {
+            draw_command_icon(painter, center, size, color);
+        }
+    }
+}
+
+/// Crisp Picture-in-Picture / compact mini-window icon (outer rounded frame + bottom-right mini card).
+#[allow(dead_code)]
+pub fn draw_mini_player_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let sw = (size * 0.105).clamp(1.2, 2.0);
+    let stroke = Stroke::new(sw, color);
+
+    let outer = Rect::from_center_size(center, Vec2::new(size * 0.88, size * 0.74));
+    let outer_cr = CornerRadius::same((size * 0.16).round().clamp(2.0, 4.0) as u8);
+    painter.rect_stroke(outer, outer_cr, stroke, egui::StrokeKind::Inside);
+
+    let inset = sw + (size * 0.075).clamp(1.0, 2.0);
+    let pip_w = size * 0.34;
+    let pip_h = size * 0.26;
+    let pip_max = Pos2::new(outer.right() - inset, outer.bottom() - inset);
+    let pip_min = Pos2::new(pip_max.x - pip_w, pip_max.y - pip_h);
+    let pip_cr = CornerRadius::same((size * 0.09).round().clamp(1.0, 2.0) as u8);
+    painter.rect_filled(Rect::from_min_max(pip_min, pip_max), pip_cr, color);
+}
+
+/// Crisp diagonal outward arrows ("Expand / Return to Full Window" for Mini DAP toggle).
+#[allow(dead_code)]
+pub fn draw_expand_window_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let sw = (size * 0.105).clamp(1.2, 2.0);
+    let stroke = Stroke::new(sw, color);
+    let inner = r * 0.16;
+    let outer = r * 0.74;
+    let head = r * 0.44;
+
+    let tr_start = Pos2::new(center.x + inner, center.y - inner);
+    let tr_tip = Pos2::new(center.x + outer, center.y - outer);
+    painter.line_segment([tr_start, tr_tip], stroke);
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(tr_tip.x - head, tr_tip.y),
+            tr_tip,
+            Pos2::new(tr_tip.x, tr_tip.y + head),
+        ],
+        stroke,
+    ));
+
+    let bl_start = Pos2::new(center.x - inner, center.y + inner);
+    let bl_tip = Pos2::new(center.x - outer, center.y + outer);
+    painter.line_segment([bl_start, bl_tip], stroke);
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(bl_tip.x + head, bl_tip.y),
+            bl_tip,
+            Pos2::new(bl_tip.x, bl_tip.y - head),
+        ],
+        stroke,
+    ));
+}
+
+/// Crisp minimalist over-ear headphones vector icon (Headphones / AutoEQ).
+#[allow(dead_code)]
+pub fn draw_headphones_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let sw = (size * 0.105).clamp(1.2, 2.0);
+    let stroke = Stroke::new(sw, color);
+
+    let mut headband = Vec::with_capacity(15);
+    for i in 0..=14 {
+        let ang = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 14.0);
+        headband.push(Pos2::new(
+            center.x + ang.cos() * r * 0.72,
+            center.y + r * 0.12 + ang.sin() * r * 0.76,
+        ));
+    }
+    painter.add(Shape::line(headband, stroke));
+    for sgn in [-1.0_f32, 1.0] {
+        let cup = Rect::from_center_size(
+            Pos2::new(center.x + sgn * r * 0.66, center.y + r * 0.30),
+            Vec2::new(r * 0.34, r * 0.64),
+        );
+        painter.rect_filled(cup, CornerRadius::same(3), color);
+    }
+}
+
+/// Minimalist audio signal path / DSP chain icon (endpoint terminals + live acoustic trace).
+#[allow(dead_code)]
+pub fn draw_signal_path_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let sw = (size * 0.105).clamp(1.2, 2.0);
+    let stroke = Stroke::new(sw, color);
+    let dot_r = (r * 0.18).clamp(1.4, 2.4);
+
+    let left_pt = Pos2::new(center.x - r * 0.74, center.y);
+    let right_pt = Pos2::new(center.x + r * 0.74, center.y);
+    painter.circle_filled(left_pt, dot_r, color);
+    painter.circle_filled(right_pt, dot_r, color);
+
+    let trace = vec![
+        left_pt,
+        Pos2::new(center.x - r * 0.42, center.y),
+        Pos2::new(center.x - r * 0.22, center.y - r * 0.58),
+        Pos2::new(center.x + r * 0.02, center.y + r * 0.58),
+        Pos2::new(center.x + r * 0.24, center.y - r * 0.32),
+        Pos2::new(center.x + r * 0.40, center.y),
+        right_pt,
+    ];
+    painter.add(Shape::line(trace, stroke));
+}
+
+/// Crisp minimalist keyboard chassis with keycap pips and spacebar (Keyboard Shortcuts).
+#[allow(dead_code)]
+pub fn draw_keyboard_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let sw = (size * 0.105).clamp(1.2, 2.0);
+    let stroke = Stroke::new(sw, color);
+
+    let body = Rect::from_center_size(center, Vec2::new(size * 0.90, size * 0.62));
+    painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+
+    let key_stroke = Stroke::new((sw * 0.95).clamp(1.1, 1.8), color);
+    let top_y = center.y - r * 0.16;
+    let key_hw = r * 0.11;
+    for ox in [-0.46_f32, 0.0, 0.46] {
+        let kx = center.x + r * ox;
+        painter.line_segment(
+            [Pos2::new(kx - key_hw, top_y), Pos2::new(kx + key_hw, top_y)],
+            key_stroke,
+        );
+    }
+
+    let bot_y = center.y + r * 0.20;
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r * 0.42, bot_y),
+            Pos2::new(center.x + r * 0.42, bot_y),
+        ],
+        key_stroke,
+    );
+}
+
+/// Classic symmetric looped-square command key symbol (Command Search / Palette).
+#[allow(dead_code)]
+pub fn draw_command_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let sw = (size * 0.105).clamp(1.2, 2.0);
+    let stroke = Stroke::new(sw, color);
+
+    let d = r * 0.26;
+    let lr = r * 0.25;
+    let span = d + lr;
+
+    // Central horizontal & vertical connecting rails
+    painter.line_segment(
+        [Pos2::new(center.x - d, center.y - span), Pos2::new(center.x - d, center.y + span)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x + d, center.y - span), Pos2::new(center.x + d, center.y + span)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - span, center.y - d), Pos2::new(center.x + span, center.y - d)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - span, center.y + d), Pos2::new(center.x + span, center.y + d)],
+        stroke,
+    );
+
+    // 4 tangent 270-degree corner loops
+    let pi = std::f32::consts::PI;
+    let half_pi = std::f32::consts::FRAC_PI_2;
+    let loops = [
+        (Pos2::new(center.x + span, center.y - span), pi, 2.5 * pi),
+        (Pos2::new(center.x + span, center.y + span), -half_pi, pi),
+        (Pos2::new(center.x - span, center.y + span), 0.0, 1.5 * pi),
+        (Pos2::new(center.x - span, center.y - span), half_pi, 2.0 * pi),
+    ];
+    for (lc, a0, a1) in loops {
+        let mut pts = Vec::with_capacity(11);
+        for step in 0..=10 {
+            let a = a0 + (a1 - a0) * (step as f32 / 10.0);
+            pts.push(Pos2::new(lc.x + a.cos() * lr, lc.y + a.sin() * lr));
+        }
+        painter.add(Shape::line(pts, stroke));
     }
 }
 

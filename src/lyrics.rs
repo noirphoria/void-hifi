@@ -43,6 +43,10 @@ pub struct LyricLine {
     pub opposite_aligned: bool,
     /// True when the line has an authoritative studio end timestamp (`SpicyLyrics` / `.ttml`).
     pub has_explicit_end: bool,
+    /// Optional romanization / transliteration (Romaji, Korean RR, Latin, Pinyin) rendered under the line.
+    pub romanized: Option<String>,
+    /// Optional translated subtitle rendered under the line.
+    pub translated: Option<String>,
 }
 
 /// Official SpicyLyrics attribution metadata (rendered conditionally per `developers.spicylyrics.org/docs/attribution`).
@@ -72,31 +76,63 @@ impl LyricsDocument {
             return None;
         }
         let adjusted = playback_secs - self.user_offset_secs;
-        if adjusted + 0.02 < self.lines[0].time_secs {
+        if adjusted + 0.025 < self.lines[0].time_secs {
             return None;
         }
         let idx = self
             .lines
-            .partition_point(|line| line.time_secs <= adjusted + 0.02);
+            .partition_point(|line| line.time_secs <= adjusted + 0.025);
         if idx == 0 {
-            None
-        } else {
-            let cand = idx - 1;
-            let line = &self.lines[cand];
-            // If this line has an explicit studio EndTime and a long instrumental interlude follows,
-            // release active status once the vocal line + settle window finishes!
-            if line.has_explicit_end && adjusted > line.end_secs + 0.45 {
-                let next_start = self
-                    .lines
-                    .get(cand + 1)
-                    .map(|nl| nl.time_secs)
-                    .unwrap_or(line.end_secs + 10.0);
-                if next_start - line.end_secs >= 4.5 {
-                    return None;
+            return None;
+        }
+
+        let mut cand = idx - 1;
+
+        // If several lines share virtually the same timestamp (e.g. duplicate LRC stamps or duet start),
+        // prefer the earliest non-empty textual line that is still active.
+        let base_ts = self.lines[cand].time_secs;
+        let mut group_start = cand;
+        while group_start > 0 && (base_ts - self.lines[group_start - 1].time_secs).abs() <= 0.025 {
+            group_start -= 1;
+        }
+        if group_start < cand {
+            if let Some(best) = (group_start..=cand).find(|&i| {
+                let l = &self.lines[i];
+                let is_text = !l.text.trim().is_empty() && l.text.trim() != "• • •";
+                is_text && (!l.has_explicit_end || adjusted <= l.end_secs + 0.12)
+            }) {
+                cand = best;
+            }
+        }
+
+        // If the latest started line is a short overlapping ad-lib/duet that already ended while
+        // an earlier line is still actively being sung, keep highlighting the active earlier line.
+        if self.lines[cand].has_explicit_end && adjusted > self.lines[cand].end_secs + 0.12 {
+            let lookback_start = cand.saturating_sub(4);
+            for prev_i in (lookback_start..cand).rev() {
+                let prev = &self.lines[prev_i];
+                let is_text = !prev.text.trim().is_empty() && prev.text.trim() != "• • •";
+                if is_text && prev.time_secs <= adjusted + 0.025 && adjusted <= prev.end_secs + 0.10
+                {
+                    return Some(prev_i);
                 }
             }
-            Some(cand)
         }
+
+        let line = &self.lines[cand];
+        // If this line has an explicit studio/LRC EndTime and a long instrumental interlude follows,
+        // release active status once the vocal line + settle window finishes.
+        if line.has_explicit_end && adjusted > line.end_secs + 0.35 {
+            let next_start = self
+                .lines
+                .get(cand + 1)
+                .map(|nl| nl.time_secs)
+                .unwrap_or(line.end_secs + 10.0);
+            if next_start - line.end_secs >= 3.8 {
+                return None;
+            }
+        }
+        Some(cand)
     }
 
     /// Returns `Some((line_idx, start_secs, end_secs))` when `playback_secs` is inside an instrumental intro
@@ -284,13 +320,32 @@ impl LyricsDocument {
 
             for idx in 0..total {
                 let line_ts = (raw_synced[idx].0 - offset_secs).max(0.0);
+                let raw_text = raw_synced[idx].1.trim();
+                // Standard LRC blank timestamp `[mm:ss.xx]` marks the end of the previous line (vocal pause).
+                // Attach it as an explicit end timestamp instead of spawning a fake `• • •` line that hijacks highlight.
+                if raw_text.is_empty() {
+                    if let Some(prev) = synced_lines.last_mut() {
+                        if line_ts > prev.time_secs + 0.12 {
+                            prev.end_secs = line_ts;
+                            prev.has_explicit_end = true;
+                            for sp in &mut prev.word_spans {
+                                if sp.end_secs > line_ts {
+                                    sp.end_secs = line_ts.max(sp.start_secs + 0.04);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Look ahead to the next timestamp (including a blank stop marker) to bound this line cleanly.
                 let next_line_ts = raw_synced
                     .get(idx + 1)
                     .map(|(t, _)| (*t - offset_secs).max(line_ts + 0.3))
                     .unwrap_or(line_ts + 5.0);
 
                 let (clean_text, mut word_spans) =
-                    parse_word_spans(&raw_synced[idx].1, line_ts, next_line_ts, offset_secs);
+                    parse_word_spans(raw_text, line_ts, next_line_ts, offset_secs);
                 if word_spans.is_empty() && !clean_text.is_empty() && clean_text != "• • •" {
                     word_spans =
                         synthesize_proportional_word_spans(&clean_text, line_ts, next_line_ts);
@@ -315,6 +370,8 @@ impl LyricsDocument {
                     bg_spans: Vec::new(),
                     opposite_aligned: false,
                     has_explicit_end: false,
+                    romanized: None,
+                    translated: None,
                 });
             }
 
@@ -338,6 +395,8 @@ impl LyricsDocument {
                     bg_spans: Vec::new(),
                     opposite_aligned: false,
                     has_explicit_end: false,
+                    romanized: None,
+                    translated: None,
                 })
                 .collect();
             Self {
@@ -458,9 +517,7 @@ impl LyricsDocument {
                             .and_then(|v| v.as_f64())
                             .unwrap_or(st + 0.25)
                             .max(st + 0.04);
-                        if line_start.is_none() {
-                            line_start = Some(st);
-                        }
+                        line_start = Some(line_start.map_or(st, |cur| cur.min(st)));
                         line_end = Some(line_end.map_or(et, |cur| cur.max(et)));
                         let is_part_of_word = syl
                             .get("IsPartOfWord")
@@ -549,6 +606,8 @@ impl LyricsDocument {
                             bg_spans,
                             opposite_aligned: opposite,
                             has_explicit_end: true,
+                            romanized: None,
+                            translated: None,
                         });
                     }
                 }
@@ -599,6 +658,8 @@ impl LyricsDocument {
                         bg_spans: Vec::new(),
                         opposite_aligned: opposite,
                         has_explicit_end: has_end,
+                        romanized: None,
+                        translated: None,
                     });
                 }
             }
@@ -621,6 +682,8 @@ impl LyricsDocument {
                         bg_spans: Vec::new(),
                         opposite_aligned: false,
                         has_explicit_end: false,
+                        romanized: None,
+                        translated: None,
                     });
                 }
             }
@@ -698,6 +761,8 @@ impl LyricsDocument {
                     bg_spans: Vec::new(),
                     opposite_aligned: opposite,
                     has_explicit_end: p_end.is_some() || last_sp_end.is_some(),
+                    romanized: None,
+                    translated: None,
                 });
             }
         }
@@ -952,20 +1017,6 @@ fn strip_xml_tags(s: &str) -> String {
     out
 }
 
-fn url_encode_param(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.as_bytes() {
-        match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char);
-            }
-            b' ' => out.push_str("%20"),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 fn extract_track_isrc(track_path: &Path) -> Option<String> {
     let tagged = lofty::read_from_path(track_path).ok()?;
     for tag in tagged.tags() {
@@ -1038,50 +1089,16 @@ pub fn synthesize_proportional_word_spans(
 }
 
 fn spicy_https_get_status(url: &str, bearer_key: &str) -> Result<(u16, String), ()> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-time",
-        "8",
-        "-w",
-        "\n__VOID_HTTP_STATUS:%{http_code}",
-        "-K",
-        "-",
-        url,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd.spawn().map_err(|_| ())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let escaped = bearer_key.trim().replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
-        let _ = writeln!(stdin, "header = \"Accept: application/json\"");
-    }
-    let out = child.wait_with_output().map_err(|_| ())?;
-    let full = String::from_utf8(out.stdout).map_err(|_| ())?;
-    let Some((body, code_str)) = full.rsplit_once("\n__VOID_HTTP_STATUS:") else {
-        return Err(());
-    };
-    let status: u16 = code_str.trim().parse().unwrap_or(0);
-    if status == 0 {
+    let auth = format!("Bearer {}", bearer_key.trim());
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Accept", "application/json"),
+    ];
+    let resp = crate::http::get(url, &headers, 8).map_err(|_| ())?;
+    if resp.status == 0 {
         return Err(());
     }
-    Ok((status, body.to_string()))
+    Ok((resp.status, resp.text()))
 }
 
 pub fn spicy_cache_hash(title: &str, artist: &str, duration_secs: f64) -> u64 {
@@ -1231,12 +1248,21 @@ pub fn sanitize_lyrics_artist(raw: &str) -> String {
             }
         }
     }
-    let lower = s.to_lowercase();
+    let sb = s.as_bytes();
     for sep in [",", ";", "/", " feat.", " feat ", " ft.", " ft ", " & ", " x "] {
-        if let Some(pos) = lower.find(sep) {
-            let head = s[..pos].trim();
-            if !head.is_empty() {
-                return head.to_string();
+        let nb = sep.as_bytes();
+        if nb.len() <= sb.len() {
+            for i in 0..=(sb.len() - nb.len()) {
+                if s.is_char_boundary(i)
+                    && s.is_char_boundary(i + nb.len())
+                    && sb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+                {
+                    let head = s[..i].trim();
+                    if !head.is_empty() {
+                        return head.to_string();
+                    }
+                    break;
+                }
             }
         }
     }
@@ -1515,7 +1541,7 @@ pub fn lookup_spicy_lyrics_for_track(
         if sp_id.len() == 22 && sp_id.chars().all(|c| c.is_ascii_alphanumeric()) {
             let lyr_url = format!(
                 "https://api.spicylyrics.org/v1/lyrics/{}",
-                url_encode_param(sp_id)
+                crate::http::url_encode(sp_id)
             );
             if let Ok((status, lyr_json)) = spicy_https_get_status(&lyr_url, api_key) {
                 if (200..300).contains(&status) {
@@ -1630,13 +1656,13 @@ pub fn lookup_spicy_lyrics_for_track(
     for (q_title, q_artist, use_alb, use_dur) in passes.into_iter().take(6) {
         let mut search_url = format!(
             "https://api.spicylyrics.org/v1/tracks/search?title={}",
-            url_encode_param(&q_title),
+            crate::http::url_encode(&q_title),
         );
         if !q_artist.is_empty() {
-            search_url.push_str(&format!("&artist={}", url_encode_param(&q_artist)));
+            search_url.push_str(&format!("&artist={}", crate::http::url_encode(&q_artist)));
         }
         if use_alb && has_valid_album {
-            search_url.push_str(&format!("&album={}", url_encode_param(album.trim())));
+            search_url.push_str(&format!("&album={}", crate::http::url_encode(album.trim())));
         }
         if use_dur && duration_secs > 1.0 {
             search_url.push_str(&format!("&duration={duration_secs:.3}"));
@@ -1676,7 +1702,7 @@ pub fn lookup_spicy_lyrics_for_track(
     for (_, cid) in candidate_ids {
         let lyr_url = format!(
             "https://api.spicylyrics.org/v1/lyrics/{}",
-            url_encode_param(&cid)
+            crate::http::url_encode(&cid)
         );
         match spicy_https_get_status(&lyr_url, api_key) {
             Ok((status, lyr_json)) if (200..300).contains(&status) => {
@@ -2078,16 +2104,23 @@ fn decode_text_smart(bytes: &[u8]) -> String {
 fn cp1251_to_char(b: u8) -> char {
     match b {
         0x00..=0x7F => b as char,
+        0x85 => '…',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0x96 => '-',
+        0x97 => '-',
         0xA8 => 'Ё',
         0xB8 => 'ё',
         0xAA => 'Є',
         0xAF => 'Ї',
         0xB2 => 'І',
         0xB3 => 'і',
+        0xB9 => '№',
         0xBA => 'є',
         0xBF => 'ї',
-        0x96 => '–',
-        0x97 => '—',
         0xAB => '«',
         0xBB => '»',
         0xC0..=0xFF => char::from_u32(0x0410 + (b - 0xC0) as u32).unwrap_or('?'),
@@ -2243,4 +2276,460 @@ mod tests {
         collect_spicy_search_candidates(json, "Спокойная ночь", "Кино", 383.0, &mut out);
         assert_eq!(out.first().map(|(_, id)| id.as_str()), Some("0u6SJZRhC1KSguPxLACkt9"));
     }
+
+    #[test]
+    fn active_index_handles_blank_lrc_pause_and_overlapping_lines() {
+        let lrc = "[00:10.00]First line\n[00:12.00]\n[00:16.50]Second line\n";
+        let doc = LyricsDocument::parse_str(lrc);
+        assert_eq!(doc.lines.len(), 2, "Blank LRC marker should close previous line instead of adding fake dots");
+        assert!(doc.lines[0].has_explicit_end);
+        assert!((doc.lines[0].end_secs - 12.0).abs() < 0.01);
+        assert_eq!(doc.active_index_at(11.0), Some(0));
+        assert_eq!(doc.active_index_at(13.5), None);
+        assert_eq!(doc.active_index_at(16.6), Some(1));
+
+        // Overlapping short ad-lib inside a longer line
+        let mut overlap = LyricsDocument {
+            is_synced: true,
+            lines: vec![
+                LyricLine {
+                    time_secs: 10.0,
+                    end_secs: 15.0,
+                    text: "Holding long note".into(),
+                    word_spans: vec![],
+                    bg_text: String::new(),
+                    bg_spans: vec![],
+                    opposite_aligned: false,
+                    has_explicit_end: true,
+                    romanized: None,
+                    translated: None,
+                },
+                LyricLine {
+                    time_secs: 11.0,
+                    end_secs: 11.6,
+                    text: "Yeah".into(),
+                    word_spans: vec![],
+                    bg_text: String::new(),
+                    bg_spans: vec![],
+                    opposite_aligned: true,
+                    has_explicit_end: true,
+                    romanized: None,
+                    translated: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(overlap.active_index_at(11.3), Some(1));
+        assert_eq!(overlap.active_index_at(12.5), Some(0));
+        overlap.lines[1].time_secs = 10.0;
+        assert_eq!(overlap.active_index_at(10.1), Some(0));
+    }
+
+    #[test]
+    fn romanizes_japanese_korean_cyrillic_and_skips_plain_latin() {
+        assert_eq!(romanize_lyric_line("Hello world 123!"), None);
+        let jp = romanize_lyric_line("こんにちは トーキョー きって").unwrap();
+        assert!(jp.contains("konnichiha") || jp.contains("konnichiwa"), "jp={jp}");
+        assert!(jp.contains("tookyoo") || jp.contains("tokyoo") || jp.contains("to-kyoo") || jp.contains("kitte"), "jp={jp}");
+        assert!(jp.contains("kitte"), "jp={jp}");
+
+        let kr = romanize_lyric_line("안녕하세요 사랑해").unwrap();
+        assert!(kr.to_lowercase().contains("annyeonghaseyo"), "kr={kr}");
+        assert!(kr.to_lowercase().contains("saranghae"), "kr={kr}");
+
+        let ru = romanize_lyric_line("Спокойная ночь").unwrap();
+        assert_eq!(ru, "Spokoynaya noch");
+    }
+}
+
+/// Returns true when `s` contains CJK Unified Ideographs (Japanese Kanji / Chinese Hanzi)
+/// that need network-assisted romaji/pinyin rather than pure phonetic kana/hangul rules.
+pub fn has_han_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        )
+    })
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3041..=0x3096 | 0x30A1..=0x30FA | 0x30FC)
+}
+
+fn to_hiragana(c: char) -> char {
+    let code = c as u32;
+    if (0x30A1..=0x30F6).contains(&code) {
+        char::from_u32(code - 0x60).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn kana_digraph(a: char, b: char) -> Option<&'static str> {
+    match (a, b) {
+        ('き', 'ゃ') => Some("kya"), ('き', 'ゅ') => Some("kyu"), ('き', 'ょ') => Some("kyo"),
+        ('し', 'ゃ') => Some("sha"), ('し', 'ゅ') => Some("shu"), ('し', 'ょ') => Some("sho"),
+        ('ち', 'ゃ') => Some("cha"), ('ち', 'ゅ') => Some("chu"), ('ち', 'ょ') => Some("cho"),
+        ('に', 'ゃ') => Some("nya"), ('に', 'ゅ') => Some("nyu"), ('に', 'ょ') => Some("nyo"),
+        ('ひ', 'ゃ') => Some("hya"), ('ひ', 'ゅ') => Some("hyu"), ('ひ', 'ょ') => Some("hyo"),
+        ('み', 'ゃ') => Some("mya"), ('み', 'ゅ') => Some("myu"), ('み', 'ょ') => Some("myo"),
+        ('り', 'ゃ') => Some("rya"), ('り', 'ゅ') => Some("ryu"), ('り', 'ょ') => Some("ryo"),
+        ('ぎ', 'ゃ') => Some("gya"), ('ぎ', 'ゅ') => Some("gyu"), ('ぎ', 'ょ') => Some("gyo"),
+        ('じ', 'ゃ') => Some("ja"),  ('じ', 'ゅ') => Some("ju"),  ('じ', 'ょ') => Some("jo"),
+        ('ぢ', 'ゃ') => Some("ja"),  ('ぢ', 'ゅ') => Some("ju"),  ('ぢ', 'ょ') => Some("jo"),
+        ('び', 'ゃ') => Some("bya"), ('び', 'ゅ') => Some("byu"), ('び', 'ょ') => Some("byo"),
+        ('ぴ', 'ゃ') => Some("pya"), ('ぴ', 'ゅ') => Some("pyu"), ('ぴ', 'ょ') => Some("pyo"),
+        ('ふ', 'ぁ') => Some("fa"),  ('ふ', 'ぃ') => Some("fi"),  ('ふ', 'ぇ') => Some("fe"),  ('ふ', 'ぉ') => Some("fo"),
+        ('て', 'ぃ') => Some("ti"),  ('で', 'ぃ') => Some("di"),  ('う', 'ぃ') => Some("wi"),  ('う', 'ぇ') => Some("we"),
+        ('ゔ', 'ぁ') => Some("va"),  ('ゔ', 'ぃ') => Some("vi"),  ('ゔ', 'ぇ') => Some("ve"),  ('ゔ', 'ぉ') => Some("vo"),
+        _ => None,
+    }
+}
+
+fn kana_monograph(c: char) -> Option<&'static str> {
+    match c {
+        'あ' | 'ぁ' => Some("a"),  'い' | 'ぃ' => Some("i"),  'う' | 'ぅ' => Some("u"),
+        'え' | 'ぇ' => Some("e"),  'お' | 'ぉ' => Some("o"),
+        'か' => Some("ka"), 'き' => Some("ki"), 'く' => Some("ku"), 'け' => Some("ke"), 'こ' => Some("ko"),
+        'さ' => Some("sa"), 'し' => Some("shi"),'す' => Some("su"), 'せ' => Some("se"), 'そ' => Some("so"),
+        'た' => Some("ta"), 'ち' => Some("chi"),'つ' => Some("tsu"),'て' => Some("te"), 'と' => Some("to"),
+        'な' => Some("na"), 'に' => Some("ni"), 'ぬ' => Some("nu"), 'ね' => Some("ne"), 'の' => Some("no"),
+        'は' => Some("ha"), 'ひ' => Some("hi"), 'ふ' => Some("fu"), 'へ' => Some("he"), 'ほ' => Some("ho"),
+        'ま' => Some("ma"), 'み' => Some("mi"), 'む' => Some("mu"), 'め' => Some("me"), 'も' => Some("mo"),
+        'や' | 'ゃ' => Some("ya"), 'ゆ' | 'ゅ' => Some("yu"), 'よ' | 'ょ' => Some("yo"),
+        'ら' => Some("ra"), 'り' => Some("ri"), 'る' => Some("ru"), 'れ' => Some("re"), 'ろ' => Some("ro"),
+        'わ' | 'ゎ' => Some("wa"), 'ゐ' => Some("wi"), 'ゑ' => Some("we"), 'を' => Some("wo"), 'ん' => Some("n"),
+        'が' => Some("ga"), 'ぎ' => Some("gi"), 'ぐ' => Some("gu"), 'げ' => Some("ge"), 'ご' => Some("go"),
+        'ざ' => Some("za"), 'じ' => Some("ji"), 'ず' => Some("zu"), 'ぜ' => Some("ze"), 'ぞ' => Some("zo"),
+        'だ' => Some("da"), 'ぢ' => Some("ji"), 'づ' => Some("zu"), 'で' => Some("de"), 'ど' => Some("do"),
+        'ば' => Some("ba"), 'び' => Some("bi"), 'ぶ' => Some("bu"), 'べ' => Some("be"), 'ぼ' => Some("bo"),
+        'ぱ' => Some("pa"), 'ぴ' => Some("pi"), 'ぷ' => Some("pu"), 'ぺ' => Some("pe"), 'ぽ' => Some("po"),
+        'ゔ' => Some("vu"),
+        _ => None,
+    }
+}
+
+fn hangul_syllable_to_rr(c: char) -> Option<String> {
+    let code = c as u32;
+    if !(0xAC00..=0xD7A3).contains(&code) {
+        return None;
+    }
+    const LEAD: [&str; 19] = [
+        "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t",
+        "p", "h",
+    ];
+    const VOWEL: [&str; 21] = [
+        "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo",
+        "we", "wi", "yu", "eu", "ui", "i",
+    ];
+    const TAIL: [&str; 28] = [
+        "", "k", "k", "k", "n", "n", "n", "t", "l", "l", "l", "l", "l", "l", "l", "l", "m", "p",
+        "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t",
+    ];
+    let idx = (code - 0xAC00) as usize;
+    let l = idx / 588;
+    let v = (idx % 588) / 28;
+    let t = idx % 28;
+    Some(format!("{}{}{}", LEAD[l], VOWEL[v], TAIL[t]))
+}
+
+/// Fast offline phonetic romanization for Japanese Kana, Korean Hangul, Cyrillic, and Greek.
+/// Returns `None` if the line is already plain Latin / punctuation.
+pub fn romanize_lyric_line(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "• • •" {
+        return None;
+    }
+    let has_non_latin = trimmed.chars().any(|c| {
+        is_kana(c)
+            || matches!(c as u32, 0xAC00..=0xD7A3)
+            || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё' | 'І' | 'і' | 'Ї' | 'ї' | 'Є' | 'є')
+            || matches!(c as u32, 0x0370..=0x03FF)
+    });
+    if !has_non_latin {
+        return None;
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len() * 2);
+    let mut i = 0usize;
+    let mut geminate = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_kana(ch) {
+            if ch == 'ー' {
+                if let Some(last) = out.chars().last() {
+                    if matches!(last, 'a' | 'i' | 'u' | 'e' | 'o') {
+                        out.push(last);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let h = to_hiragana(ch);
+            if h == 'っ' {
+                geminate = true;
+                i += 1;
+                continue;
+            }
+            let rom = if i + 1 < chars.len() && is_kana(chars[i + 1]) {
+                let h2 = to_hiragana(chars[i + 1]);
+                if let Some(di) = kana_digraph(h, h2) {
+                    i += 2;
+                    Some(di)
+                } else {
+                    i += 1;
+                    kana_monograph(h)
+                }
+            } else {
+                i += 1;
+                kana_monograph(h)
+            };
+            if let Some(r) = rom {
+                if geminate {
+                    if let Some(first_c) = r.chars().next() {
+                        if first_c.is_ascii_alphabetic() {
+                            out.push(if r.starts_with("ch") { 't' } else { first_c });
+                        }
+                    }
+                    geminate = false;
+                }
+                out.push_str(r);
+            }
+            continue;
+        }
+        geminate = false;
+        if let Some(kr) = hangul_syllable_to_rr(ch) {
+            out.push_str(&kr);
+            i += 1;
+            continue;
+        }
+        if matches!(ch, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё' | 'І' | 'і' | 'Ї' | 'ї' | 'Є' | 'є') {
+            let start = i;
+            while i < chars.len()
+                && matches!(
+                    chars[i],
+                    'А'..='Я' | 'а'..='я' | 'Ё' | 'ё' | 'І' | 'і' | 'Ї' | 'ї' | 'Є' | 'є'
+                )
+            {
+                i += 1;
+            }
+            let chunk: String = chars[start..i].iter().collect();
+            out.push_str(&cyrillic_to_latin(&chunk));
+            continue;
+        }
+        if matches!(ch as u32, 0x0370..=0x03FF) {
+            let gr = match ch.to_lowercase().next().unwrap_or(ch) {
+                'α' | 'ά' => "a", 'β' => "v", 'γ' => "g", 'δ' => "d", 'ε' | 'έ' => "e",
+                'ζ' => "z", 'η' | 'ή' => "i", 'θ' => "th", 'ι' | 'ί' | 'ϊ' => "i", 'κ' => "k",
+                'λ' => "l", 'μ' => "m", 'ν' => "n", 'ξ' => "x", 'ο' | 'ό' => "o", 'π' => "p",
+                'ρ' => "r", 'σ' | 'ς' => "s", 'τ' => "t", 'υ' | 'ύ' | 'ϋ' => "y", 'φ' => "f",
+                'χ' => "ch", 'ψ' => "ps", 'ω' | 'ώ' => "o",
+                _ => "",
+            };
+            if ch.is_uppercase() {
+                let mut cs = gr.chars();
+                if let Some(f) = cs.next() {
+                    out.extend(f.to_uppercase());
+                    out.push_str(cs.as_str());
+                }
+            } else {
+                out.push_str(gr);
+            }
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    let cleaned = out.trim().to_string();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case(trimmed) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub fn apply_local_romanization(doc: &mut LyricsDocument) {
+    for line in &mut doc.lines {
+        if line.romanized.is_none() {
+            line.romanized = romanize_lyric_line(&line.text);
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedLyricsTranslation {
+    translations: Vec<Option<String>>,
+    romanizations: Vec<Option<String>>,
+}
+
+fn lyrics_tr_cache_path(cache_dir: &Path, lines: &[String], target_lang: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for l in lines {
+        for &b in l.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0x0a;
+    }
+    cache_dir
+        .join("lyrics_tr_cache")
+        .join(format!("{h:016x}_{target_lang}.json"))
+}
+
+fn google_translate_chunk(
+    chunk: &[String],
+    target_lang: &str,
+) -> Result<(Option<String>, Vec<String>, Option<Vec<String>>), String> {
+    let joined = chunk.join("\n");
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t&dt=rm",
+        crate::http::url_encode(target_lang)
+    );
+    let resp = crate::http::post_form(&url, &[], &[("q", joined.as_str())], 10)
+        .map_err(|e| format!("HTTP error: {e}"))?;
+    if !resp.is_success() || resp.body.is_empty() {
+        return Err(format!("Translation request failed (HTTP {})", resp.status));
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(&resp.body).map_err(|e| format!("JSON parse error: {e}"))?;
+    let detected_lang = val
+        .get(2)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase());
+    let segs = val
+        .get(0)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Unexpected translation payload".to_string())?;
+
+    let mut translated_all = String::new();
+    let mut romaji_all = String::new();
+    for seg in segs {
+        let Some(arr) = seg.as_array() else {
+            continue;
+        };
+        if let Some(t) = arr.first().and_then(|v| v.as_str()) {
+            translated_all.push_str(t);
+        } else if let Some(rm) = arr.get(3).and_then(|v| v.as_str()) {
+            romaji_all.push_str(rm);
+        }
+    }
+
+    let tr_lines: Vec<String> = translated_all
+        .split('\n')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let rm_lines = if romaji_all.trim().is_empty() {
+        None
+    } else {
+        Some(
+            romaji_all
+                .split('\n')
+                .map(|s| s.trim().to_string())
+                .collect(),
+        )
+    };
+    Ok((detected_lang, tr_lines, rm_lines))
+}
+
+/// Fetches line-by-line lyrics translation + CJK romanization asynchronously (with local disk cache).
+pub fn fetch_lyrics_translations_and_romaji(
+    lines: &[String],
+    target_lang: &str,
+    need_translation: bool,
+    need_romaji: bool,
+    cache_dir: &Path,
+) -> Result<(Vec<Option<String>>, Vec<Option<String>>), String> {
+    let n = lines.len();
+    let mut translations = vec![None; n];
+    let mut romanizations = vec![None; n];
+    if n == 0 {
+        return Ok((translations, romanizations));
+    }
+
+    let cache_path = lyrics_tr_cache_path(cache_dir, lines, target_lang);
+    if let Ok(bytes) = fs::read(&cache_path) {
+        if let Ok(cached) = serde_json::from_slice::<CachedLyricsTranslation>(&bytes) {
+            if cached.translations.len() == n && cached.romanizations.len() == n {
+                return Ok((cached.translations, cached.romanizations));
+            }
+        }
+    }
+
+    // Fill pure kana/hangul/cyrillic lines locally first
+    for (i, line) in lines.iter().enumerate() {
+        if !has_han_chars(line) {
+            romanizations[i] = romanize_lyric_line(line);
+        }
+    }
+
+    let need_network = need_translation || (need_romaji && lines.iter().any(|l| has_han_chars(l)));
+    if !need_network {
+        return Ok((translations, romanizations));
+    }
+
+    // Batch non-empty lines into <= 1200-char chunks for clean newline alignment
+    let mut active_indices: Vec<usize> = Vec::new();
+    let mut active_texts: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if !t.is_empty() && t != "• • •" {
+            active_indices.push(i);
+            active_texts.push(t.replace('\n', " "));
+        }
+    }
+
+    let mut cursor = 0usize;
+    while cursor < active_texts.len() {
+        let mut end = cursor;
+        let mut chars_sum = 0usize;
+        while end < active_texts.len() {
+            let add_len = active_texts[end].chars().count() + 1;
+            if end > cursor && chars_sum + add_len > 1200 {
+                break;
+            }
+            chars_sum += add_len;
+            end += 1;
+        }
+        let chunk = &active_texts[cursor..end];
+        let (detected_lang, tr_lines, rm_lines) = google_translate_chunk(chunk, target_lang)?;
+        let same_lang = detected_lang
+            .as_deref()
+            .map(|dl| dl.split('-').next().unwrap_or(dl) == target_lang)
+            .unwrap_or(false);
+
+        for (offset, &orig_idx) in active_indices[cursor..end].iter().enumerate() {
+            let orig = lines[orig_idx].trim();
+            if !same_lang {
+                if let Some(tr) = tr_lines.get(offset) {
+                    if !tr.is_empty() && !tr.eq_ignore_ascii_case(orig) {
+                        translations[orig_idx] = Some(tr.clone());
+                    }
+                }
+            }
+            if romanizations[orig_idx].is_none() {
+                if let Some(rm) = rm_lines.as_ref().and_then(|v| v.get(offset)) {
+                    if !rm.is_empty() && !rm.eq_ignore_ascii_case(orig) {
+                        romanizations[orig_idx] = Some(rm.clone());
+                    }
+                }
+            }
+        }
+        cursor = end;
+    }
+
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec(&CachedLyricsTranslation {
+        translations: translations.clone(),
+        romanizations: romanizations.clone(),
+    }) {
+        let _ = fs::write(&cache_path, json);
+    }
+
+    Ok((translations, romanizations))
 }

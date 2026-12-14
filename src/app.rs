@@ -40,9 +40,10 @@ use crate::ui::{
     apply_font_choice, configure_soft_monochrome_theme, contrast_fg, draw_motion_blurred_rect,
     draw_motion_blurred_text, emit_scroll_tick, emit_slider_tick, emit_ui_sfx,
     handle_frameless_window_resize, negative_ink, rel_luminance, soft_dual_range_row,
-    soft_icon_button_accent, soft_icon_pill_button_accent, soft_param_row, soft_param_row_deferred,
-    soft_pill_button_accent, take_pending_ui_sfx, BloomCtx, Spring1D,
-    BORDER_SOFT, BORDER_SUBTLE, PEARL_WHITE, PURE_WHITE, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
+    soft_icon_button_accent, soft_icon_button_accent_enabled, soft_icon_pill_button_accent,
+    soft_param_row, soft_param_row_deferred, soft_pill_button_accent, take_pending_ui_sfx,
+    BloomCtx, Spring1D, BORDER_SOFT, BORDER_SUBTLE, PEARL_WHITE, PURE_WHITE, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM, RADIUS_XL, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::updater::{self, ReleaseUpdateInfo, UpdateCheckOutcome, CURRENT_VERSION};
 use egui::{
@@ -79,6 +80,14 @@ impl KaraokeRightTab {
             Self::Details => 2,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchPageFilter {
+    All,
+    Local,
+    Lossless,
+    Streaming,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +127,13 @@ enum TrackAsyncEvent {
         track_path: PathBuf,
         result: ResolvedLyricsResult,
     },
+    LyricsTranslated {
+        ticket: u64,
+        target_lang: String,
+        succeeded: bool,
+        translations: Vec<Option<String>>,
+        romanizations: Vec<Option<String>>,
+    },
     AutoScanSpicyHit {
         track_path: PathBuf,
     },
@@ -135,6 +151,7 @@ enum TrackAsyncEvent {
     },
     StreamUrlResolved {
         ticket: u64,
+        platform: StreamPlatformKind,
         result: Result<String, String>,
     },
     YtmAutoDetectDone {
@@ -210,11 +227,14 @@ enum StreamPlatformKind {
 
 #[derive(Debug, Clone, Copy)]
 struct StreamPlatformStyle {
+    kind: StreamPlatformKind,
     accent: Color32,
+    secondary_accent: Color32,
     glow_tint: Color32,
     badge: &'static str,
     search_radius: u8,
     card_radius: u8,
+    pill_radius: u8,
 }
 
 impl StreamPlatformKind {
@@ -229,43 +249,58 @@ impl StreamPlatformKind {
     fn style(self, is_ru: bool) -> StreamPlatformStyle {
         match self {
             Self::YouTubeMusic => StreamPlatformStyle {
-                accent: Color32::from_rgb(255, 30, 56),
-                glow_tint: Color32::from_rgb(56, 10, 18),
+                kind: self,
+                accent: Color32::from_rgb(255, 24, 52),
+                secondary_accent: Color32::from_rgb(218, 44, 112),
+                glow_tint: Color32::from_rgb(64, 10, 20),
                 badge: "YT MUSIC · HQ",
-                search_radius: 16,
+                search_radius: 18,
                 card_radius: 14,
+                pill_radius: 10,
             },
             Self::Spotify => StreamPlatformStyle {
+                kind: self,
                 accent: Color32::from_rgb(30, 215, 96),
-                glow_tint: Color32::from_rgb(10, 44, 24),
-                badge: "SPOTIFY · 320 KBPS",
-                search_radius: 18,
+                secondary_accent: Color32::from_rgb(20, 148, 82),
+                glow_tint: Color32::from_rgb(10, 54, 28),
+                badge: "SPOTIFY · WEB API",
+                search_radius: 20,
                 card_radius: 12,
+                pill_radius: 15,
             },
             Self::YandexMusic => StreamPlatformStyle {
+                kind: self,
                 accent: Color32::from_rgb(255, 204, 0),
-                glow_tint: Color32::from_rgb(52, 40, 8),
+                secondary_accent: Color32::from_rgb(255, 114, 48),
+                glow_tint: Color32::from_rgb(66, 42, 8),
                 badge: if is_ru {
                     "ЯНДЕКС · МОЯ ВОЛНА"
                 } else {
                     "YANDEX · MY WAVE"
                 },
                 search_radius: 16,
-                card_radius: 14,
+                card_radius: 16,
+                pill_radius: 14,
             },
             Self::Tidal => StreamPlatformStyle {
+                kind: self,
                 accent: Color32::from_rgb(0, 229, 255),
-                glow_tint: Color32::from_rgb(8, 34, 46),
+                secondary_accent: Color32::from_rgb(208, 224, 236),
+                glow_tint: Color32::from_rgb(6, 36, 48),
                 badge: "MAX · FLAC 24-BIT",
-                search_radius: 10,
-                card_radius: 10,
+                search_radius: 6,
+                card_radius: 7,
+                pill_radius: 5,
             },
             Self::Qobuz => StreamPlatformStyle {
-                accent: Color32::from_rgb(59, 130, 246),
-                glow_tint: Color32::from_rgb(12, 26, 56),
+                kind: self,
+                accent: Color32::from_rgb(64, 136, 252),
+                secondary_accent: Color32::from_rgb(232, 188, 96),
+                glow_tint: Color32::from_rgb(12, 26, 58),
                 badge: "HI-RES · 24-BIT / 192 kHz",
-                search_radius: 10,
-                card_radius: 12,
+                search_radius: 9,
+                card_radius: 10,
+                pill_radius: 8,
             },
         }
     }
@@ -497,7 +532,6 @@ pub struct VoidHiFiApp {
     selected_artist_album: Option<ArtistAlbumView>,
     selected_genre_filter: Option<String>,
     search_query: String,
-    search_expanded: bool,
     focus_search_next_frame: bool,
     new_playlist_name: String,
     creating_playlist: bool,
@@ -579,6 +613,8 @@ pub struct VoidHiFiApp {
     dragging_track: Option<Track>,
     playlist_custom_thumbs: HashMap<String, (PathBuf, Option<TextureHandle>)>,
     lyrics_state: LyricsLoadState,
+    lyrics_tr_in_flight: bool,
+    lyrics_tr_loaded_lang: Option<String>,
     spicy_autoscan_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     available_output_devices: Vec<String>,
     applied_always_on_top: Option<bool>,
@@ -660,6 +696,7 @@ pub struct VoidHiFiApp {
     spotify_next_offset: usize,
     spotify_oauth_running: bool,
     spotify_login_feedback: Option<(String, bool)>,
+    spotify_sp_dc_input: String,
     ym_state: ProviderUiState,
     tidal_state: ProviderUiState,
     qobuz_state: ProviderUiState,
@@ -697,6 +734,50 @@ pub struct VoidHiFiApp {
     settings_search: String,
     startup_instant: std::time::Instant,
     did_startup_ws_trim: bool,
+    pending_gpu_reclaim: bool,
+    tracks_played_since_gc: u32,
+    scrobbler: crate::scrobble::Scrobbler,
+    scrobble_submitted_for: Option<PathBuf>,
+    stats_time_range: crate::stats::StatsTimeRange,
+    autoeq_search: String,
+    show_autoeq_picker: bool,
+    frame_counter: u64,
+    frame_counter_time: f64,
+    show_signal_path_popover: bool,
+    signal_path_opened_frame: u64,
+    show_command_palette: bool,
+    command_palette_opened_frame: u64,
+    command_palette_query: String,
+    command_palette_focus_next: bool,
+    command_palette_selected: usize,
+    show_shortcuts_modal: bool,
+    shortcuts_opened_frame: u64,
+    last_deck_card: Rect,
+    subsonic_status_msg: Option<(String, bool)>,
+    subsonic_ping_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    last_queue_undo: Option<(Vec<PathBuf>, Option<usize>)>,
+    sidebar_pill_y_spring: Spring1D,
+    sidebar_pill_h_spring: Spring1D,
+    sidebar_pill_primed: bool,
+    autoeq_category_filter: Option<&'static str>,
+    show_karaoke_lyrics_menu: bool,
+    track_load_ticket_atomic: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_manual_skip_at: Option<std::time::Instant>,
+    pending_skip_commit: Option<(PathBuf, f32, std::time::Instant)>,
+    pending_gapless_preload_at: Option<std::time::Instant>,
+    global_search_ticket: u64,
+    global_search_cancel: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    global_search_tx: mpsc::Sender<crate::streaming::global_search::GlobalSearchUpdate>,
+    global_search_rx: mpsc::Receiver<crate::streaming::global_search::GlobalSearchUpdate>,
+    global_search_results: Vec<crate::streaming::global_search::GlobalSearchResult>,
+    global_search_pending_sources: usize,
+    global_search_open: bool,
+    global_search_selected: Option<usize>,
+    global_search_debounce_due: Option<(String, std::time::Instant)>,
+    search_page_filter: SearchPageFilter,
+    focus_search_page_next_frame: bool,
+    top_search_rect: Rect,
+    session_stream_tracks: HashMap<PathBuf, Track>,
 }
 
 impl VoidHiFiApp {
@@ -746,6 +827,7 @@ impl VoidHiFiApp {
         );
         audio.set_crossfade_secs(config.crossfade_secs);
         audio.set_normalize_loudness(config.normalize_loudness);
+        audio.set_eq_auto_preamp(config.auto_preamp);
         crate::taskbar::set_global_hotkeys_enabled(config.global_hotkeys_enabled);
         crate::taskbar_widget::set_taskbar_widget_offset_x(config.taskbar_widget_x);
         let restored_session = if config.resume_last_session {
@@ -821,7 +903,9 @@ impl VoidHiFiApp {
         }
 
         let discord_rpc = DiscordRpcClient::new(true, VOID_DISCORD_APP_ID.to_string());
+        let scrobbler = crate::scrobble::Scrobbler::new(config.scrobble.clone());
         let tidal_token_input = config.tidal.access_token.clone();
+        let (global_search_tx, global_search_rx) = mpsc::channel();
 
         let mut app = Self {
             config,
@@ -838,7 +922,6 @@ impl VoidHiFiApp {
             selected_artist_album: None,
             selected_genre_filter: None,
             search_query: String::new(),
-            search_expanded: false,
             focus_search_next_frame: false,
             new_playlist_name: String::new(),
             creating_playlist: false,
@@ -909,6 +992,8 @@ impl VoidHiFiApp {
             dragging_track: None,
             playlist_custom_thumbs: HashMap::new(),
             lyrics_state: LyricsLoadState::Idle,
+            lyrics_tr_in_flight: false,
+            lyrics_tr_loaded_lang: None,
             spicy_autoscan_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             available_output_devices: list_output_devices(),
             applied_always_on_top: None,
@@ -995,6 +1080,7 @@ impl VoidHiFiApp {
             spotify_next_offset: 0,
             spotify_oauth_running: false,
             spotify_login_feedback: None,
+            spotify_sp_dc_input: String::new(),
             ym_state: ProviderUiState::default(),
             tidal_state: ProviderUiState::default(),
             qobuz_state: ProviderUiState::default(),
@@ -1030,6 +1116,50 @@ impl VoidHiFiApp {
             settings_search: String::new(),
             startup_instant: std::time::Instant::now(),
             did_startup_ws_trim: false,
+            pending_gpu_reclaim: false,
+            tracks_played_since_gc: 0,
+            scrobbler,
+            scrobble_submitted_for: None,
+            stats_time_range: crate::stats::StatsTimeRange::AllTime,
+            autoeq_search: String::new(),
+            show_autoeq_picker: true,
+            frame_counter: 0,
+            frame_counter_time: -1.0,
+            show_signal_path_popover: false,
+            signal_path_opened_frame: 0,
+            show_command_palette: false,
+            command_palette_opened_frame: 0,
+            command_palette_query: String::new(),
+            command_palette_focus_next: false,
+            command_palette_selected: 0,
+            show_shortcuts_modal: false,
+            shortcuts_opened_frame: 0,
+            last_deck_card: Rect::NOTHING,
+            subsonic_status_msg: None,
+            subsonic_ping_rx: None,
+            last_queue_undo: None,
+            sidebar_pill_y_spring: Spring1D::new(0.0, 175.0, 25.5),
+            sidebar_pill_h_spring: Spring1D::new(33.0, 175.0, 25.5),
+            sidebar_pill_primed: false,
+            autoeq_category_filter: None,
+            show_karaoke_lyrics_menu: false,
+            track_load_ticket_atomic: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_manual_skip_at: None,
+            pending_skip_commit: None,
+            pending_gapless_preload_at: None,
+            global_search_ticket: 0,
+            global_search_cancel: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            global_search_tx,
+            global_search_rx,
+            global_search_results: Vec::new(),
+            global_search_pending_sources: 0,
+            global_search_open: false,
+            global_search_selected: None,
+            global_search_debounce_due: None,
+            search_page_filter: SearchPageFilter::All,
+            focus_search_page_next_frame: false,
+            top_search_rect: Rect::NOTHING,
+            session_stream_tracks: HashMap::new(),
         };
 
         if !app.config.music_folders.is_empty() {
@@ -1134,11 +1264,7 @@ impl VoidHiFiApp {
         }
         self.pending_thumbs.insert(track.path.clone());
         let remote_url = self.remote_thumb_url(&track.path);
-        let dim = if self.config.view_mode == LibraryViewMode::Tiles {
-            128
-        } else {
-            96
-        };
+        let dim = crate::ui::thumb_atlas::SLOT_DIM as u32;
         let _ = self.thumb_req_tx.send((track.clone(), remote_url, dim, ctx.clone()));
     }
 
@@ -1271,6 +1397,7 @@ impl VoidHiFiApp {
     }
 
     fn apply_nav_snapshot(&mut self, snap: NavSnapshot, slide_dx: f32) {
+        self.global_search_open = false;
         self.center_mode = snap.center_mode;
         self.nav_tab = snap.nav_tab;
         self.selected_artist_filter = snap.selected_artist_filter;
@@ -1423,7 +1550,103 @@ impl VoidHiFiApp {
         self.stage_enter_spring.target = 1.0;
     }
 
+    fn close_all_overlays(&mut self) {
+        self.show_signal_path_popover = false;
+        self.global_search_open = false;
+        self.show_command_palette = false;
+        self.show_shortcuts_modal = false;
+    }
+
+    fn open_command_palette(&mut self, _ctx: &Context) {
+        self.close_all_overlays();
+        self.show_command_palette = true;
+        self.command_palette_opened_frame = self.frame_counter;
+        self.command_palette_query.clear();
+        self.command_palette_selected = 0;
+        self.command_palette_focus_next = true;
+    }
+
+    fn open_shortcuts_modal(&mut self, _ctx: &Context) {
+        self.close_all_overlays();
+        self.show_shortcuts_modal = true;
+        self.shortcuts_opened_frame = self.frame_counter;
+    }
+
+    fn open_signal_path_popover(&mut self, _ctx: &Context) {
+        self.close_all_overlays();
+        self.show_signal_path_popover = true;
+        self.signal_path_opened_frame = self.frame_counter;
+    }
+
+    fn open_global_search_dropdown(&mut self) {
+        self.show_signal_path_popover = false;
+        self.show_command_palette = false;
+        self.show_shortcuts_modal = false;
+        self.global_search_selected = None;
+        if self.center_mode != CenterMode::Search {
+            self.global_search_open = true;
+        }
+    }
+
+    fn clear_global_search(&mut self) {
+        self.search_query.clear();
+        self.global_search_open = false;
+        self.global_search_selected = None;
+        self.global_search_results.clear();
+        self.global_search_pending_sources = 0;
+        self.global_search_debounce_due = None;
+        self.global_search_ticket = self.global_search_ticket.wrapping_add(1);
+        self.global_search_cancel.store(
+            self.global_search_ticket,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn trigger_global_search(&mut self, open_dropdown: bool, immediate_streaming: bool) {
+        let q_trim = self.search_query.trim().to_string();
+        self.global_search_ticket = self.global_search_ticket.wrapping_add(1);
+        self.global_search_cancel.store(
+            self.global_search_ticket,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.global_search_selected = None;
+        if q_trim.is_empty() {
+            self.global_search_open = false;
+            self.global_search_results.clear();
+            self.global_search_pending_sources = 0;
+            self.global_search_debounce_due = None;
+        } else {
+            self.global_search_results =
+                crate::streaming::global_search::search_local_tracks(&self.tracks, &q_trim, 48);
+            if open_dropdown && self.center_mode != CenterMode::Search {
+                self.open_global_search_dropdown();
+            }
+            let has_streaming = q_trim.chars().count() >= 2;
+            self.global_search_pending_sources = if has_streaming { 1 } else { 0 };
+            let delay = if immediate_streaming {
+                Duration::from_millis(0)
+            } else {
+                Duration::from_millis(220)
+            };
+            self.global_search_debounce_due = Some((q_trim, std::time::Instant::now() + delay));
+        }
+    }
+
+    fn register_global_search_tracks(&mut self) {
+        for res in &self.global_search_results {
+            if let Some(ref thumb) = res.thumb_url {
+                self.ytm_thumb_urls
+                    .insert(res.track.path.clone(), thumb.clone());
+            }
+            if res.source != crate::streaming::global_search::GlobalTrackSource::Local {
+                self.session_stream_tracks
+                    .insert(res.track.path.clone(), res.track.clone());
+            }
+        }
+    }
+
     fn switch_center_mode(&mut self, next: CenterMode) {
+        self.global_search_open = false;
         if self.center_mode != next {
             self.push_nav_history();
             self.stream_drill_artist = None;
@@ -1664,6 +1887,11 @@ impl VoidHiFiApp {
                 .unwrap_or(false)
             {
                 self.active_lyrics = LyricsDocument::load_for_track(&track_path, Some(&lrc_file));
+                self.lyrics_tr_in_flight = false;
+                self.lyrics_tr_loaded_lang = None;
+                if self.config.ui_prefs.lyrics_show_romanization {
+                    crate::lyrics::apply_local_romanization(&mut self.active_lyrics);
+                }
                 self.lyrics_state = if self.active_lyrics.is_empty() {
                     LyricsLoadState::MissingError {
                         spicy_network_err: false,
@@ -1858,8 +2086,6 @@ impl VoidHiFiApp {
     }
 
     fn compute_filtered_sorted_tracks(&self) -> Vec<Track> {
-        let q = self.search_query.trim().to_lowercase();
-
         let mut list: Vec<Track> = match &self.nav_tab {
             NavTab::AllTracks | NavTab::Albums => self.tracks.clone(),
             NavTab::Favorites => {
@@ -1928,7 +2154,7 @@ impl VoidHiFiApp {
                         })
                         .collect();
                     recent.sort_by(|a, b| b.0.cmp(&a.0));
-                    recent.into_iter().take(100).map(|(_, t)| t).collect()
+                    recent.into_iter().map(|(_, t)| t).collect()
                 }
                 SmartPlaylistKind::TopPlayed => {
                     let mut top: Vec<(u64, f64, Track)> = self
@@ -1947,7 +2173,7 @@ impl VoidHiFiApp {
                         b.0.cmp(&a.0)
                             .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
                     });
-                    top.into_iter().take(100).map(|(_, _, t)| t).collect()
+                    top.into_iter().map(|(_, _, t)| t).collect()
                 }
                 SmartPlaylistKind::LosslessHiRes => self
                     .tracks
@@ -1967,10 +2193,6 @@ impl VoidHiFiApp {
                 }
             }
         };
-
-        if !q.is_empty() {
-            list.retain(|t| t.matches_search(&q));
-        }
 
         let is_playlist_custom = (matches!(self.nav_tab, NavTab::Playlist(_))
             && self.playlist_custom_order)
@@ -2072,7 +2294,6 @@ impl VoidHiFiApp {
         self.selected_artist_filter.hash(&mut h);
         self.selected_artist_album.hash(&mut h);
         self.selected_genre_filter.hash(&mut h);
-        self.search_query.hash(&mut h);
         (self.config.sort_field as u8).hash(&mut h);
         self.config.sort_ascending.hash(&mut h);
 
@@ -2150,6 +2371,7 @@ impl VoidHiFiApp {
         is_ytm_virtual_path(path).is_some()
             || spotify::is_spotify_virtual_path(path).is_some()
             || providers::parse_provider_virtual_path(path).is_some()
+            || path.to_string_lossy().starts_with("subsonic://")
     }
 
     fn remote_thumb_url(&self, path: &PathBuf) -> Option<String> {
@@ -2176,7 +2398,8 @@ impl VoidHiFiApp {
     }
 
     fn toggle_favorite_path(&mut self, path: &PathBuf) {
-        if !self.config.is_favorite(path) && Self::is_virtual_stream_path(path) {
+        let becoming_fav = !self.config.is_favorite(path);
+        if becoming_fav && Self::is_virtual_stream_path(path) {
             if let Some(trk) = self.find_track_by_path(path) {
                 let cov = self.remote_thumb_url(path);
                 self.config.remember_stream_track(trk, cov);
@@ -2184,6 +2407,11 @@ impl VoidHiFiApp {
         }
         self.config.toggle_favorite(path);
         self.cached_visible_key = 0;
+        self.audio.ui_sfx.trigger(if becoming_fav {
+            UiSoundKind::FavoriteOn
+        } else {
+            UiSoundKind::FavoriteOff
+        });
     }
 
     fn save_stream_tracks_to_playlist(
@@ -2296,6 +2524,9 @@ impl VoidHiFiApp {
                 return Some(t);
             }
         }
+        if let Some(t) = self.session_stream_tracks.get(path) {
+            return Some(t.clone());
+        }
         if let Some(saved) = self.config.saved_stream_tracks.get(path) {
             return Some(saved.track.clone());
         }
@@ -2344,7 +2575,7 @@ impl VoidHiFiApp {
                         Some(format!("https://music.youtube.com/watch?v={vid}"))
                     }
                 } else if let Some(sid) = spotify::is_spotify_virtual_path(&t.path) {
-                    if sid.starts_with("it_") {
+                    if sid.starts_with("it_") || sid.starts_with("guest_") {
                         None
                     } else {
                         Some(format!("https://open.spotify.com/track/{sid}"))
@@ -2533,6 +2764,8 @@ impl VoidHiFiApp {
     }
 
     fn start_playing_path(&mut self, path: &PathBuf, ctx_opt: Option<&Context>, skip_dir: f32) {
+        self.pending_skip_commit = None;
+        self.pending_gapless_preload_at = None;
         let Some(track) = self.find_track_by_path(path) else {
             return;
         };
@@ -2547,21 +2780,39 @@ impl VoidHiFiApp {
         self.skip_spring.pos = dir * 82.0;
         self.skip_spring.vel = -dir * 175.0;
         self.skip_spring.target = 0.0;
+        self.audio.ui_sfx.trigger(UiSoundKind::TrackPlay);
 
         let ytm_vid = is_ytm_virtual_path(&track.path).map(str::to_string);
         let sp_id = spotify::is_spotify_virtual_path(&track.path).map(str::to_string);
         let prov_id = providers::parse_provider_virtual_path(&track.path)
             .map(|(p, id)| (p, id.to_string()));
+        let subsonic_id = track
+            .path
+            .to_string_lossy()
+            .strip_prefix("subsonic://")
+            .map(str::to_string);
+        if sp_id.is_some() {
+            let drm_msg = self.config.language.tr().stream_spotify_drm_note.to_string();
+            self.spotify_status = Some((drm_msg.clone(), true));
+            self.action_toast = Some((drm_msg, 4.0));
+            self.audio.ui_sfx.trigger(UiSoundKind::SoftError);
+            return;
+        }
         self.ym_state.resolving_stream = false;
         self.tidal_state.resolving_stream = false;
         self.qobuz_state.resolving_stream = false;
-        if ytm_vid.is_some() || sp_id.is_some() || prov_id.is_some() {
+        if ytm_vid.is_some() || prov_id.is_some() {
             self.audio.stop();
             self.ytm_resolving_stream = ytm_vid.is_some();
-            self.spotify_resolving_stream = sp_id.is_some();
+            self.spotify_resolving_stream = false;
             if let Some((prov, _)) = prov_id {
                 self.provider_state_mut(prov).resolving_stream = true;
             }
+        } else if let Some(ref sid) = subsonic_id {
+            self.ytm_resolving_stream = false;
+            self.spotify_resolving_stream = false;
+            let url = crate::streaming::subsonic::stream_url(&self.config.subsonic, sid);
+            self.audio.play(PathBuf::from(url), false);
         } else {
             self.ytm_resolving_stream = false;
             self.spotify_resolving_stream = false;
@@ -2578,19 +2829,25 @@ impl VoidHiFiApp {
         self.stats_session_counted = false;
 
         // Reset lyrics & artwork state immediately WITHOUT blocking UI on disk/JPEG/FLAC decode!
-        self.active_lyrics = LyricsDocument::default();
+        // Reclaim finished track CPU/GPU buffers so long listening sessions stay flat in RAM.
+        self.tracks_played_since_gc = self.tracks_played_since_gc.wrapping_add(1);
+        self.reclaim_finished_track_memory(self.tracks_played_since_gc % 3 == 0);
         self.lyrics_state = LyricsLoadState::ScanningSpicy;
-        self.lyrics_line_centers.clear();
+        self.lyrics_tr_in_flight = false;
+        self.lyrics_tr_loaded_lang = None;
         self.lyrics_scroll_y = 0.0;
         self.lyrics_scroll_vel = 0.0;
         self.lyrics_manual_cooldown = 0.0;
         self.artwork_resolved_for = Some(track.path.clone());
-        self.artwork_texture = None;
         self.current_track_has_cover = false;
 
-        // Spawn instant cover loader (~4ms) + Priority Lyrics Pipeline (SpicyLyrics -> .LRC -> FLAC -> Error Screen)!
+        // Spawn instant cover loader (~4ms) + Priority Lyrics Pipeline (with atomic cancellation on rapid skip)!
         self.track_load_ticket = self.track_load_ticket.wrapping_add(1);
         let ticket = self.track_load_ticket;
+        self.track_load_ticket_atomic
+            .store(ticket, std::sync::atomic::Ordering::Relaxed);
+        let ticket_atomic_cov = std::sync::Arc::clone(&self.track_load_ticket_atomic);
+        let ticket_atomic_lyr = std::sync::Arc::clone(&self.track_load_ticket_atomic);
         let tx_cov = self.track_assets_tx.clone();
         let tx_lyr = self.track_assets_tx.clone();
         let custom_lrc = self
@@ -2613,16 +2870,27 @@ impl VoidHiFiApp {
             let ctx_wake_s = ctx_opt.cloned();
             let yt_title = track.title.clone();
             let yt_artist = track.artist.clone();
+            let ticket_atomic_s = std::sync::Arc::clone(&self.track_load_ticket_atomic);
             std::thread::Builder::new()
                 .name("void-ytm-resolve".to_string())
                 .spawn(move || {
+                    if ticket_atomic_s.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                        return;
+                    }
                     let result = ytmusic::resolve_ytm_or_search_audio_url(
                         &vid,
                         &yt_title,
                         &yt_artist,
                         &auth,
                     );
-                    let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved { ticket, result });
+                    if ticket_atomic_s.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                        return;
+                    }
+                    let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved {
+                        ticket,
+                        platform: StreamPlatformKind::YouTubeMusic,
+                        result,
+                    });
                     if let Some(c) = ctx_wake_s {
                         c.request_repaint();
                     }
@@ -2640,7 +2908,11 @@ impl VoidHiFiApp {
                 .spawn(move || {
                     let result =
                         spotify::resolve_spotify_audio_url(&sid, &sp_title, &sp_artist, &auth);
-                    let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved { ticket, result });
+                    let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved {
+                        ticket,
+                        platform: StreamPlatformKind::Spotify,
+                        result,
+                    });
                     if let Some(c) = ctx_wake_s {
                         c.request_repaint();
                     }
@@ -2656,14 +2928,25 @@ impl VoidHiFiApp {
             let ctx_wake_s = ctx_opt.cloned();
             let p_title = track.title.clone();
             let p_artist = track.artist.clone();
+            let ticket_atomic_s = std::sync::Arc::clone(&self.track_load_ticket_atomic);
             std::thread::Builder::new()
                 .name("void-provider-resolve".to_string())
                 .spawn(move || {
+                    if ticket_atomic_s.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                        return;
+                    }
                     let result = providers::resolve_provider_audio_url(
                         prov, &pid, &p_title, &p_artist, &ym_cfg, &tidal_cfg, &qobuz_cfg,
                         &ytm_auth,
                     );
-                    let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved { ticket, result });
+                    if ticket_atomic_s.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                        return;
+                    }
+                    let _ = tx_stream.send(TrackAsyncEvent::StreamUrlResolved {
+                        ticket,
+                        platform: StreamPlatformKind::from_provider(prov),
+                        result,
+                    });
                     if let Some(c) = ctx_wake_s {
                         c.request_repaint();
                     }
@@ -2671,18 +2954,26 @@ impl VoidHiFiApp {
                 .ok();
             self.prefetch_next_stream_track(path);
         } else {
-            self.preload_next_gapless_track();
+            // Defer gapless next-track preloading by 1.2s so rapid track skipping never spawns wasted decoders!
+            self.pending_gapless_preload_at =
+                Some(std::time::Instant::now() + Duration::from_millis(1200));
         }
 
         std::thread::Builder::new()
             .name("void-track-cover".to_string())
             .spawn(move || {
+                if ticket_atomic_cov.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                    return;
+                }
                 let cover_rgba = if let Some(ref url) = remote_thumb {
                     fetch_remote_cover_rgba(url)
                         .or_else(|| load_track_artwork_rgba(&track_for_cov))
                 } else {
                     load_track_artwork_rgba(&track_for_cov)
                 };
+                if ticket_atomic_cov.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                    return;
+                }
                 let palette = match &cover_rgba {
                     Some((w, h, rgba)) => CoverPalette::from_rgba(*w, *h, rgba),
                     None => {
@@ -2693,6 +2984,9 @@ impl VoidHiFiApp {
                         }
                     }
                 };
+                if ticket_atomic_cov.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                    return;
+                }
                 let _ = tx_cov.send(TrackAsyncEvent::CoverAndPalette {
                     ticket,
                     cover_rgba,
@@ -2707,6 +3001,9 @@ impl VoidHiFiApp {
         std::thread::Builder::new()
             .name("void-track-lyrics".to_string())
             .spawn(move || {
+                if ticket_atomic_lyr.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                    return;
+                }
                 let result = resolve_track_lyrics_pipeline(
                     &track_for_lyr.path,
                     &track_for_lyr.title,
@@ -2718,6 +3015,9 @@ impl VoidHiFiApp {
                     &data_dir,
                     false,
                 );
+                if ticket_atomic_lyr.load(std::sync::atomic::Ordering::Relaxed) != ticket {
+                    return;
+                }
                 let _ = tx_lyr.send(TrackAsyncEvent::LyricsResolved {
                     ticket,
                     track_path: track_for_lyr.path,
@@ -2759,7 +3059,11 @@ impl VoidHiFiApp {
             return;
         }
 
-        if !forward && !auto_advance && self.audio.telemetry.position_secs() > 3.5 {
+        if !forward
+            && !auto_advance
+            && self.pending_skip_commit.is_none()
+            && self.audio.telemetry.position_secs() > 3.5
+        {
             self.seek_audio(0.0);
             self.skip_spring.pos = -48.0;
             self.skip_spring.target = 0.0;
@@ -2807,10 +3111,48 @@ impl VoidHiFiApp {
                 if forward {
                     self.manual_queue_len = self.manual_queue_len.saturating_sub(1);
                 }
+                if !auto_advance {
+                    let now_inst = std::time::Instant::now();
+                    let rapid_burst = self.pending_skip_commit.is_some()
+                        || self
+                            .last_manual_skip_at
+                            .is_some_and(|prev| now_inst.duration_since(prev) < Duration::from_millis(320));
+                    self.last_manual_skip_at = Some(now_inst);
+                    if rapid_burst && spotify::is_spotify_virtual_path(&target_path).is_none() {
+                        if let Some(track) = self.find_track_by_path(&target_path) {
+                            if let Some(ref prev) = self.current_track {
+                                self.outgoing_ghost = Some(OutgoingTrackGhost {
+                                    title: prev.title.clone(),
+                                    direction: skip_dir.signum(),
+                                });
+                            }
+                            let dir = if skip_dir == 0.0 { 1.0 } else { skip_dir.signum() };
+                            self.skip_spring.pos = dir * 68.0;
+                            self.skip_spring.vel = -dir * 160.0;
+                            self.skip_spring.target = 0.0;
+                            self.current_track = Some(track);
+                            self.track_load_ticket = self.track_load_ticket.wrapping_add(1);
+                            self.track_load_ticket_atomic.store(
+                                self.track_load_ticket,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            self.pending_gapless_preload_at = None;
+                            self.pending_skip_commit = Some((
+                                target_path,
+                                skip_dir,
+                                now_inst + Duration::from_millis(165),
+                            ));
+                            self.audio.ui_sfx.trigger(UiSoundKind::TrackPlay);
+                            ctx.request_repaint_after(Duration::from_millis(170));
+                            return;
+                        }
+                    }
+                }
                 self.start_playing_path(&target_path, Some(ctx), skip_dir);
             }
         } else {
             self.audio.stop();
+            self.reclaim_finished_track_memory(true);
             self.diffuse
                 .reset_to_default(self.config.ui_prefs.default_palette);
         }
@@ -2818,8 +3160,85 @@ impl VoidHiFiApp {
 
     fn seek_audio(&mut self, secs: f64) {
         let clamped = secs.max(0.0);
+        self.pending_skip_commit = None;
         self.audio.seek(clamped);
         self.lyrics_manual_cooldown = 0.0;
+        self.spicy_karaoke.on_seek();
+        self.audio.ui_sfx.trigger(UiSoundKind::SeekSnap);
+    }
+
+    fn lyrics_target_lang_code(&self) -> &'static str {
+        match self.config.language {
+            Language::Ru => "ru",
+            Language::En => "en",
+        }
+    }
+
+    fn ensure_lyrics_translation_or_romaji(&mut self, ctx: &Context) {
+        if self.active_lyrics.is_empty() || self.screenshot_rig.is_some() {
+            return;
+        }
+        let want_rom = self.config.ui_prefs.lyrics_show_romanization;
+        let want_tr = self.config.ui_prefs.lyrics_show_translation;
+        if want_rom {
+            crate::lyrics::apply_local_romanization(&mut self.active_lyrics);
+        }
+        let target_lang = self.lyrics_target_lang_code();
+        let has_han = self
+            .active_lyrics
+            .lines
+            .iter()
+            .any(|l| {
+                crate::lyrics::has_han_chars(&l.text)
+                    && l.romanized
+                        .as_deref()
+                        .is_none_or(crate::lyrics::has_han_chars)
+            });
+        let need_net = want_tr || (want_rom && has_han);
+        if !need_net || self.lyrics_tr_in_flight {
+            return;
+        }
+        if self.lyrics_tr_loaded_lang.as_deref() == Some(target_lang) {
+            return;
+        }
+
+        self.lyrics_tr_in_flight = true;
+        let ticket = self.track_load_ticket;
+        let lines: Vec<String> = self
+            .active_lyrics
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect();
+        let tx = self.track_assets_tx.clone();
+        let lang_owned = target_lang.to_string();
+        let cache_dir = AppConfig::app_data_dir();
+        let ctx_wake = ctx.clone();
+
+        std::thread::Builder::new()
+            .name("void-lyrics-tr".to_string())
+            .spawn(move || {
+                let res = crate::lyrics::fetch_lyrics_translations_and_romaji(
+                    &lines,
+                    &lang_owned,
+                    want_tr,
+                    want_rom,
+                    &cache_dir,
+                );
+                let (succeeded, translations, romanizations) = match res {
+                    Ok((tr_list, rm_list)) => (true, tr_list, rm_list),
+                    Err(_) => (false, vec![None; lines.len()], vec![None; lines.len()]),
+                };
+                let _ = tx.send(TrackAsyncEvent::LyricsTranslated {
+                    ticket,
+                    target_lang: lang_owned,
+                    succeeded,
+                    translations,
+                    romanizations,
+                });
+                ctx_wake.request_repaint();
+            })
+            .ok();
     }
 
     fn effective_duration(&self) -> f64 {
@@ -2930,16 +3349,58 @@ impl VoidHiFiApp {
             return;
         }
 
-        if !self.mini_player_mode && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
-            if self.center_mode != CenterMode::Library {
-                self.switch_center_mode(CenterMode::Library);
+        if !self.mini_player_mode && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+            if self.show_command_palette {
+                self.show_command_palette = false;
+            } else {
+                self.open_command_palette(ctx);
             }
-            self.search_expanded = true;
-            self.focus_search_next_frame = true;
             emit_ui_sfx(ctx, UiSoundKind::SoftTap);
             return;
         }
-        if ctx.wants_keyboard_input() {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_command_palette
+                || self.show_shortcuts_modal
+                || self.show_signal_path_popover
+                || self.global_search_open
+            {
+                self.close_all_overlays();
+                emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                return;
+            }
+        }
+        if !self.mini_player_mode
+            && !matches!(self.center_mode, CenterMode::Settings | CenterMode::Karaoke)
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F))
+        {
+            if self.center_mode == CenterMode::Search {
+                self.focus_search_page_next_frame = true;
+            } else {
+                self.focus_search_next_frame = true;
+                if !self.search_query.trim().is_empty() {
+                    self.open_global_search_dropdown();
+                }
+            }
+            emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+            return;
+        }
+        if ctx.wants_keyboard_input() || self.global_search_open || self.show_command_palette {
+            return;
+        }
+        let open_shortcuts = ctx.input(|i| {
+            i.key_pressed(Key::Questionmark)
+                || (i.modifiers.shift && i.key_pressed(Key::Slash))
+        });
+        if !self.mini_player_mode && open_shortcuts {
+            if self.show_shortcuts_modal {
+                self.show_shortcuts_modal = false;
+            } else {
+                self.open_shortcuts_modal(ctx);
+            }
+            emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+            return;
+        }
+        if self.show_shortcuts_modal {
             return;
         }
         let (alt_back, alt_fwd, cmd_back, cmd_fwd) = ctx.input(|i| {
@@ -3118,11 +3579,17 @@ impl VoidHiFiApp {
                         continue;
                     }
                     match result {
-                        ResolvedLyricsResult::Found(lyrics) => {
+                        ResolvedLyricsResult::Found(mut lyrics) => {
+                            if self.config.ui_prefs.lyrics_show_romanization {
+                                crate::lyrics::apply_local_romanization(&mut lyrics);
+                            }
                             self.active_lyrics = lyrics;
                             self.lyrics_state = LyricsLoadState::Ready;
+                            self.lyrics_tr_in_flight = false;
+                            self.lyrics_tr_loaded_lang = None;
                             self.lyrics_line_centers.clear();
                             self.lyrics_scroll_y = 0.0;
+                            self.ensure_lyrics_translation_or_romaji(ctx);
 
                             if self.config.ui_prefs.auto_switch_to_lyrics
                                 && !self.active_lyrics.is_empty()
@@ -3152,6 +3619,34 @@ impl VoidHiFiApp {
                             self.lyrics_state = LyricsLoadState::MissingError { spicy_network_err };
                             self.lyrics_line_centers.clear();
                             self.lyrics_scroll_y = 0.0;
+                        }
+                    }
+                    updated = true;
+                }
+                TrackAsyncEvent::LyricsTranslated {
+                    ticket,
+                    target_lang,
+                    succeeded,
+                    translations,
+                    romanizations,
+                } => {
+                    if ticket != self.track_load_ticket {
+                        continue;
+                    }
+                    self.lyrics_tr_in_flight = false;
+                    if succeeded {
+                        self.lyrics_tr_loaded_lang = Some(target_lang);
+                        for (i, line) in self.active_lyrics.lines.iter_mut().enumerate() {
+                            line.translated = translations.get(i).cloned().flatten();
+                            if line
+                                .romanized
+                                .as_deref()
+                                .is_none_or(crate::lyrics::has_han_chars)
+                            {
+                                if let Some(Some(rm)) = romanizations.get(i) {
+                                    line.romanized = Some(rm.clone());
+                                }
+                            }
                         }
                     }
                     updated = true;
@@ -3220,15 +3715,12 @@ impl VoidHiFiApp {
                             let raw_len = list.len();
                             self.ytm_search_continuation = next_continuation.clone();
                             if !append {
-                                let cur_keep = self.current_track.as_ref().and_then(|ct| {
-                                    self.ytm_thumb_urls
-                                        .get(&ct.path)
-                                        .map(|u| (ct.path.clone(), u.clone()))
+                                let cur_path = self.current_track.as_ref().map(|ct| ct.path.clone());
+                                self.ytm_thumb_urls.retain(|p, _| {
+                                    is_ytm_virtual_path(p).is_none()
+                                        || cur_path.as_ref() == Some(p)
+                                        || self.config.saved_stream_tracks.contains_key(p)
                                 });
-                                self.ytm_thumb_urls.clear();
-                                if let Some((p, u)) = cur_keep {
-                                    self.ytm_thumb_urls.insert(p, u);
-                                }
                                 for item in &list {
                                     if let Some(ref url) = item.thumbnail_url {
                                         self.ytm_thumb_urls.insert(item.virtual_path(), url.clone());
@@ -3294,7 +3786,11 @@ impl VoidHiFiApp {
                     }
                     updated = true;
                 }
-                TrackAsyncEvent::StreamUrlResolved { ticket, result } => {
+                TrackAsyncEvent::StreamUrlResolved {
+                    ticket,
+                    platform,
+                    result,
+                } => {
                     if ticket != self.track_load_ticket {
                         continue;
                     }
@@ -3306,17 +3802,34 @@ impl VoidHiFiApp {
                     match result {
                         Ok(url) => {
                             self.audio.play(PathBuf::from(url), true);
-                            self.ytm_status = None;
-                            self.spotify_status = None;
-                            self.ym_state.status = None;
-                            self.tidal_state.status = None;
-                            self.qobuz_state.status = None;
+                            match platform {
+                                StreamPlatformKind::YouTubeMusic => self.ytm_status = None,
+                                StreamPlatformKind::Spotify => self.spotify_status = None,
+                                StreamPlatformKind::YandexMusic => self.ym_state.status = None,
+                                StreamPlatformKind::Tidal => self.tidal_state.status = None,
+                                StreamPlatformKind::Qobuz => self.qobuz_state.status = None,
+                            }
                         }
                         Err(err) => {
                             error_log::record("streaming.playback", &err);
-                            self.ytm_status = Some((err.clone(), true));
-                            self.spotify_status = Some((err.clone(), true));
-                            self.action_toast = Some((err, 3.0));
+                            match platform {
+                                StreamPlatformKind::YouTubeMusic => {
+                                    self.ytm_status = Some((err.clone(), true));
+                                }
+                                StreamPlatformKind::Spotify => {
+                                    self.spotify_status = Some((err.clone(), true));
+                                }
+                                StreamPlatformKind::YandexMusic => {
+                                    self.ym_state.status = Some((err.clone(), true));
+                                }
+                                StreamPlatformKind::Tidal => {
+                                    self.tidal_state.status = Some((err.clone(), true));
+                                }
+                                StreamPlatformKind::Qobuz => {
+                                    self.qobuz_state.status = Some((err.clone(), true));
+                                }
+                            }
+                            self.action_toast = Some((err, 3.5));
                         }
                     }
                     updated = true;
@@ -3390,15 +3903,12 @@ impl VoidHiFiApp {
                             let raw_len = list.len();
                             self.ytm_search_continuation = next_page;
                             if !append {
-                                let cur_keep = self.current_track.as_ref().and_then(|ct| {
-                                    self.ytm_thumb_urls
-                                        .get(&ct.path)
-                                        .map(|u| (ct.path.clone(), u.clone()))
+                                let cur_path = self.current_track.as_ref().map(|ct| ct.path.clone());
+                                self.ytm_thumb_urls.retain(|p, _| {
+                                    is_ytm_virtual_path(p).is_none()
+                                        || cur_path.as_ref() == Some(p)
+                                        || self.config.saved_stream_tracks.contains_key(p)
                                 });
-                                self.ytm_thumb_urls.clear();
-                                if let Some((p, u)) = cur_keep {
-                                    self.ytm_thumb_urls.insert(p, u);
-                                }
                                 for item in &list {
                                     if let Some(ref url) = item.thumbnail_url {
                                         self.ytm_thumb_urls.insert(item.virtual_path(), url.clone());
@@ -3453,13 +3963,19 @@ impl VoidHiFiApp {
                     match result {
                         Ok(tokens) => {
                             self.config.spotify.access_token = Some(tokens.access_token);
-                            if let Some(rt) = tokens.refresh_token {
+                            if let Some(sp_dc) = tokens.sp_dc {
+                                self.config.spotify.sp_dc = Some(sp_dc);
+                                self.config.spotify.refresh_token = None;
+                                self.spotify_sp_dc_input.clear();
+                            } else if let Some(rt) = tokens.refresh_token {
                                 self.config.spotify.refresh_token = Some(rt);
+                                self.config.spotify.sp_dc = None;
                             }
                             self.config.spotify.expires_at_unix = tokens.expires_at_unix;
                             if let Some(name) = tokens.display_name {
                                 self.config.spotify.connected_user = Some(name);
                             }
+                            self.spotify_setup_open = false;
                             self.config.save();
                             let who = self
                                 .config
@@ -3834,10 +4350,14 @@ impl VoidHiFiApp {
             });
             if let Some((next_q_idx, next_path)) = next_opt {
                 if let Some(next_track) = self.find_track_by_path(&next_path) {
+                    self.tracks_played_since_gc = self.tracks_played_since_gc.wrapping_add(1);
+                    self.reclaim_finished_track_memory(self.tracks_played_since_gc % 3 == 0);
                     self.current_queue_idx = Some(next_q_idx);
                     self.current_track = Some(next_track.clone());
                     self.track_load_ticket = self.track_load_ticket.wrapping_add(1);
                     self.artwork_resolved_for = Some(next_path.clone());
+                    self.lyrics_tr_in_flight = false;
+                    self.lyrics_tr_loaded_lang = None;
                     let ticket = self.track_load_ticket;
                     let tx_cov = self.track_assets_tx.clone();
                     let tx_lyr = self.track_assets_tx.clone();
@@ -3947,24 +4467,74 @@ impl VoidHiFiApp {
         updated
     }
 
-    #[cfg(target_os = "windows")]
-    fn trim_windows_working_set() {
-        extern "system" {
-            fn GetCurrentProcess() -> *mut core::ffi::c_void;
-            fn SetProcessWorkingSetSize(
-                hProcess: *mut core::ffi::c_void,
-                dwMinimumWorkingSetSize: usize,
-                dwMaximumWorkingSetSize: usize,
-            ) -> i32;
-        }
-        unsafe {
-            let h = GetCurrentProcess();
-            let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
-        }
+    pub fn take_pending_gpu_reclaim(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_gpu_reclaim, false)
     }
 
-    #[cfg(not(target_os = "windows"))]
-    fn trim_windows_working_set() {}
+    fn reclaim_finished_track_memory(&mut self, hard_trim: bool) {
+        self.artwork_texture = None;
+        self.diffuse.clear_cover_art();
+        self.active_lyrics = LyricsDocument::default();
+        self.spicy_karaoke
+            .reset_for_track(self.track_load_ticket, 0);
+        self.lyrics_line_centers.clear();
+        self.lyrics_line_centers.shrink_to_fit();
+        self.drag_glide_offsets.clear();
+        self.drag_glide_offsets.shrink_to_fit();
+        self.hero_grad_cache = None;
+
+        // Drop cached stream feeds for inactive streaming tabs so they don't linger in RAM.
+        let keep_prefix: Option<&'static str> = match self.center_mode {
+            CenterMode::YouTubeMusic => Some("ytm"),
+            CenterMode::Spotify => Some("sp"),
+            CenterMode::YandexMusic => Some("ym"),
+            CenterMode::Tidal => Some("td"),
+            CenterMode::Qobuz => Some("qb"),
+            _ => None,
+        };
+        if let Some(kp) = keep_prefix {
+            self.cached_stream_feeds.retain(|k, _| *k == kp);
+        } else {
+            self.cached_stream_feeds.clear();
+        }
+        self.cached_stream_feeds.shrink_to_fit();
+
+        // Bound remote thumbnail URL map across long multi-hour sessions.
+        if self.ytm_thumb_urls.len() > 256 {
+            let mut keep: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::with_capacity(128);
+            if let Some(ref cur) = self.current_track {
+                keep.insert(cur.path.clone());
+            }
+            for saved_path in self.config.saved_stream_tracks.keys() {
+                keep.insert(saved_path.clone());
+            }
+            for item in &self.ytm_tracks {
+                keep.insert(item.virtual_path());
+            }
+            for item in &self.spotify_tracks {
+                keep.insert(item.virtual_path());
+            }
+            for item in &self.ym_state.tracks {
+                keep.insert(item.virtual_path());
+            }
+            for item in &self.tidal_state.tracks {
+                keep.insert(item.virtual_path());
+            }
+            for item in &self.qobuz_state.tracks {
+                keep.insert(item.virtual_path());
+            }
+            self.ytm_thumb_urls.retain(|p, _| keep.contains(p));
+            self.ytm_thumb_urls.shrink_to_fit();
+        }
+
+        self.pending_gpu_reclaim = true;
+        crate::reclaim_allocator_memory(hard_trim);
+    }
+
+    fn trim_windows_working_set() {
+        crate::reclaim_allocator_memory(true);
+    }
 
     fn begin_hide_to_tray(&mut self, ctx: &Context) {
         self.save_session_state();
@@ -4016,6 +4586,7 @@ impl VoidHiFiApp {
                 }
                 TaskbarAction::Stop => {
                     self.audio.stop();
+                    self.reclaim_finished_track_memory(true);
                 }
                 TaskbarAction::ShowWindow => {
                     self.taskbar.show_from_tray();
@@ -4027,8 +4598,12 @@ impl VoidHiFiApp {
                 TaskbarAction::QuitApp => {
                     self.force_quit_requested = true;
                     crate::taskbar_widget::shutdown_taskbar_widget();
-                    self.save_session_state();
-                    self.config.save();
+                    self.save_session_state_sync();
+                    self.config.save_sync();
+                    if self.stats_dirty {
+                        self.stats.save();
+                        self.stats_dirty = false;
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 TaskbarAction::VolumeUp => {
@@ -4083,9 +4658,93 @@ impl VoidHiFiApp {
     fn poll_background_events(&mut self, ctx: &Context, dt: f32, is_expanded_win: bool) -> bool {
         let mut animating = self.drain_async_track_and_scan_channels(ctx);
 
+        // 1. Rapid-skip coalesced track commit (avoids 50% CPU thread storms while skimming tracks!)
+        if let Some((path, dir, due_at)) = self.pending_skip_commit.clone() {
+            let now_inst = std::time::Instant::now();
+            if now_inst >= due_at {
+                self.pending_skip_commit = None;
+                self.start_playing_path(&path, Some(ctx), dir);
+                animating = true;
+            } else {
+                let rem = due_at.saturating_duration_since(now_inst);
+                ctx.request_repaint_after(rem.min(Duration::from_millis(60)));
+            }
+        }
+
+        // 2. Deferred gapless next-track preloader (runs 1.2s after settling on a track)
+        if let Some(due_at) = self.pending_gapless_preload_at {
+            if std::time::Instant::now() >= due_at {
+                self.pending_gapless_preload_at = None;
+                self.preload_next_gapless_track();
+            }
+        }
+
+        // 3. Global Multi-Source Search debounce + streaming result drain
+        if let Some((q, due_at)) = self.global_search_debounce_due.clone() {
+            let now_inst = std::time::Instant::now();
+            if now_inst >= due_at {
+                self.global_search_debounce_due = None;
+                if q.chars().count() >= 2 {
+                    let ticket = self.global_search_ticket;
+                    let local_snap = crate::streaming::global_search::search_local_tracks(
+                        &self.tracks,
+                        &q,
+                        48,
+                    );
+                    let cfg_snap =
+                        crate::streaming::global_search::GlobalSearchConfigSnapshot::from_app_config(
+                            &self.config,
+                        );
+                    let ctx_wake = ctx.clone();
+                    let on_update: std::sync::Arc<dyn Fn() + Send + Sync> =
+                        std::sync::Arc::new(move || {
+                            if !crate::taskbar::is_hidden_in_tray_global() {
+                                ctx_wake.request_repaint();
+                            }
+                        });
+                    self.global_search_pending_sources = 1;
+                    crate::streaming::global_search::spawn_global_search(
+                        ticket,
+                        q,
+                        local_snap,
+                        cfg_snap,
+                        std::sync::Arc::clone(&self.global_search_cancel),
+                        self.global_search_tx.clone(),
+                        on_update,
+                    );
+                } else {
+                    self.global_search_pending_sources = 0;
+                }
+            } else {
+                ctx.request_repaint_after(due_at.saturating_duration_since(now_inst));
+            }
+        }
+        while let Ok(upd) = self.global_search_rx.try_recv() {
+            if upd.ticket == self.global_search_ticket {
+                for res in &upd.results {
+                    if let Some(ref thumb) = res.thumb_url {
+                        self.ytm_thumb_urls
+                            .insert(res.track.path.clone(), thumb.clone());
+                    }
+                }
+                self.global_search_results = upd.results;
+                self.global_search_pending_sources = upd.pending_sources;
+                if let Some(sel) = self.global_search_selected {
+                    if self.global_search_results.is_empty() {
+                        self.global_search_selected = None;
+                    } else if sel >= self.global_search_results.len() {
+                        self.global_search_selected = Some(self.global_search_results.len() - 1);
+                    }
+                }
+                animating = true;
+            }
+        }
+
         animating |= self.sidebar_spring.step(dt);
         animating |= self.top_pill_spring.step(dt);
         animating |= self.sidebar_pill_spring.step(dt);
+        animating |= self.sidebar_pill_y_spring.step(dt);
+        animating |= self.sidebar_pill_h_spring.step(dt);
         animating |= self.sort_pill_x_spring.step(dt);
         animating |= self.sort_pill_w_spring.step(dt);
         animating |= self.view_mode_pill_spring.step(dt);
@@ -4407,9 +5066,34 @@ impl VoidHiFiApp {
             self.stats_session_track = Some(track.path.clone());
             self.stats_session_accum_secs = 0.0;
             self.stats_session_counted = false;
+            self.scrobble_submitted_for = None;
+            if self.screenshot_rig.is_none() && self.config.scrobble.any_active() {
+                self.scrobbler.notify_now_playing(crate::scrobble::ScrobbleTrack {
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    duration_secs: track.duration_secs,
+                });
+            }
         }
 
         self.stats_session_accum_secs += delta;
+        if self.screenshot_rig.is_none()
+            && self.config.scrobble.any_active()
+            && self.scrobble_submitted_for.as_ref() != Some(&track.path)
+            && crate::scrobble::should_scrobble(self.stats_session_accum_secs, track.duration_secs)
+        {
+            self.scrobble_submitted_for = Some(track.path.clone());
+            self.scrobbler.submit_scrobble(
+                crate::scrobble::ScrobbleTrack {
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    duration_secs: track.duration_secs,
+                },
+                0,
+            );
+        }
         let threshold = if track.duration_secs > 1.0 {
             (track.duration_secs * 0.35).clamp(5.0, 20.0)
         } else {
@@ -4441,6 +5125,7 @@ impl VoidHiFiApp {
                 self.stats.save();
             }
         }
+        crate::taskbar::release_single_instance_lock();
     }
 
     pub fn update(
@@ -4450,6 +5135,11 @@ impl VoidHiFiApp {
         is_minimized_os: bool,
         is_occluded_os: bool,
     ) -> crate::gpu::scene::GpuSceneFrame {
+        let frame_time = ctx.input(|i| i.time);
+        if frame_time != self.frame_counter_time || self.frame_counter == 0 {
+            self.frame_counter_time = frame_time;
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+        }
         self.gpu_scene.visualizers.clear();
         self.gpu_scene.cover_borders.clear();
         self.gpu_scene.suppress_gpu_overlays = false;
@@ -4492,20 +5182,52 @@ impl VoidHiFiApp {
         }
         let screen_rect = ctx.screen_rect();
         let hidden_tray = self.taskbar.is_hidden_in_tray();
-        if hidden_tray {
-            self.handle_taskbar_buttons(ctx);
-            return self.gpu_scene.clone();
-        }
         let is_occluded =
             self.screenshot_rig.is_none() && (is_occluded_os || self.taskbar.is_window_occluded());
         let is_minimized = is_minimized_os
             || ctx.input(|i| i.viewport().minimized.unwrap_or(false))
             || screen_rect.width() < 20.0
             || screen_rect.height() < 20.0;
-        if is_minimized {
+        if hidden_tray || is_minimized {
             self.handle_taskbar_buttons(ctx);
+            if let Some((path, dir, due_at)) = self.pending_skip_commit.clone() {
+                let now_inst = std::time::Instant::now();
+                if now_inst >= due_at {
+                    self.pending_skip_commit = None;
+                    self.start_playing_path(&path, Some(ctx), dir);
+                } else {
+                    ctx.request_repaint_after(due_at.saturating_duration_since(now_inst));
+                }
+            }
             self.drain_async_track_and_scan_channels(ctx);
             self.sync_taskbar_and_smtc(window, ctx);
+            let bg_dt = ctx.input(|i| i.stable_dt).clamp(0.01, 2.0);
+            if let SleepTimerState::Countdown { mut remaining_secs } = self.sleep_timer {
+                remaining_secs -= bg_dt;
+                if remaining_secs <= 0.0 {
+                    self.sleep_timer = SleepTimerState::Off;
+                    if self.audio.telemetry.is_playing() {
+                        self.audio.pause();
+                    }
+                    self.audio.set_sleep_fade_gain(1.0);
+                } else {
+                    if remaining_secs <= 15.0 {
+                        self.audio
+                            .set_sleep_fade_gain((remaining_secs / 15.0).clamp(0.0, 1.0));
+                    }
+                    self.sleep_timer = SleepTimerState::Countdown { remaining_secs };
+                }
+            }
+            if self.audio.telemetry.take_finished() {
+                if self.sleep_timer == SleepTimerState::EndOfTrack {
+                    self.sleep_timer = SleepTimerState::Off;
+                    self.audio.stop();
+                    self.reclaim_finished_track_memory(true);
+                } else {
+                    self.step_track(true, true, ctx);
+                }
+            }
+            self.sync_discord_presence(false, ctx.input(|i| i.time));
             return self.gpu_scene.clone();
         }
         let occluded_low_power = is_occluded;
@@ -4651,7 +5373,7 @@ impl VoidHiFiApp {
         self.gpu_scene.bg_mode = if use_custom {
             crate::gpu::scene::BackgroundGpuMode::CustomWallpaper
         } else if use_diffuse {
-            if self.diffuse.graphics_mode() == DiffuseGraphicsMode::KaraokeCover {
+            if self.config.ui_prefs.graphics_mode == DiffuseGraphicsMode::KaraokeCover {
                 crate::gpu::scene::BackgroundGpuMode::DiffuseSpicy
             } else {
                 crate::gpu::scene::BackgroundGpuMode::DiffuseFluid
@@ -4803,6 +5525,7 @@ impl VoidHiFiApp {
                 };
 
                 // 1. Top Bar (glides away smoothly after 3s idle in Fullscreen!)
+                self.top_search_rect = Rect::NOTHING;
                 if fs_vis > 0.04 {
                     let anim_top = Rect::from_min_size(
                         Pos2::new(
@@ -4932,7 +5655,7 @@ impl VoidHiFiApp {
 
                     let pad_in = if compact { 8.0 } else { 11.0 };
                     let sb_inner = Rect::from_min_max(
-                        Pos2::new(drawer_card_rect.left() + pad_in, drawer_card_rect.top() + 8.0),
+                        Pos2::new(drawer_card_rect.left() + pad_in, drawer_card_rect.top() + 4.0),
                         Pos2::new(drawer_card_rect.right() - pad_in, drawer_card_rect.bottom() - pad_in),
                     );
                     let sb_drag_zone = ui.interact(
@@ -4946,7 +5669,7 @@ impl VoidHiFiApp {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     drawer_ui.set_clip_rect(clip_area.intersect(drawer_card_rect));
-                    self.draw_redesigned_sidebar(&mut drawer_ui, compact);
+                    self.draw_redesigned_sidebar(&mut drawer_ui, compact, raw_top_h);
 
                     // Horizontal drag on sidebar panel background docks Sidebar Left <-> Right!
                     if sb_drag_zone.dragged_by(PointerButton::Primary) {
@@ -5006,11 +5729,7 @@ impl VoidHiFiApp {
                 }
 
                 // 3. Center Stage
-                let right_edge_pad = if in_karaoke || sidebar_on_right {
-                    h_pad
-                } else {
-                    4.0
-                };
+                let right_edge_pad = h_pad;
                 let stage_base = Rect::from_min_max(
                     Pos2::new(mid_rect.left() + h_pad, mid_rect.top() + 2.0),
                     Pos2::new(mid_rect.right() - right_edge_pad, mid_rect.bottom() - 4.0),
@@ -5079,6 +5798,9 @@ impl VoidHiFiApp {
                     CenterMode::Qobuz => {
                         self.draw_provider_stage(StreamProvider::Qobuz, &mut stage_ui, ctx, compact)
                     }
+                    CenterMode::Search => {
+                        self.draw_search_stage(&mut stage_ui, ctx, compact);
+                    }
                 }
 
                 // 4. Player Deck (compact floating pill or expanded 2-row dock)
@@ -5123,15 +5845,20 @@ impl VoidHiFiApp {
                         ),
                         Vec2::new(self.deck_w_spring.pos.max(200.0), self.deck_h_spring.pos.max(50.0)),
                     );
+                    self.last_deck_card = deck_card;
                     let ds = if use_diffuse || use_custom {
                         self.diffuse.current_palette.surface_tint(15, 0.16)
                     } else {
                         Color32::from_rgb(15, 15, 26)
                     };
-                    let deck_a = panel_alpha;
+                    let deck_a = if op <= 0.005 {
+                        0
+                    } else {
+                        crate::ui::panel_surface_alpha(op.powf(0.82))
+                    };
                     let tinted_deck = Color32::from_rgba_unmultiplied(ds.r(), ds.g(), ds.b(), deck_a);
                     let deck_bg_painter = ui.painter_at(deck_clip.expand(12.0));
-                    let deck_cr = if compact_pill_mode { 16 } else { 18 };
+                    let deck_cr = if compact_pill_mode { RADIUS_LG } else { RADIUS_XL };
                     paint_floating_shadow_alpha(&deck_bg_painter, deck_card, deck_cr, op * 0.85);
                     if deck_a > 0 {
                         deck_bg_painter.rect_filled(deck_card, CornerRadius::same(deck_cr), tinted_deck);
@@ -5275,8 +6002,33 @@ impl VoidHiFiApp {
                 );
             });
 
+        if let Some(rx) = &self.subsonic_ping_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.subsonic_status_msg = Some(match res {
+                    Ok(msg) => (msg, false),
+                    Err(err) => (err, true),
+                });
+                self.subsonic_ping_rx = None;
+            }
+        }
+
         if self.show_folder_onboarding && !self.mini_player_mode {
             self.draw_onboarding_modal(ctx);
+        }
+        if self.show_signal_path_popover && !self.mini_player_mode {
+            self.draw_signal_path_popover(ctx);
+        }
+        if self.global_search_open
+            && !self.mini_player_mode
+            && !matches!(self.center_mode, CenterMode::Karaoke | CenterMode::Search)
+        {
+            self.draw_global_search_dropdown(ctx);
+        }
+        if self.show_command_palette && !self.mini_player_mode {
+            self.draw_command_palette_modal(ctx);
+        }
+        if self.show_shortcuts_modal && !self.mini_player_mode {
+            self.draw_shortcuts_modal(ctx);
         }
         if self.pending_confirm.is_some() {
             self.draw_confirm_modal(ctx);
@@ -5520,8 +6272,10 @@ impl VoidHiFiApp {
                 }
                 PendingConfirmAction::ResetEqualizer => {
                     self.config.eq_preset = EqPreset::Flat;
+                    self.config.active_autoeq_id = None;
                     self.config.eq_bands_db = [0.0; EQ_BANDS];
                     self.config.eq_preamp_db = 0.0;
+                    self.audio.set_eq_ab_bypass(false);
                     self.audio.eq_params.update(
                         self.config.eq_enabled,
                         self.config.eq_preamp_db,
@@ -5539,6 +6293,1805 @@ impl VoidHiFiApp {
                 }
             }
             emit_ui_sfx(ctx, UiSoundKind::ToggleOff);
+        }
+    }
+
+    fn show_action_toast(&mut self, msg: String, _is_err: bool) {
+        self.action_toast = Some((msg, 2.8));
+    }
+
+    fn apply_output_device_selection(&mut self, device: Option<String>) {
+        let dev_key = device
+            .clone()
+            .unwrap_or_else(|| "System Default".to_string());
+        self.config.output_device_name = device.clone();
+        self.audio.set_output_device(device);
+        if let Some(prof) = self.config.device_eq_profiles.get(&dev_key).cloned() {
+            self.config.eq_enabled = prof.enabled;
+            self.config.eq_bands_db = prof.gains;
+            self.config.active_autoeq_id = prof.autoeq_id;
+            self.config.eq_preset = EqPreset::Custom;
+            self.audio.eq_params.update(
+                self.config.eq_enabled,
+                self.config.eq_preamp_db,
+                &self.config.eq_bands_db,
+            );
+            let is_ru = self.config.language == Language::Ru;
+            self.show_action_toast(
+                if is_ru {
+                    format!("Авто-EQ для «{dev_key}»: {}", prof.preset_name)
+                } else {
+                    format!("Auto-switched EQ for \"{dev_key}\": {}", prof.preset_name)
+                },
+                false,
+            );
+        }
+        self.config.save();
+    }
+
+    fn draw_signal_path_popover(&mut self, ctx: &Context) {
+        let is_ru = self.config.language == Language::Ru;
+        let accent = self.current_accent();
+        let sp = self.audio.signal_path_info();
+        let screen = ctx.screen_rect();
+        let pop_w = 340.0_f32.min(screen.width() - 28.0);
+        let pop_h_est = 290.0_f32;
+        let deck_on_top = self.config.layout.deck_on_top;
+        let anchor_x = if self.last_deck_card != Rect::NOTHING {
+            (self.last_deck_card.right() - pop_w)
+                .clamp(screen.left() + 14.0, (screen.right() - pop_w - 14.0).max(screen.left() + 14.0))
+        } else {
+            (screen.right() - pop_w - 18.0).max(screen.left() + 14.0)
+        };
+        let anchor_y = if deck_on_top {
+            let base_y = if self.last_deck_card != Rect::NOTHING {
+                self.last_deck_card.bottom() + 10.0
+            } else {
+                screen.top()
+                    + self.config.layout.top_bar_height.clamp(38.0, 76.0)
+                    + self.config.layout.bottom_deck_height.clamp(68.0, 184.0)
+                    + 10.0
+            };
+            base_y.min((screen.bottom() - pop_h_est - 14.0).max(screen.top() + 46.0))
+        } else {
+            let base_y = if self.last_deck_card != Rect::NOTHING {
+                self.last_deck_card.top() - pop_h_est - 10.0
+            } else {
+                screen.bottom() - 320.0
+            };
+            base_y.max(screen.top() + 46.0)
+        };
+        let pos = Pos2::new(anchor_x, anchor_y);
+        let just_opened = self.frame_counter <= self.signal_path_opened_frame;
+        let mut close_req = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut open_eq_req = false;
+        let area_resp = egui::Area::new(egui::Id::new("void_signal_path_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(12, 13, 22, 244))
+                    .corner_radius(CornerRadius::same(RADIUS_LG))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 32.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if is_ru { "Путь сигнала (Signal Path)" } else { "Signal Path" })
+                                    .font(crate::ui::ui_semibold_font(14.0))
+                                    .color(PURE_WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if soft_icon_button_accent(
+                                    ui,
+                                    "sp_close_btn",
+                                    Icon::Close,
+                                    22.0,
+                                    10.5,
+                                    false,
+                                    false,
+                                    accent,
+                                    BloomCtx::off(),
+                                )
+                                .clicked()
+                                {
+                                    close_req = true;
+                                }
+                                let (st_lbl, st_col) = if sp.is_bit_perfect {
+                                    ("Bit-Perfect", Color32::from_rgb(104, 224, 152))
+                                } else if sp.eq_active {
+                                    ("DSP Active", accent)
+                                } else if sp.resampling_active {
+                                    ("Resampled", Color32::from_rgb(245, 196, 102))
+                                } else {
+                                    ("Native Rate", Color32::from_rgb(140, 210, 255))
+                                };
+                                ui.label(RichText::new(st_lbl).size(11.0).strong().color(st_col));
+                            });
+                        });
+                        ui.add_space(10.0);
+
+                        let src_detail = if sp.source_sample_rate > 0 {
+                            let bd = sp.source_bit_depth.map(|b| format!(" {b}-bit")).unwrap_or_default();
+                            let br = sp.source_bitrate_kbps.map(|k| format!(" · {k} kbps")).unwrap_or_default();
+                            format!("{} · {:.1} kHz{bd}{br}", sp.source_codec, sp.source_sample_rate as f32 / 1000.0)
+                        } else {
+                            if is_ru { "Нет активного трека".to_string() } else { "No active track".to_string() }
+                        };
+                        let resamp_detail = if sp.resampling_active {
+                            format!(
+                                "{:.1} kHz → {:.1} kHz (Linear/32f)",
+                                sp.source_sample_rate as f32 / 1000.0,
+                                sp.output_sample_rate as f32 / 1000.0
+                            )
+                        } else {
+                            if is_ru { "Без ресемплинга (совпадение частоты)".to_string() } else { "Bypassed (Sample rate matched)".to_string() }
+                        };
+                        let dsp_detail = if sp.eq_active {
+                            format!("10-Band EQ + Auto-Preamp {:+.1} dB", sp.auto_preamp_db)
+                        } else if let Some(rg) = sp.replay_gain_db {
+                            format!("ReplayGain {:+.1} dB", rg)
+                        } else {
+                            if is_ru { "Обход (32-bit Float)".to_string() } else { "Bypassed (32-bit Float)".to_string() }
+                        };
+                        let out_detail = format!(
+                            "{} · {:.1} kHz · {} ch ({})",
+                            sp.output_mode,
+                            sp.output_sample_rate as f32 / 1000.0,
+                            sp.output_channels,
+                            if sp.output_device_name.is_empty() { "Default" } else { &sp.output_device_name }
+                        );
+
+                        let steps = [
+                            ("1. SOURCE", src_detail, Color32::from_rgb(130, 215, 255)),
+                            ("2. RESAMPLER", resamp_detail, if sp.resampling_active { Color32::from_rgb(245, 196, 102) } else { Color32::from_rgb(104, 224, 152) }),
+                            ("3. DSP ENGINE", dsp_detail, if sp.eq_active { accent } else { TEXT_SECONDARY }),
+                            ("4. OUTPUT", out_detail, Color32::from_rgb(185, 195, 255)),
+                        ];
+                        for (idx, (k, v, dot_col)) in steps.into_iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let (dr, _) = ui.allocate_exact_size(Vec2::new(12.0, 28.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 4.0, dot_col);
+                                if idx < 3 {
+                                    ui.painter().line_segment(
+                                        [Pos2::new(dr.center().x, dr.center().y + 5.0), Pos2::new(dr.center().x, dr.bottom() + 6.0)],
+                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                                    );
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(k).size(9.5).monospace().color(TEXT_DIM));
+                                    ui.label(RichText::new(truncate_chars(&v, 42)).size(11.8).color(PURE_WHITE));
+                                });
+                            });
+                            if idx < 3 {
+                                ui.add_space(2.0);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if soft_pill_button_accent(
+                                ui,
+                                "sp_open_eq",
+                                if is_ru { "Открыть EQ / AutoEQ" } else { "Open EQ / AutoEQ" },
+                                Vec2::new(146.0, 26.0),
+                                false,
+                                false,
+                                accent,
+                                BloomCtx::off(),
+                            )
+                            .clicked()
+                            {
+                                open_eq_req = true;
+                                close_req = true;
+                            }
+                        });
+                    });
+            });
+        let pop_rect = area_resp.response.rect;
+        if !just_opened
+            && ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !pop_rect.contains(p))
+            })
+        {
+            close_req = true;
+        }
+        if close_req {
+            self.show_signal_path_popover = false;
+        }
+        if open_eq_req {
+            self.switch_center_mode(CenterMode::Equalizer);
+        }
+    }
+
+    fn draw_command_palette_modal(&mut self, ctx: &Context) {
+        let is_ru = self.config.language == Language::Ru;
+        let accent = self.current_accent();
+        let screen = ctx.screen_rect();
+        let modal_w = 540.0_f32.min((screen.width() - 32.0).max(280.0));
+        let modal_h = 410.0_f32.min((screen.height() - 108.0).max(220.0));
+        let modal_rect = Rect::from_min_size(
+            Pos2::new(
+                (screen.center().x - modal_w * 0.5).max(screen.left() + 12.0),
+                (screen.top() + 68.0).min((screen.bottom() - modal_h - 14.0).max(screen.top() + 16.0)),
+            ),
+            Vec2::new(modal_w, modal_h),
+        );
+
+        enum PaletteItemKind {
+            Action(&'static str),
+            Track(PathBuf),
+            AutoEq(&'static str),
+        }
+        struct PaletteRow {
+            prefix: &'static str,
+            label: String,
+            accented: bool,
+            kind: PaletteItemKind,
+        }
+
+        let q = self.command_palette_query.trim().to_lowercase();
+        let mut rows: Vec<PaletteRow> = Vec::with_capacity(24);
+        let actions: [(&'static str, &str, &str); 8] = [
+            ("karaoke", if is_ru { "Открыть караоке / Diffuse" } else { "Open Karaoke / Diffuse" }, "karaoke diffuse lyrics караоке текст"),
+            ("eq", if is_ru { "Эквалайзер и AutoEQ" } else { "Equalizer & AutoEQ" }, "eq equalizer autoeq эквалайзер наушники"),
+            ("stats", if is_ru { "Статистика прослушиваний" } else { "Listening Statistics" }, "stats statistics статистика"),
+            ("settings", if is_ru { "Настройки VOID" } else { "VOID Settings" }, "settings config настройки"),
+            ("signal", if is_ru { "Путь сигнала (Signal Path)" } else { "Inspect Signal Path" }, "signal path bit perfect dac путь сигнала"),
+            ("shortcuts", if is_ru { "Горячие клавиши (?)" } else { "Keyboard Shortcuts (?)" }, "shortcuts keys hotkeys клавиши"),
+            ("playpause", if is_ru { "Пауза / Воспроизведение" } else { "Play / Pause" }, "play pause пауза играть"),
+            ("next", if is_ru { "Следующий трек" } else { "Next Track" }, "next skip следующий"),
+        ];
+        for (id, label, kw) in actions {
+            if q.is_empty() || kw.contains(&q) || label.to_lowercase().contains(&q) {
+                rows.push(PaletteRow {
+                    prefix: "⌘",
+                    label: label.to_string(),
+                    accented: false,
+                    kind: PaletteItemKind::Action(id),
+                });
+            }
+        }
+        if !q.is_empty() {
+            for trk in &self.tracks {
+                if trk.matches_search(&q) {
+                    rows.push(PaletteRow {
+                        prefix: "♪",
+                        label: truncate_chars(&format!("{} - {}", trk.title, trk.artist), 62),
+                        accented: false,
+                        kind: PaletteItemKind::Track(trk.path.clone()),
+                    });
+                    if rows.len() >= 18 {
+                        break;
+                    }
+                }
+            }
+            for prof in crate::audio::autoeq::search_profiles(&q).into_iter().take(6) {
+                rows.push(PaletteRow {
+                    prefix: "◎",
+                    label: format!("AutoEQ: {} {} ({})", prof.brand, prof.model, prof.form_factor),
+                    accented: true,
+                    kind: PaletteItemKind::AutoEq(prof.id),
+                });
+            }
+        }
+
+        if rows.is_empty() {
+            self.command_palette_selected = 0;
+        } else if self.command_palette_selected >= rows.len() {
+            self.command_palette_selected = rows.len() - 1;
+        }
+
+        let just_opened = self.frame_counter <= self.command_palette_opened_frame;
+        let (key_down, key_up, key_enter, key_esc) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if key_down && !rows.is_empty() {
+            self.command_palette_selected = (self.command_palette_selected + 1) % rows.len();
+        }
+        if key_up && !rows.is_empty() {
+            self.command_palette_selected = if self.command_palette_selected == 0 {
+                rows.len() - 1
+            } else {
+                self.command_palette_selected - 1
+            };
+        }
+
+        let mut close_req = key_esc;
+        let mut chosen_idx: Option<usize> = if key_enter && !rows.is_empty() {
+            Some(self.command_palette_selected)
+        } else {
+            None
+        };
+
+        // Single full-screen foreground Area (prevents egui Area z-order fights & jumping anchors!)
+        egui::Area::new(egui::Id::new("void_cmd_palette_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .movable(false)
+            .constrain(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                // Blocking backdrop interaction prevents click-through to UI underneath
+                let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                if !just_opened
+                    && bg_resp.clicked()
+                    && !bg_resp.interact_pointer_pos().is_some_and(|p| modal_rect.contains(p))
+                {
+                    close_req = true;
+                }
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 5, 10, 148),
+                );
+                ui.painter().rect_filled(
+                    modal_rect,
+                    CornerRadius::same(RADIUS_XL),
+                    Color32::from_rgba_unmultiplied(14, 15, 24, 248),
+                );
+                ui.painter().rect_stroke(
+                    modal_rect,
+                    CornerRadius::same(RADIUS_XL),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+
+                let inner = modal_rect.shrink2(Vec2::new(16.0, 14.0));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                child.set_clip_rect(inner);
+
+                let input_id = egui::Id::new("void_cmd_palette_input");
+                let prev_q = self.command_palette_query.clone();
+                let sr_h = 36.0_f32;
+                let (sr_rect, _) =
+                    child.allocate_exact_size(Vec2::new(inner.width(), sr_h), Sense::hover());
+                let sr_focused = child.ctx().memory(|m| m.has_focus(input_id));
+                let sr_foc_t = child.ctx().animate_bool_with_time_and_easing(
+                    child.make_persistent_id("cmd_pal_sr_foc"),
+                    sr_focused,
+                    0.16,
+                    egui::emath::easing::cubic_out,
+                );
+                let sr_cr = CornerRadius::same((sr_h * 0.5).round() as u8);
+                child.painter().rect_filled(
+                    sr_rect,
+                    sr_cr,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 + sr_foc_t * 10.0) as u8),
+                );
+                let sr_brd = Color32::from_rgba_unmultiplied(
+                    (255.0 + (accent.r() as f32 - 255.0) * sr_foc_t * 0.85).round() as u8,
+                    (255.0 + (accent.g() as f32 - 255.0) * sr_foc_t * 0.85).round() as u8,
+                    (255.0 + (accent.b() as f32 - 255.0) * sr_foc_t * 0.85).round() as u8,
+                    (32.0 + sr_foc_t * 105.0).round() as u8,
+                );
+                child.painter().rect_stroke(
+                    sr_rect,
+                    sr_cr,
+                    Stroke::new(1.0_f32, sr_brd),
+                    egui::StrokeKind::Inside,
+                );
+                paint_icon(
+                    child.painter(),
+                    Pos2::new(sr_rect.left() + 15.0, sr_rect.center().y),
+                    13.0,
+                    Icon::Search,
+                    if sr_focused || !self.command_palette_query.is_empty() {
+                        PURE_WHITE
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                );
+                if !self.command_palette_query.is_empty() {
+                    let clr_r = Rect::from_min_size(
+                        Pos2::new(sr_rect.right() - 28.0, sr_rect.top()),
+                        Vec2::new(26.0, sr_h),
+                    );
+                    let clr_resp = child
+                        .interact(clr_r, child.id().with("cmd_pal_sr_clr"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    paint_icon(
+                        child.painter(),
+                        clr_r.center(),
+                        10.0,
+                        Icon::Close,
+                        if clr_resp.hovered() { PURE_WHITE } else { TEXT_DIM },
+                    );
+                    if clr_resp.clicked() {
+                        self.command_palette_query.clear();
+                        self.command_palette_selected = 0;
+                    }
+                }
+                let ed_r = Rect::from_min_max(
+                    Pos2::new(sr_rect.left() + 30.0, sr_rect.top() + 3.0),
+                    Pos2::new(
+                        (sr_rect.right()
+                            - if self.command_palette_query.is_empty() { 12.0 } else { 30.0 })
+                        .max(sr_rect.left() + 40.0),
+                        sr_rect.bottom() - 3.0,
+                    ),
+                );
+                let mut ed_ui = child.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(ed_r)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                ed_ui.set_clip_rect(ed_r.intersect(child.clip_rect()));
+                let resp = ed_ui.add(
+                    egui::TextEdit::singleline(&mut self.command_palette_query)
+                        .id(input_id)
+                        .frame(false)
+                        .text_color(PURE_WHITE)
+                        .hint_text(
+                            RichText::new(if is_ru {
+                                "Команда, трек или наушники AutoEQ (↑↓ Enter Esc)..."
+                            } else {
+                                "Command, track, or AutoEQ headphones (↑↓ Enter Esc)..."
+                            })
+                            .size(13.0)
+                            .color(TEXT_DIM),
+                        )
+                        .font(FontId::proportional(13.5))
+                        .desired_width(ed_r.width()),
+                );
+                if self.command_palette_query != prev_q {
+                    self.command_palette_selected = 0;
+                }
+                if self.command_palette_focus_next {
+                    resp.request_focus();
+                    self.command_palette_focus_next = false;
+                }
+                child.add_space(10.0);
+
+                let list_h = (inner.bottom() - child.cursor().top() - 4.0).max(80.0);
+                ScrollArea::vertical()
+                    .id_salt("cmd_palette_scroll_v2")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(&mut child, |ui| {
+                        ui.set_width(inner.width());
+                        if rows.is_empty() {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new(if is_ru { "Ничего не найдено" } else { "No matches found" })
+                                    .size(12.5)
+                                    .color(TEXT_DIM),
+                            );
+                        } else {
+                            for (idx, row) in rows.iter().enumerate() {
+                                let is_sel = idx == self.command_palette_selected;
+                                let (rr, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 32.0),
+                                    Sense::click(),
+                                );
+                                let r_resp = r_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                if r_resp.hovered() {
+                                    self.command_palette_selected = idx;
+                                }
+                                if is_sel || r_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        CornerRadius::same(RADIUS_MD),
+                                        Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            if is_sel { 38 } else { 20 },
+                                        ),
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(rr.left() + 10.0, rr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    row.prefix,
+                                    FontId::proportional(12.5),
+                                    if row.accented || is_sel { accent } else { TEXT_SECONDARY },
+                                );
+                                ui.painter().text(
+                                    Pos2::new(rr.left() + 30.0, rr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &row.label,
+                                    FontId::proportional(12.8),
+                                    if is_sel { PURE_WHITE } else if row.accented { accent } else { PEARL_WHITE },
+                                );
+                                if is_sel && (key_down || key_up) {
+                                    r_resp.scroll_to_me(Some(Align::Center));
+                                }
+                                if r_resp.clicked() {
+                                    chosen_idx = Some(idx);
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+                    });
+            });
+
+        if let Some(idx) = chosen_idx {
+            close_req = true;
+            if let Some(row) = rows.get(idx) {
+                match &row.kind {
+                    PaletteItemKind::Track(path) => {
+                        let q_paths: Vec<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
+                        self.play_track_from_queue(path, q_paths, Some(ctx), 1.0);
+                    }
+                    PaletteItemKind::AutoEq(pid) => {
+                        if let Some(prof) = crate::audio::autoeq::find_by_id(pid) {
+                            self.config.eq_preset = EqPreset::Custom;
+                            self.config.active_autoeq_id = Some(prof.id.to_string());
+                            self.config.eq_bands_db = prof.gains_db;
+                            self.config.eq_enabled = true;
+                            self.audio.set_eq_ab_bypass(false);
+                            self.audio.eq_params.update(
+                                self.config.eq_enabled,
+                                self.config.eq_preamp_db,
+                                &self.config.eq_bands_db,
+                            );
+                            self.config.save();
+                            self.show_action_toast(format!("AutoEQ: {} {}", prof.brand, prof.model), false);
+                        }
+                    }
+                    PaletteItemKind::Action(act) => match *act {
+                        "karaoke" => self.switch_center_mode(CenterMode::Karaoke),
+                        "eq" => self.switch_center_mode(CenterMode::Equalizer),
+                        "stats" => self.switch_center_mode(CenterMode::Stats),
+                        "settings" => self.switch_center_mode(CenterMode::Settings),
+                        "signal" => self.open_signal_path_popover(ctx),
+                        "shortcuts" => self.open_shortcuts_modal(ctx),
+                        "playpause" => self.audio.toggle_pause(),
+                        "next" => self.step_track(true, false, ctx),
+                        _ => {}
+                    },
+                }
+            }
+        }
+        if close_req {
+            self.show_command_palette = false;
+        }
+    }
+
+    fn draw_shortcuts_modal(&mut self, ctx: &Context) {
+        let is_ru = self.config.language == Language::Ru;
+        let accent = self.current_accent();
+        let screen = ctx.screen_rect();
+        let modal_w = 460.0_f32.min((screen.width() - 32.0).max(260.0));
+        let modal_h = 340.0_f32.min((screen.height() - 48.0).max(220.0));
+        let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
+        let just_opened = self.frame_counter <= self.shortcuts_opened_frame;
+        let mut close_req = ctx.input(|i| i.key_pressed(Key::Escape));
+
+        egui::Area::new(egui::Id::new("void_shortcuts_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .movable(false)
+            .constrain(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                if !just_opened
+                    && bg_resp.clicked()
+                    && !bg_resp.interact_pointer_pos().is_some_and(|p| modal_rect.contains(p))
+                {
+                    close_req = true;
+                }
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 5, 10, 145),
+                );
+                ui.painter().rect_filled(
+                    modal_rect,
+                    CornerRadius::same(RADIUS_XL),
+                    Color32::from_rgba_unmultiplied(14, 15, 24, 248),
+                );
+                ui.painter().rect_stroke(
+                    modal_rect,
+                    CornerRadius::same(RADIUS_XL),
+                    Stroke::new(1.0_f32, BORDER_SOFT),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = modal_rect.shrink2(Vec2::new(20.0, 16.0));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                child.set_clip_rect(inner);
+                child.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if is_ru { "Горячие клавиши VOID" } else { "VOID Keyboard Shortcuts" })
+                            .font(crate::ui::spicy_bold_font(17.0))
+                            .color(PURE_WHITE),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if soft_icon_button_accent(
+                            ui,
+                            "sc_close_btn",
+                            Icon::Close,
+                            24.0,
+                            11.0,
+                            false,
+                            false,
+                            accent,
+                            BloomCtx::off(),
+                        )
+                        .clicked()
+                        {
+                            close_req = true;
+                        }
+                    });
+                });
+                child.add_space(10.0);
+                let rows = [
+                    ("Ctrl + K", if is_ru { "Палитра команд и быстрый поиск" } else { "Command Palette & Quick Search" }),
+                    ("Ctrl + F", if is_ru { "Глобальный поиск" } else { "Global Search" }),
+                    ("Space", if is_ru { "Пауза / Воспроизведение" } else { "Play / Pause" }),
+                    ("Ctrl + ← / →", if is_ru { "Предыдущий / Следующий трек" } else { "Previous / Next Track" }),
+                    ("Ctrl + ↑ / ↓", if is_ru { "Громкость + / -" } else { "Volume Up / Down" }),
+                    ("Ctrl + B", if is_ru { "Скрыть / Показать сайдбар" } else { "Toggle Sidebar" }),
+                    ("Ctrl + ,", if is_ru { "Открыть настройки" } else { "Open Settings" }),
+                    ("Alt + ← / →", if is_ru { "Назад / Вперёд по истории" } else { "History Back / Forward" }),
+                    ("?", if is_ru { "Показать эту справку" } else { "Toggle Shortcuts Help" }),
+                    ("Esc", if is_ru { "Закрыть всплывающие окна" } else { "Close Popovers / Modals" }),
+                ];
+                for (key, desc) in rows {
+                    child.horizontal(|ui| {
+                        ui.label(RichText::new(key).monospace().strong().size(11.5).color(accent));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(desc).size(12.0).color(PEARL_WHITE));
+                        });
+                    });
+                    child.add_space(4.0);
+                }
+            });
+
+        if close_req {
+            self.show_shortcuts_modal = false;
+        }
+    }
+
+    fn draw_global_search_dropdown(&mut self, ctx: &Context) {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() || self.top_search_rect == Rect::NOTHING || self.center_mode == CenterMode::Search {
+            self.global_search_open = false;
+            return;
+        }
+        let tr = self.config.language.tr();
+        let is_ru = self.config.language == Language::Ru;
+        let accent = self.current_accent();
+        let screen = ctx.screen_rect();
+        let drop_w = 468.0_f32.min((screen.width() - 28.0).max(280.0));
+        let drop_h = 412.0_f32.min((screen.height() - self.top_search_rect.bottom() - 24.0).max(200.0));
+        let left_x = (self.top_search_rect.right() - drop_w)
+            .clamp(screen.left() + 12.0, (screen.right() - drop_w - 12.0).max(screen.left() + 12.0));
+        let top_y = (self.top_search_rect.bottom() + 6.0).min(screen.bottom() - drop_h - 12.0);
+        let drop_rect = Rect::from_min_size(Pos2::new(left_x, top_y), Vec2::new(drop_w, drop_h));
+
+        let count = self.global_search_results.len();
+        if count == 0 {
+            self.global_search_selected = None;
+        } else if let Some(sel) = self.global_search_selected {
+            if sel >= count {
+                self.global_search_selected = Some(count - 1);
+            }
+        }
+
+        let (k_down, k_up, k_enter, k_esc, clicked_outside) = ctx.input(|i| {
+            let outside = i.pointer.primary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !drop_rect.contains(p) && !self.top_search_rect.contains(p));
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+                outside,
+            )
+        });
+        if k_down && count > 0 {
+            self.global_search_selected = Some(match self.global_search_selected {
+                None => 0,
+                Some(i) => (i + 1) % count,
+            });
+        }
+        if k_up && count > 0 {
+            self.global_search_selected = Some(match self.global_search_selected {
+                None | Some(0) => count - 1,
+                Some(i) => i - 1,
+            });
+        }
+
+        let mut close_req = k_esc || clicked_outside;
+        let mut open_full_search_req = false;
+        let mut play_idx: Option<usize> = None;
+        if k_enter {
+            if let Some(sel) = self.global_search_selected.filter(|&i| i < count) {
+                play_idx = Some(sel);
+            } else {
+                open_full_search_req = true;
+            }
+        }
+
+        egui::Area::new(egui::Id::new("void_global_search_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(drop_rect.min)
+            .movable(false)
+            .constrain(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                // Allocate full drop_rect in parent Area UI so egui registers the Foreground
+                // layer bounds and routes mouse-wheel events here instead of bleeding through
+                // to the Library ScrollArea underneath!
+                ui.set_min_size(drop_rect.size());
+                ui.set_max_size(drop_rect.size());
+                let (_bg_r, _bg_resp) =
+                    ui.allocate_exact_size(drop_rect.size(), Sense::hover());
+                ui.set_clip_rect(drop_rect);
+                ui.painter().rect_filled(
+                    drop_rect,
+                    CornerRadius::same(RADIUS_LG),
+                    Color32::from_rgba_unmultiplied(13, 14, 23, 248),
+                );
+                ui.painter().rect_stroke(
+                    drop_rect,
+                    CornerRadius::same(RADIUS_LG),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 105),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = drop_rect.shrink2(Vec2::new(12.0, 10.0));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                child.set_clip_rect(inner);
+
+                // Header bar: title + live streaming status
+                child.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if is_ru {
+                            "Поиск везде · лучшее качество сверху"
+                        } else {
+                            "Global Search · Best quality first"
+                        })
+                        .size(11.0)
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.global_search_pending_sources > 0 {
+                            ui.label(
+                                RichText::new(if is_ru { "стриминги..." } else { "streaming..." })
+                                    .size(10.5)
+                                    .color(accent),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("{count}"))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                    });
+                });
+                child.add_space(6.0);
+
+                let footer_h = 34.0_f32;
+                let list_h = (inner.bottom() - child.cursor().top() - footer_h - 6.0).max(80.0);
+                ScrollArea::vertical()
+                    .id_salt("global_search_drop_scroll")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(&mut child, |ui| {
+                        ui.set_width(inner.width());
+                        if self.global_search_results.is_empty() {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(if self.global_search_pending_sources > 0 {
+                                        if is_ru { "Ищем по всем источникам..." } else { "Searching all sources..." }
+                                    } else if is_ru {
+                                        "Ничего не найдено"
+                                    } else {
+                                        "No tracks found"
+                                    })
+                                    .size(12.5)
+                                    .color(TEXT_DIM),
+                                );
+                            });
+                            return;
+                        }
+
+                        use crate::streaming::global_search::GlobalTrackSource;
+                        for (idx, item) in self.global_search_results.iter().enumerate() {
+                            let is_sel = self.global_search_selected == Some(idx);
+                            let (rr, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 44.0),
+                                Sense::click(),
+                            );
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if is_sel || resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rr,
+                                    CornerRadius::same(RADIUS_MD),
+                                    Color32::from_rgba_unmultiplied(
+                                        accent.r(),
+                                        accent.g(),
+                                        accent.b(),
+                                        if is_sel { 38 } else { 20 },
+                                    ),
+                                );
+                            }
+
+                            let src_col = match item.source {
+                                GlobalTrackSource::Local => Color32::from_rgb(122, 224, 168),
+                                GlobalTrackSource::Qobuz => Color32::from_rgb(104, 194, 255),
+                                GlobalTrackSource::Tidal => Color32::from_rgb(148, 228, 245),
+                                GlobalTrackSource::OpenSubsonic => Color32::from_rgb(185, 168, 255),
+                                GlobalTrackSource::YandexMusic => Color32::from_rgb(252, 206, 86),
+                                GlobalTrackSource::Spotify => Color32::from_rgb(76, 214, 126),
+                                GlobalTrackSource::YouTubeMusic => Color32::from_rgb(248, 114, 114),
+                            };
+
+                            // Right-aligned Duration + Quality + Source badges
+                            let mut rx = rr.right() - 8.0;
+                            if item.track.duration_secs > 0.5 {
+                                let dur_s = format_time(item.track.duration_secs);
+                                let dg = ui.painter().layout_no_wrap(dur_s, FontId::monospace(10.0), TEXT_DIM);
+                                rx -= dg.size().x;
+                                ui.painter().galley(
+                                    Pos2::new(rx, rr.center().y - dg.size().y * 0.5),
+                                    dg,
+                                    TEXT_DIM,
+                                );
+                                rx -= 8.0;
+                            }
+                            // Quality badge
+                            let q_txt = truncate_chars(&item.quality_badge, 14);
+                            let qg = ui.painter().layout_no_wrap(q_txt, FontId::monospace(9.2), PURE_WHITE);
+                            let qw = qg.size().x + 10.0;
+                            let qr = Rect::from_min_size(Pos2::new(rx - qw, rr.center().y - 9.0), Vec2::new(qw, 18.0));
+                            ui.painter().rect_filled(
+                                qr,
+                                CornerRadius::same(RADIUS_SM),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, if item.quality_rank >= 620 { 26 } else { 14 }),
+                            );
+                            ui.painter().galley(
+                                Pos2::new(qr.left() + 5.0, qr.center().y - qg.size().y * 0.5),
+                                qg,
+                                PURE_WHITE,
+                            );
+                            rx = qr.left() - 5.0;
+
+                            // Source badge
+                            let s_txt = if item.alt_sources_count > 0 {
+                                format!("{} +{}", item.source.badge(), item.alt_sources_count)
+                            } else {
+                                item.source.badge().to_string()
+                            };
+                            let sg = ui.painter().layout_no_wrap(s_txt, FontId::monospace(9.0), src_col);
+                            let sw = sg.size().x + 10.0;
+                            let sr = Rect::from_min_size(Pos2::new(rx - sw, rr.center().y - 9.0), Vec2::new(sw, 18.0));
+                            ui.painter().rect_filled(
+                                sr,
+                                CornerRadius::same(6),
+                                Color32::from_rgba_unmultiplied(src_col.r(), src_col.g(), src_col.b(), 26),
+                            );
+                            ui.painter().rect_stroke(
+                                sr,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(src_col.r(), src_col.g(), src_col.b(), 84)),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(sr.left() + 5.0, sr.center().y - sg.size().y * 0.5),
+                                sg,
+                                src_col,
+                            );
+                            rx = sr.left() - 8.0;
+
+                            // Left text: Title + Artist
+                            let txt_clip = Rect::from_min_max(
+                                Pos2::new(rr.left() + 10.0, rr.top() + 2.0),
+                                Pos2::new(rx.max(rr.left() + 40.0), rr.bottom() - 2.0),
+                            );
+                            let tp = ui.painter_at(txt_clip);
+                            tp.text(
+                                Pos2::new(txt_clip.left(), rr.top() + 14.0),
+                                Align2::LEFT_CENTER,
+                                truncate_chars(&item.track.title, 34),
+                                crate::ui::ui_semibold_font(12.2),
+                                if is_sel { PURE_WHITE } else { PEARL_WHITE },
+                            );
+                            tp.text(
+                                Pos2::new(txt_clip.left(), rr.bottom() - 12.0),
+                                Align2::LEFT_CENTER,
+                                truncate_chars(&item.track.artist, 36),
+                                FontId::proportional(10.8),
+                                TEXT_SECONDARY,
+                            );
+
+                            if is_sel && (k_down || k_up) {
+                                resp.scroll_to_me(Some(Align::Center));
+                            }
+                            if resp.clicked() {
+                                play_idx = Some(idx);
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                // Sleek footer row: "Show all results (Enter)"
+                let foot_r = Rect::from_min_max(
+                    Pos2::new(inner.left(), (inner.bottom() - footer_h).max(inner.top() + 60.0)),
+                    inner.max,
+                );
+                child.painter().line_segment(
+                    [
+                        Pos2::new(foot_r.left(), foot_r.top() - 3.0),
+                        Pos2::new(foot_r.right(), foot_r.top() - 3.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+                let foot_resp = child
+                    .interact(
+                        foot_r,
+                        child.id().with("global_search_show_all_btn"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let foot_hov = ctx.animate_bool_with_time_and_easing(
+                    child.make_persistent_id("global_search_show_all_hov"),
+                    foot_resp.hovered(),
+                    0.14,
+                    egui::emath::easing::cubic_out,
+                );
+                let foot_bg_a = if self.global_search_selected.is_none() {
+                    (20.0 + foot_hov * 24.0).round() as u8
+                } else {
+                    (foot_hov * 28.0).round() as u8
+                };
+                if foot_bg_a > 0 {
+                    child.painter().rect_filled(
+                        foot_r,
+                        CornerRadius::same(RADIUS_MD),
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), foot_bg_a),
+                    );
+                }
+                let foot_fg = lerp_color32(
+                    if self.global_search_selected.is_none() { PEARL_WHITE } else { TEXT_SECONDARY },
+                    PURE_WHITE,
+                    foot_hov,
+                );
+                paint_icon(
+                    child.painter(),
+                    Pos2::new(foot_r.left() + 14.0, foot_r.center().y),
+                    12.0,
+                    Icon::Search,
+                    if self.global_search_selected.is_none() || foot_hov > 0.2 { accent } else { foot_fg },
+                );
+                child.painter().text(
+                    Pos2::new(foot_r.left() + 30.0, foot_r.center().y),
+                    Align2::LEFT_CENTER,
+                    tr.search_show_all_enter,
+                    crate::ui::ui_semibold_font(11.8),
+                    foot_fg,
+                );
+                child.painter().text(
+                    Pos2::new(foot_r.right() - 10.0, foot_r.center().y),
+                    Align2::RIGHT_CENTER,
+                    "↵",
+                    FontId::monospace(12.0),
+                    lerp_color32(TEXT_DIM, accent, foot_hov),
+                );
+                if foot_resp.clicked() {
+                    open_full_search_req = true;
+                }
+            });
+
+        if open_full_search_req {
+            close_req = true;
+            if let Some((pending_q, _)) = self.global_search_debounce_due.take() {
+                self.global_search_debounce_due = Some((pending_q, std::time::Instant::now()));
+            }
+            self.switch_center_mode(CenterMode::Search);
+            emit_ui_sfx(ctx, UiSoundKind::TabSwitch);
+        } else if let Some(idx) = play_idx {
+            close_req = true;
+            if let Some(item) = self.global_search_results.get(idx).cloned() {
+                let target_path = item.track.path.clone();
+                self.register_global_search_tracks();
+                let q_paths: Vec<PathBuf> = if item.source == crate::streaming::global_search::GlobalTrackSource::Local {
+                    self.tracks.iter().map(|t| t.path.clone()).collect()
+                } else {
+                    self.global_search_results
+                        .iter()
+                        .map(|r| r.track.path.clone())
+                        .collect()
+                };
+                self.play_track_from_queue(&target_path, q_paths, Some(ctx), 1.0);
+                emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+            }
+        }
+        if close_req {
+            self.global_search_open = false;
+        }
+    }
+
+    fn draw_search_stage(&mut self, ui: &mut Ui, ctx: &Context, compact: bool) {
+        use crate::streaming::global_search::GlobalTrackSource;
+
+        let tr = self.config.language.tr();
+        let accent = self.current_accent();
+        let op = self.config.ui_prefs.panel_opacity.clamp(0.0, 1.0);
+        let base_a = crate::ui::panel_surface_alpha(op) as f32;
+
+        ui.add_space(if compact { 6.0 } else { 10.0 });
+
+        // 1. Large rounded VOID glass search bar synced with self.search_query
+        let bar_h = if compact { 40.0_f32 } else { 44.0_f32 };
+        let bar_w = ui.available_width().max(180.0);
+        let (bar_r, _) = ui.allocate_exact_size(Vec2::new(bar_w, bar_h), Sense::hover());
+        let bar_id = egui::Id::new("void_search_page_input");
+        let bar_focused = ctx.memory(|m| m.has_focus(bar_id));
+        let bar_foc_t = ctx.animate_bool_with_time_and_easing(
+            ui.make_persistent_id("search_stage_bar_foc"),
+            bar_focused,
+            0.18,
+            egui::emath::easing::cubic_out,
+        );
+        let bar_cr = CornerRadius::same(14);
+        let bar_fill_a = (base_a * 0.92 + bar_foc_t * 36.0 * op.max(0.25))
+            .round()
+            .clamp(18.0, 238.0) as u8;
+        ui.painter().rect_filled(
+            bar_r,
+            bar_cr,
+            Color32::from_rgba_unmultiplied(13, 14, 24, bar_fill_a),
+        );
+        ui.painter().rect_stroke(
+            bar_r,
+            bar_cr,
+            Stroke::new(
+                1.0_f32 + bar_foc_t * 0.4,
+                lerp_color32(
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        crate::ui::panel_border_alpha(op, bar_foc_t),
+                    ),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175),
+                    bar_foc_t * 0.85,
+                ),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        paint_icon(
+            ui.painter(),
+            Pos2::new(bar_r.left() + 18.0, bar_r.center().y),
+            15.0,
+            Icon::Search,
+            if bar_focused || !self.search_query.is_empty() {
+                accent
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+            },
+        );
+
+        let clear_clicked = if !self.search_query.is_empty() {
+            let clr_r = Rect::from_center_size(
+                Pos2::new(bar_r.right() - 20.0, bar_r.center().y),
+                Vec2::splat(26.0),
+            );
+            let clr_resp = ui
+                .interact(clr_r, ui.id().with("search_page_clear_btn"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tr.tip_search_rmb_clear);
+            if clr_resp.hovered() {
+                ui.painter().circle_filled(
+                    clr_r.center(),
+                    11.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                );
+            }
+            paint_icon(
+                ui.painter(),
+                clr_r.center(),
+                10.5,
+                Icon::Close,
+                if clr_resp.hovered() { PURE_WHITE } else { TEXT_DIM },
+            );
+            clr_resp.clicked()
+        } else {
+            false
+        };
+        if clear_clicked {
+            self.clear_global_search();
+            emit_ui_sfx(ctx, UiSoundKind::KeyBackspace);
+        }
+
+        let ed_right = if self.search_query.is_empty() {
+            bar_r.right() - 14.0
+        } else {
+            bar_r.right() - 38.0
+        };
+        let ed_r = Rect::from_min_max(
+            Pos2::new(bar_r.left() + 36.0, bar_r.top() + 4.0),
+            Pos2::new(ed_right.max(bar_r.left() + 60.0), bar_r.bottom() - 4.0),
+        );
+        let mut ed_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(ed_r)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        ed_ui.set_clip_rect(ed_r.intersect(ui.clip_rect()));
+        let prev_chars = self.search_query.chars().count();
+        let ed_resp = ed_ui.add(
+            egui::TextEdit::singleline(&mut self.search_query)
+                .id(bar_id)
+                .frame(false)
+                .font(FontId::proportional(if compact { 13.5 } else { 14.5 }))
+                .text_color(PURE_WHITE)
+                .hint_text(
+                    RichText::new(tr.search_page_hint)
+                        .size(if compact { 13.2 } else { 14.0 })
+                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 128)),
+                )
+                .desired_width(ed_r.width()),
+        );
+        if ed_resp.secondary_clicked() && !self.search_query.is_empty() {
+            self.clear_global_search();
+            emit_ui_sfx(ctx, UiSoundKind::KeyBackspace);
+        }
+        if ed_resp.changed() {
+            let new_chars = self.search_query.chars().count();
+            if new_chars > prev_chars {
+                emit_ui_sfx(ctx, UiSoundKind::KeyType);
+            } else if new_chars < prev_chars {
+                emit_ui_sfx(ctx, UiSoundKind::KeyBackspace);
+            }
+            self.trigger_global_search(false, false);
+        }
+        if ed_resp.lost_focus()
+            && ui.input(|i| i.key_pressed(Key::Enter))
+            && !self.search_query.trim().is_empty()
+        {
+            self.trigger_global_search(false, true);
+            emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+        }
+        if self.focus_search_page_next_frame {
+            ed_resp.request_focus();
+            self.focus_search_page_next_frame = false;
+        }
+        if ed_resp.has_focus() && ed_ui.input(|i| i.key_pressed(Key::Escape)) {
+            if !self.search_query.is_empty() {
+                self.clear_global_search();
+            }
+            ed_resp.surrender_focus();
+        }
+
+        let q_trim = self.search_query.trim().to_string();
+
+        // 2. Empty query state with quick-search artist chips from library
+        if q_trim.is_empty() {
+            ui.add_space(if compact { 26.0 } else { 44.0 });
+            ui.vertical_centered(|ui| {
+                let (disc_r, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
+                ui.painter().circle_filled(
+                    disc_r.center(),
+                    30.0,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24),
+                );
+                ui.painter().circle_stroke(
+                    disc_r.center(),
+                    30.0,
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88),
+                    ),
+                );
+                paint_icon(ui.painter(), disc_r.center(), 24.0, Icon::Search, accent);
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(tr.search_page_empty_title)
+                        .font(crate::ui::ui_semibold_font(16.5))
+                        .color(PURE_WHITE),
+                );
+                ui.add_space(5.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr.search_page_empty_sub)
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            });
+
+            // Quick-search suggestion chips from top artists in user's local library
+            if !self.tracks.is_empty() {
+                let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+                for t in &self.tracks {
+                    let raw = t
+                        .artists
+                        .first()
+                        .map(|s| s.as_str())
+                        .unwrap_or(t.artist.as_str())
+                        .trim();
+                    if raw.is_empty() || raw.eq_ignore_ascii_case("unknown artist") {
+                        continue;
+                    }
+                    let key = raw.to_lowercase();
+                    counts
+                        .entry(key)
+                        .and_modify(|e| e.1 += 1)
+                        .or_insert_with(|| (raw.to_string(), 1));
+                }
+                let mut top_artists: Vec<(String, usize)> = counts.into_values().collect();
+                top_artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                top_artists.truncate(10);
+
+                if !top_artists.is_empty() {
+                    ui.add_space(26.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(tr.search_page_suggestions)
+                                .font(crate::ui::ui_semibold_font(11.2))
+                                .color(TEXT_DIM),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    let mut picked_chip: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for (ci, (artist_name, _)) in top_artists.iter().enumerate() {
+                            let label = truncate_chars(artist_name, 24);
+                            let g = ui.painter().layout_no_wrap(
+                                label.clone(),
+                                FontId::proportional(12.0),
+                                PEARL_WHITE,
+                            );
+                            let cw = (g.size().x + 24.0).max(58.0);
+                            let (cr, cresp) = ui.allocate_exact_size(
+                                Vec2::new(cw, 30.0),
+                                Sense::click(),
+                            );
+                            let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
+                            let chov = ctx.animate_bool_with_time_and_easing(
+                                ui.make_persistent_id(("search_chip_hov", ci)),
+                                cresp.hovered(),
+                                0.14,
+                                egui::emath::easing::cubic_out,
+                            );
+                            ui.painter().rect_filled(
+                                cr,
+                                CornerRadius::same(15),
+                                lerp_color32(
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44),
+                                    chov,
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                cr,
+                                CornerRadius::same(15),
+                                Stroke::new(
+                                    1.0_f32,
+                                    lerp_color32(
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140),
+                                        chov,
+                                    ),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                cr.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::proportional(12.0),
+                                lerp_color32(PEARL_WHITE, PURE_WHITE, chov),
+                            );
+                            if cresp.clicked() {
+                                picked_chip = Some(artist_name.clone());
+                            }
+                        }
+                    });
+                    if let Some(q) = picked_chip {
+                        self.search_query = q;
+                        self.search_page_filter = SearchPageFilter::All;
+                        self.trigger_global_search(false, true);
+                        emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. Filter chips row + live streaming status indicator
+        ui.add_space(10.0);
+        let total_all = self.global_search_results.len();
+        let total_local = self
+            .global_search_results
+            .iter()
+            .filter(|r| r.source == GlobalTrackSource::Local)
+            .count();
+        let total_lossless = self
+            .global_search_results
+            .iter()
+            .filter(|r| r.quality_rank >= 620 || r.track.is_lossless)
+            .count();
+        let total_streaming = total_all.saturating_sub(total_local);
+
+        let filtered_indices: Vec<usize> = self
+            .global_search_results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| match self.search_page_filter {
+                SearchPageFilter::All => true,
+                SearchPageFilter::Local => r.source == GlobalTrackSource::Local,
+                SearchPageFilter::Lossless => r.quality_rank >= 620 || r.track.is_lossless,
+                SearchPageFilter::Streaming => r.source != GlobalTrackSource::Local,
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let filters = [
+                (SearchPageFilter::All, tr.search_filter_all, total_all),
+                (SearchPageFilter::Local, tr.search_filter_local, total_local),
+                (SearchPageFilter::Lossless, tr.search_filter_lossless, total_lossless),
+                (SearchPageFilter::Streaming, tr.search_filter_streaming, total_streaming),
+            ];
+            for (kind, lbl, cnt) in filters {
+                let active = self.search_page_filter == kind;
+                let text = format!("{lbl} · {cnt}");
+                let g = ui.painter().layout_no_wrap(
+                    text.clone(),
+                    if active {
+                        crate::ui::ui_semibold_font(11.6)
+                    } else {
+                        FontId::proportional(11.6)
+                    },
+                    PURE_WHITE,
+                );
+                let pw = (g.size().x + 22.0).max(58.0);
+                let (pr, presp) = ui.allocate_exact_size(Vec2::new(pw, 28.0), Sense::click());
+                let presp = presp.on_hover_cursor(CursorIcon::PointingHand);
+                let phov = ctx.animate_bool_with_time_and_easing(
+                    ui.make_persistent_id(("search_flt_hov", kind as u8)),
+                    presp.hovered() && !active,
+                    0.14,
+                    egui::emath::easing::cubic_out,
+                );
+                let bg = if active {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 48)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (10.0 + phov * 14.0).round() as u8)
+                };
+                let rim = if active {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 + phov * 20.0).round() as u8)
+                };
+                ui.painter().rect_filled(pr, CornerRadius::same(14), bg);
+                ui.painter().rect_stroke(
+                    pr,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, rim),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    pr.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    if active {
+                        crate::ui::ui_semibold_font(11.6)
+                    } else {
+                        FontId::proportional(11.6)
+                    },
+                    if active { PURE_WHITE } else { lerp_color32(TEXT_SECONDARY, PURE_WHITE, phov) },
+                );
+                if presp.clicked() && !active {
+                    self.search_page_filter = kind;
+                    emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                }
+            }
+
+            // Right-aligned live status indicator
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.global_search_pending_sources > 0 {
+                    let t = ui.input(|i| i.time) as f32;
+                    let pulse = 0.55 + 0.45 * (t * 4.5).sin().abs();
+                    ui.label(
+                        RichText::new(tr.search_searching_streams)
+                            .size(11.5)
+                            .color(Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                (pulse * 255.0).round() as u8,
+                            )),
+                    );
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_r.center(),
+                        3.4,
+                        Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            (pulse * 255.0).round() as u8,
+                        ),
+                    );
+                    ctx.request_repaint();
+                } else {
+                    ui.label(
+                        RichText::new(format!("{} {}", filtered_indices.len(), tr.search_results_count))
+                            .size(11.2)
+                            .monospace()
+                            .color(TEXT_DIM),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // 4. Scrollable list of deduplicated quality-ranked results
+        let mut play_req: Option<usize> = None;
+        let mut enqueue_req: Option<(usize, bool)> = None;
+        let cur_playing_path = self.current_track.as_ref().map(|t| t.path.clone());
+        let row_h = if compact { 52.0_f32 } else { 58.0_f32 };
+        let thumb_sz = if compact { 38.0_f32 } else { 42.0_f32 };
+
+        let results_snap: Vec<crate::streaming::global_search::GlobalSearchResult> =
+            filtered_indices
+                .iter()
+                .filter_map(|&idx| self.global_search_results.get(idx).cloned())
+                .collect();
+
+        ScrollArea::vertical()
+            .id_salt("search_stage_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                crate::ui::apply_anchored_mid_pan(ui, "search_stage_scroll");
+                ui.set_width(ui.available_width());
+
+                if results_snap.is_empty() {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(if self.global_search_pending_sources > 0 {
+                                tr.search_searching_streams
+                            } else {
+                                tr.search_no_results
+                            })
+                            .size(13.5)
+                            .color(TEXT_DIM),
+                        );
+                    });
+                    return;
+                }
+
+                for (pos, item) in results_snap.iter().enumerate() {
+                    let orig_idx = filtered_indices[pos];
+                    if let Some(ref thumb) = item.thumb_url {
+                        self.ytm_thumb_urls
+                            .entry(item.track.path.clone())
+                            .or_insert_with(|| thumb.clone());
+                    }
+                    if !self.thumb_atlas.contains_key(&item.track.path) {
+                        self.request_track_thumb(&item.track, ctx);
+                    }
+
+                    let is_current = cur_playing_path.as_ref() == Some(&item.track.path);
+                    let (rr, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), row_h),
+                        Sense::click(),
+                    );
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let hov = ctx.animate_bool_with_time_and_easing(
+                        ui.make_persistent_id(("search_stage_row_hov", &item.track.path)),
+                        resp.hovered(),
+                        0.14,
+                        egui::emath::easing::cubic_out,
+                    );
+
+                    if is_current {
+                        ui.painter().rect_filled(
+                            rr,
+                            CornerRadius::same(11),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+                        );
+                        ui.painter().rect_stroke(
+                            rr,
+                            CornerRadius::same(11),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if hov > 0.01 {
+                        ui.painter().rect_filled(
+                            rr,
+                            CornerRadius::same(11),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (hov * 18.0).round() as u8),
+                        );
+                    }
+
+                    // Cover thumbnail
+                    let art_r = Rect::from_min_size(
+                        Pos2::new(rr.left() + 8.0, rr.center().y - thumb_sz * 0.5),
+                        Vec2::splat(thumb_sz),
+                    );
+                    if let Some((tid, uv_r)) = self.thumb_atlas.get(&item.track.path) {
+                        paint_rounded_uv_image(
+                            ui.painter(),
+                            tid,
+                            art_r,
+                            8.0,
+                            uv_r,
+                            PURE_WHITE,
+                        );
+                    } else {
+                        paint_placeholder_mini_cover(ui.painter(), art_r, &item.track, 8);
+                    }
+
+                    // Right-side controls (right to left):
+                    // 1. "+" Add to Queue button
+                    let add_btn_r = Rect::from_center_size(
+                        Pos2::new(rr.right() - 20.0, rr.center().y),
+                        Vec2::splat(28.0),
+                    );
+                    let add_resp = ui
+                        .interact(
+                            add_btn_r,
+                            ui.id().with(("search_stage_add_q", pos, &item.track.path)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(tr.ctx_add_to_queue);
+                    let add_hov = ctx.animate_bool_with_time_and_easing(
+                        ui.make_persistent_id(("search_stage_add_hov", &item.track.path)),
+                        add_resp.hovered(),
+                        0.14,
+                        egui::emath::easing::cubic_out,
+                    );
+                    ui.painter().circle_filled(
+                        add_btn_r.center(),
+                        13.0,
+                        lerp_color32(
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (10.0 + hov * 14.0).round() as u8),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68),
+                            add_hov,
+                        ),
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        add_btn_r.center(),
+                        12.0,
+                        Icon::Plus,
+                        lerp_color32(TEXT_SECONDARY, PURE_WHITE, (hov * 0.5 + add_hov * 0.8).clamp(0.0, 1.0)),
+                    );
+                    if add_resp.clicked() {
+                        enqueue_req = Some((orig_idx, false));
+                    }
+
+                    let mut rx = add_btn_r.left() - 10.0;
+
+                    // 2. Duration
+                    if item.track.duration_secs > 0.5 {
+                        let dur_s = format_time(item.track.duration_secs);
+                        let dg = ui
+                            .painter()
+                            .layout_no_wrap(dur_s, FontId::monospace(11.0), TEXT_DIM);
+                        rx -= dg.size().x;
+                        ui.painter().galley(
+                            Pos2::new(rx, rr.center().y - dg.size().y * 0.5),
+                            dg,
+                            TEXT_DIM,
+                        );
+                        rx -= 12.0;
+                    }
+
+                    // 3. Quality badge
+                    let q_txt = truncate_chars(&item.quality_badge, 18);
+                    let is_hi = item.quality_rank >= 620;
+                    let qg = ui.painter().layout_no_wrap(
+                        q_txt,
+                        FontId::monospace(9.8),
+                        if is_hi { PURE_WHITE } else { PEARL_WHITE },
+                    );
+                    let qw = qg.size().x + 12.0;
+                    let qr = Rect::from_min_size(
+                        Pos2::new(rx - qw, rr.center().y - 10.0),
+                        Vec2::new(qw, 20.0),
+                    );
+                    ui.painter().rect_filled(
+                        qr,
+                        CornerRadius::same(RADIUS_SM),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if is_hi { 28 } else { 14 }),
+                    );
+                    if is_hi {
+                        ui.painter().rect_stroke(
+                            qr,
+                            CornerRadius::same(RADIUS_SM),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().galley(
+                        Pos2::new(qr.left() + 6.0, qr.center().y - qg.size().y * 0.5),
+                        qg,
+                        if is_hi { PURE_WHITE } else { PEARL_WHITE },
+                    );
+                    rx = qr.left() - 6.0;
+
+                    // 4. "+N" alt-sources variants badge (if duplicates were collapsed)
+                    if item.alt_sources_count > 0 {
+                        let alt_txt = format!("+{}", item.alt_sources_count);
+                        let ag = ui
+                            .painter()
+                            .layout_no_wrap(alt_txt, FontId::monospace(9.5), PEARL_WHITE);
+                        let aw = ag.size().x + 10.0;
+                        let ar = Rect::from_min_size(
+                            Pos2::new(rx - aw, rr.center().y - 10.0),
+                            Vec2::new(aw, 20.0),
+                        );
+                        ui.painter().rect_filled(
+                            ar,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                        );
+                        ui.painter().galley(
+                            Pos2::new(ar.left() + 5.0, ar.center().y - ag.size().y * 0.5),
+                            ag,
+                            PEARL_WHITE,
+                        );
+                        rx = ar.left() - 6.0;
+                    }
+
+                    // 5. Source badge
+                    let src_col = match item.source {
+                        GlobalTrackSource::Local => Color32::from_rgb(122, 224, 168),
+                        GlobalTrackSource::Qobuz => Color32::from_rgb(104, 194, 255),
+                        GlobalTrackSource::Tidal => Color32::from_rgb(148, 228, 245),
+                        GlobalTrackSource::OpenSubsonic => Color32::from_rgb(185, 168, 255),
+                        GlobalTrackSource::YandexMusic => Color32::from_rgb(252, 206, 86),
+                        GlobalTrackSource::Spotify => Color32::from_rgb(76, 214, 126),
+                        GlobalTrackSource::YouTubeMusic => Color32::from_rgb(248, 114, 114),
+                    };
+                    let sg = ui.painter().layout_no_wrap(
+                        item.source.badge().to_string(),
+                        FontId::monospace(9.4),
+                        src_col,
+                    );
+                    let sw = sg.size().x + 12.0;
+                    let sr = Rect::from_min_size(
+                        Pos2::new(rx - sw, rr.center().y - 10.0),
+                        Vec2::new(sw, 20.0),
+                    );
+                    ui.painter().rect_filled(
+                        sr,
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(src_col.r(), src_col.g(), src_col.b(), 28),
+                    );
+                    ui.painter().rect_stroke(
+                        sr,
+                        CornerRadius::same(6),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(src_col.r(), src_col.g(), src_col.b(), 90),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        Pos2::new(sr.left() + 6.0, sr.center().y - sg.size().y * 0.5),
+                        sg,
+                        src_col,
+                    );
+                    rx = sr.left() - 12.0;
+
+                    // Left text column: Title + Artist · Album
+                    let txt_left = art_r.right() + 12.0;
+                    let txt_clip = Rect::from_min_max(
+                        Pos2::new(txt_left, rr.top() + 3.0),
+                        Pos2::new(rx.max(txt_left + 48.0), rr.bottom() - 3.0),
+                    );
+                    let tp = ui.painter_at(txt_clip);
+                    tp.text(
+                        Pos2::new(txt_clip.left(), rr.center().y - 9.0),
+                        Align2::LEFT_CENTER,
+                        &item.track.title,
+                        crate::ui::ui_semibold_font(if compact { 12.6 } else { 13.3 }),
+                        if is_current { accent } else { PURE_WHITE },
+                    );
+                    let subtitle = if !item.track.album.trim().is_empty()
+                        && !item.track.album.eq_ignore_ascii_case("unknown album")
+                    {
+                        format!("{} · {}", item.track.artist, item.track.album)
+                    } else {
+                        item.track.artist.clone()
+                    };
+                    tp.text(
+                        Pos2::new(txt_clip.left(), rr.center().y + 10.0),
+                        Align2::LEFT_CENTER,
+                        subtitle,
+                        FontId::proportional(if compact { 11.0 } else { 11.6 }),
+                        TEXT_SECONDARY,
+                    );
+
+                    if resp.clicked()
+                        && !add_resp.clicked()
+                        && !resp.interact_pointer_pos().is_some_and(|p| add_btn_r.contains(p))
+                    {
+                        play_req = Some(orig_idx);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(tr.ctx_play).clicked() {
+                            play_req = Some(orig_idx);
+                            ui.close_menu();
+                        }
+                        if ui.button(tr.ctx_play_next).clicked() {
+                            enqueue_req = Some((orig_idx, true));
+                            ui.close_menu();
+                        }
+                        if ui.button(tr.ctx_add_to_queue).clicked() {
+                            enqueue_req = Some((orig_idx, false));
+                            ui.close_menu();
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+                ui.add_space(24.0);
+            });
+
+        if let Some(idx) = play_req {
+            if let Some(item) = self.global_search_results.get(idx).cloned() {
+                let target_path = item.track.path.clone();
+                self.register_global_search_tracks();
+                let q_paths: Vec<PathBuf> = if item.source == GlobalTrackSource::Local {
+                    self.tracks.iter().map(|t| t.path.clone()).collect()
+                } else {
+                    filtered_indices
+                        .iter()
+                        .filter_map(|&i| self.global_search_results.get(i).map(|r| r.track.path.clone()))
+                        .collect()
+                };
+                self.play_track_from_queue(&target_path, q_paths, Some(ctx), 1.0);
+                emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+            }
+        } else if let Some((idx, play_next)) = enqueue_req {
+            if let Some(item) = self.global_search_results.get(idx).cloned() {
+                let target_path = item.track.path.clone();
+                self.register_global_search_tracks();
+                self.enqueue_track(target_path, play_next, &[], ctx);
+            }
         }
     }
 
@@ -5894,7 +8447,21 @@ impl VoidHiFiApp {
         let accent = self.current_accent();
         let bloom = self.current_bloom();
         let blur_amt = self.current_blur_amt();
-        let wheel_y = ctx.input(|i| i.raw_scroll_delta.y);
+        let inner = shell_rect.shrink(11.0);
+        let chrome_vis = self.mini_chrome_spring.pos.clamp(0.0, 1.0);
+        let show_side_lyrics = self.mini_show_lyrics && inner.width() >= 440.0;
+        let wheel_over_lyrics = show_side_lyrics
+            && ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .or_else(|| i.pointer.latest_pos())
+                    .is_some_and(|p| p.x > inner.left() + 308.0)
+            });
+        let wheel_y = if wheel_over_lyrics {
+            0.0
+        } else {
+            ctx.input(|i| i.raw_scroll_delta.y)
+        };
         if wheel_y.abs() > 0.5 {
             let delta = (wheel_y.signum() * 0.04).clamp(-0.08, 0.08);
             self.config.volume = (self.config.volume + delta).clamp(0.0, 1.0);
@@ -5918,9 +8485,6 @@ impl VoidHiFiApp {
             );
         }
 
-        let inner = shell_rect.shrink(11.0);
-        let chrome_vis = self.mini_chrome_spring.pos.clamp(0.0, 1.0);
-        let show_side_lyrics = self.mini_show_lyrics && inner.width() >= 440.0;
         let lyr_anim = self.mini_flip_spring.pos.clamp(0.0, 1.0);
         let mut fast_repaint = lyr_anim > 0.01 && lyr_anim < 0.99;
         let mut toggle_karaoke_side = false;
@@ -6102,7 +8666,7 @@ impl VoidHiFiApp {
                 if soft_icon_button_accent(
                     ui,
                     "mp3_restore_full",
-                    Icon::MiniPlayer,
+                    Icon::ExpandWindow,
                     25.0,
                     13.0,
                     false,
@@ -6582,15 +9146,17 @@ impl VoidHiFiApp {
         let accent = self.current_accent();
 
         let bar_rect = ui.max_rect();
+        let inner_h = bar_rect.height().max(24.0);
         let very_narrow = bar_rect.width() < 640.0;
         let btn_sz = if very_narrow {
-            27.0
+            26.0_f32
         } else if compact {
-            30.0
+            28.0_f32
         } else {
-            34.0
-        };
-        let win_btn_sz = if very_narrow { 25.0 } else { 28.0 };
+            30.0_f32
+        }
+        .min(inner_h);
+        let win_btn_sz = if very_narrow { 24.0_f32 } else { 28.0_f32 }.min(inner_h);
 
         let mac_traffic_pad = if cfg!(target_os = "macos") && !is_fullscreen {
             76.0_f32
@@ -6598,6 +9164,11 @@ impl VoidHiFiApp {
             0.0_f32
         };
         let in_karaoke_bar = self.center_mode == CenterMode::Karaoke;
+        let sidebar_owns_left = !in_karaoke_bar
+            && self.sidebar_open
+            && !self.config.layout.sidebar_on_right
+            && self.sidebar_spring.pos > 0.5;
+        self.top_search_rect = Rect::NOTHING;
         let show_nav_btns = !very_narrow && !in_karaoke_bar;
         let nav_btns_w = if show_nav_btns {
             (win_btn_sz + 2.0) * 2.0 + 4.0
@@ -6607,6 +9178,8 @@ impl VoidHiFiApp {
         let show_brand = !compact && !in_karaoke_bar && bar_rect.width() >= 760.0;
         let left_needed_w = if in_karaoke_bar {
             mac_traffic_pad + 112.0
+        } else if sidebar_owns_left {
+            0.0
         } else {
             mac_traffic_pad
                 + btn_sz
@@ -6622,114 +9195,123 @@ impl VoidHiFiApp {
             ),
         );
 
-        let mut left_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(left_zone)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        left_ui.set_clip_rect(left_zone.expand(4.0));
+        if left_needed_w > 0.0 {
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_zone)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            left_ui.set_clip_rect(left_zone.expand(4.0).intersect(ui.clip_rect()));
 
-        if mac_traffic_pad > 0.0 {
-            left_ui.add_space(mac_traffic_pad);
-        }
-
-        if in_karaoke_bar {
-            if soft_icon_pill_button_accent(
-                &mut left_ui,
-                "kar_back_library_pill",
-                Icon::NavBack,
-                tr.tip_tab_library,
-                Vec2::new(88.0, 27.0),
-                false,
-                false,
-                PURE_WHITE,
-                BloomCtx::off(),
-            )
-            .clicked()
-            {
-                self.switch_center_mode(CenterMode::Library);
-            }
-        } else if !(self.sidebar_open && self.sidebar_spring.pos > 0.5) {
-            if soft_icon_button_accent(
-                &mut left_ui,
-                "top_drawer_btn",
-                Icon::SidebarDrawer,
-                btn_sz,
-                15.0,
-                self.sidebar_open,
-                false,
-                accent,
-                bloom,
-            )
-            .on_hover_text(tr.tip_sidebar)
-            .clicked()
-            {
-                self.toggle_sidebar();
+            if mac_traffic_pad > 0.0 {
+                left_ui.add_space(mac_traffic_pad);
             }
 
-            if show_nav_btns {
-                let can_back = !self.nav_history.is_empty();
-                let can_fwd = !self.nav_future.is_empty();
-                let back_tip = if cfg!(target_os = "macos") {
-                    format!("{} (⌘[)", tr.tip_nav_back)
-                } else {
-                    format!("{} (Alt+←)", tr.tip_nav_back)
-                };
-                let fwd_tip = if cfg!(target_os = "macos") {
-                    format!("{} (⌘])", tr.tip_nav_forward)
-                } else {
-                    format!("{} (Alt+→)", tr.tip_nav_forward)
-                };
-                if soft_icon_button_accent(
+            if in_karaoke_bar {
+                if soft_icon_pill_button_accent(
                     &mut left_ui,
-                    "top_nav_back",
+                    "kar_back_library_pill",
                     Icon::NavBack,
-                    win_btn_sz,
-                    12.5,
+                    tr.tip_tab_library,
+                    Vec2::new(88.0, win_btn_sz),
                     false,
-                    !can_back,
-                    accent,
+                    false,
+                    PURE_WHITE,
                     BloomCtx::off(),
                 )
-                .on_hover_text(back_tip)
                 .clicked()
-                    && can_back
                 {
-                    self.navigate_history_step(true, ctx);
+                    self.switch_center_mode(CenterMode::Library);
                 }
+            } else {
                 if soft_icon_button_accent(
                     &mut left_ui,
-                    "top_nav_fwd",
-                    Icon::NavForward,
-                    win_btn_sz,
-                    12.5,
+                    "top_drawer_btn",
+                    Icon::SidebarDrawer,
+                    btn_sz,
+                    15.0,
+                    self.sidebar_open,
                     false,
-                    !can_fwd,
                     accent,
-                    BloomCtx::off(),
+                    bloom,
                 )
-                .on_hover_text(fwd_tip)
+                .on_hover_text(tr.tip_sidebar)
                 .clicked()
-                    && can_fwd
                 {
-                    self.navigate_history_step(false, ctx);
+                    self.toggle_sidebar();
                 }
-            }
 
-            if show_brand {
-                left_ui.add_space(4.0);
-                left_ui.label(
-                    RichText::new("VOID")
-                        .size(13.5)
-                        .strong()
-                        .color(Color32::from_gray(210)),
-                );
+                if show_nav_btns {
+                    let can_back = !self.nav_history.is_empty();
+                    let can_fwd = !self.nav_future.is_empty();
+                    let back_tip = if cfg!(target_os = "macos") {
+                        format!("{} (⌘[)", tr.tip_nav_back)
+                    } else {
+                        format!("{} (Alt+←)", tr.tip_nav_back)
+                    };
+                    let fwd_tip = if cfg!(target_os = "macos") {
+                        format!("{} (⌘])", tr.tip_nav_forward)
+                    } else {
+                        format!("{} (Alt+→)", tr.tip_nav_forward)
+                    };
+                    if soft_icon_button_accent_enabled(
+                        &mut left_ui,
+                        "top_nav_back",
+                        Icon::NavBack,
+                        win_btn_sz,
+                        12.5,
+                        false,
+                        false,
+                        can_back,
+                        accent,
+                        BloomCtx::off(),
+                    )
+                    .on_hover_text(back_tip)
+                    .clicked()
+                        && can_back
+                    {
+                        self.navigate_history_step(true, ctx);
+                    }
+                    if soft_icon_button_accent_enabled(
+                        &mut left_ui,
+                        "top_nav_fwd",
+                        Icon::NavForward,
+                        win_btn_sz,
+                        12.5,
+                        false,
+                        false,
+                        can_fwd,
+                        accent,
+                        BloomCtx::off(),
+                    )
+                    .on_hover_text(fwd_tip)
+                    .clicked()
+                        && can_fwd
+                    {
+                        self.navigate_history_step(false, ctx);
+                    }
+                }
+
+                if show_brand {
+                    left_ui.add_space(4.0);
+                    left_ui.label(
+                        RichText::new("VOID")
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_gray(210)),
+                    );
+                }
             }
         }
 
         // Right Zone gets remaining space after Left Zone so controls NEVER collide!
+        let right_zone_left = if left_needed_w > 0.0 {
+            left_zone.right() + 6.0
+        } else {
+            bar_rect.left()
+        };
         let right_zone = Rect::from_min_max(
-            Pos2::new(left_zone.right() + 6.0, bar_rect.top()),
+            Pos2::new(right_zone_left, bar_rect.top()),
             bar_rect.max,
         );
         let mut right_used_left = right_zone.right();
@@ -6740,7 +9322,7 @@ impl VoidHiFiApp {
                     .max_rect(right_zone)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            right_ui.set_clip_rect(right_zone.expand(2.0));
+            right_ui.set_clip_rect(right_zone.expand(2.0).intersect(ui.clip_rect()));
 
             if !cfg!(target_os = "macos") {
                 let (cl_r, cl_resp) =
@@ -6922,18 +9504,14 @@ impl VoidHiFiApp {
                                 ui.set_min_width(190.0);
                                 let is_def = self.config.output_device_name.is_none();
                                 if ui.selectable_label(is_def, "System Default").clicked() {
-                                    self.config.output_device_name = None;
-                                    self.audio.set_output_device(None);
-                                    self.config.save();
+                                    self.apply_output_device_selection(None);
                                     ui.memory_mut(|m| m.close_popup());
                                 }
                                 let devs = self.available_output_devices.clone();
                                 for d in devs {
                                     let sel = self.config.output_device_name.as_deref() == Some(d.as_str());
                                     if ui.selectable_label(sel, &d).clicked() {
-                                        self.config.output_device_name = Some(d.clone());
-                                        self.audio.set_output_device(Some(d));
-                                        self.config.save();
+                                        self.apply_output_device_selection(Some(d));
                                         ui.memory_mut(|m| m.close_popup());
                                     }
                                 }
@@ -6941,31 +9519,7 @@ impl VoidHiFiApp {
                         );
                     }
 
-                    if right_ui.available_width() > 190.0 {
-                        right_ui.add_space(4.0);
-                        let prev_tab = self.karaoke_right_tab;
-                        if let Some(clicked_idx) = paint_segmented_capsule(
-                            &mut right_ui,
-                            "kar_right_seg",
-                            &["Lyrics", "Up next", "Details"],
-                            self.karaoke_right_tab.index(),
-                            &mut self.karaoke_tab_spring,
-                            false,
-                            27.0,
-                        ) {
-                            let next_tab = match clicked_idx {
-                                0 => KaraokeRightTab::Lyrics,
-                                1 => KaraokeRightTab::UpNext,
-                                _ => KaraokeRightTab::Details,
-                            };
-                            if next_tab != prev_tab {
-                                let dir = if next_tab.index() > prev_tab.index() { 9.0 } else { -9.0 };
-                                self.karaoke_right_tab = next_tab;
-                                self.karaoke_pane_slide_spring.pos = dir;
-                                self.karaoke_pane_slide_spring.target = 0.0;
-                            }
-                        }
-                    }
+                    // Centered [Lyrics | Up next | Details] pill is drawn below in the horizontal center of the bar!
                 }
                 _ => {
                     if self.center_mode == CenterMode::Lyrics && right_ui.available_width() > 30.0 {
@@ -6989,13 +9543,47 @@ impl VoidHiFiApp {
                         right_ui.add_space(4.0);
                     }
 
-                    // Unified Search pill at the top window bar next to window controls
-                    if right_ui.available_width() > 120.0 {
-                        let sr_w = if compact { 156.0_f32 } else { 216.0_f32 }
+                    // Command Palette (Ctrl+K) quick trigger
+                    if right_ui.available_width() > 32.0 {
+                        if soft_icon_button_accent(
+                            &mut right_ui,
+                            "top_cmd_palette_btn",
+                            Icon::Command,
+                            win_btn_sz,
+                            13.0,
+                            self.show_command_palette,
+                            false,
+                            accent,
+                            bloom,
+                        )
+                        .on_hover_text(if self.config.language == Language::Ru {
+                            "Палитра команд и поиск (Ctrl+K)"
+                        } else {
+                            "Command Palette & Quick Search (Ctrl+K)"
+                        })
+                        .clicked()
+                        {
+                            if self.show_command_palette {
+                                self.show_command_palette = false;
+                            } else {
+                                self.open_command_palette(ctx);
+                            }
+                            emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                        }
+                        right_ui.add_space(4.0);
+                    }
+
+                    // Unified Global Search pill at the top window bar (works from ANY screen with live dropdown!)
+                    if !matches!(self.center_mode, CenterMode::Settings | CenterMode::Search)
+                        && right_ui.available_width() > 120.0
+                    {
+                        let sr_w = if compact { 164.0_f32 } else { 232.0_f32 }
                             .min((right_ui.available_width() - 16.0).max(110.0));
-                        let sr_h = 26.0_f32;
+                        let sr_h = win_btn_sz;
+                        let sr_cr = CornerRadius::same((sr_h * 0.5).round() as u8);
                         let (sr_rect, _) =
                             right_ui.allocate_exact_size(Vec2::new(sr_w, sr_h), Sense::hover());
+                        self.top_search_rect = sr_rect;
                         let search_id = egui::Id::new("void_top_search_input");
                         let sr_focused = right_ui.ctx().memory(|m| m.has_focus(search_id));
                         let sr_foc_t = right_ui.ctx().animate_bool_with_time_and_easing(
@@ -7012,13 +9600,13 @@ impl VoidHiFiApp {
                         if sr_fill_a > 0 {
                             right_ui.painter().rect_filled(
                                 sr_rect,
-                                CornerRadius::same(13),
+                                sr_cr,
                                 Color32::from_rgba_unmultiplied(12, 12, 22, sr_fill_a),
                             );
                         }
                         right_ui.painter().rect_stroke(
                             sr_rect,
-                            CornerRadius::same(13),
+                            sr_cr,
                             Stroke::new(
                                 1.0_f32,
                                 Color32::from_rgba_unmultiplied(
@@ -7067,8 +9655,7 @@ impl VoidHiFiApp {
                                     && i.pointer.interact_pos().is_some_and(|p| sr_rect.contains(p))
                             });
                         if clr_clicked || rmb_clear {
-                            self.search_query.clear();
-                            self.cached_visible_key = 0;
+                            self.clear_global_search();
                             emit_ui_sfx(right_ui.ctx(), UiSoundKind::KeyBackspace);
                         }
                         let ed_r = Rect::from_min_max(
@@ -7085,7 +9672,7 @@ impl VoidHiFiApp {
                                 .max_rect(ed_r)
                                 .layout(Layout::left_to_right(Align::Center)),
                         );
-                        ed_ui.set_clip_rect(ed_r);
+                        ed_ui.set_clip_rect(ed_r.intersect(right_ui.clip_rect()));
                         let prev_c = self.search_query.chars().count();
                         let ed_resp = ed_ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
@@ -7101,8 +9688,7 @@ impl VoidHiFiApp {
                                 .desired_width(ed_r.width()),
                         );
                         if ed_resp.secondary_clicked() && !self.search_query.is_empty() {
-                            self.search_query.clear();
-                            self.cached_visible_key = 0;
+                            self.clear_global_search();
                             emit_ui_sfx(ed_ui.ctx(), UiSoundKind::KeyBackspace);
                         }
                         if ed_resp.changed() {
@@ -7112,19 +9698,17 @@ impl VoidHiFiApp {
                             } else if new_c < prev_c {
                                 emit_ui_sfx(ed_ui.ctx(), UiSoundKind::KeyBackspace);
                             }
-                            if !self.search_query.is_empty() && self.center_mode != CenterMode::Library
-                            {
-                                self.switch_center_mode(CenterMode::Library);
-                            }
-                            self.cached_visible_key = 0;
+                            self.trigger_global_search(true, false);
+                        }
+                        if ed_resp.gained_focus() && !self.search_query.trim().is_empty() {
+                            self.open_global_search_dropdown();
                         }
                         if self.focus_search_next_frame {
                             ed_resp.request_focus();
                             self.focus_search_next_frame = false;
                         }
                         if ed_resp.has_focus() && ed_ui.input(|i| i.key_pressed(Key::Escape)) {
-                            self.search_query.clear();
-                            self.cached_visible_key = 0;
+                            self.clear_global_search();
                             ed_resp.surrender_focus();
                         }
                     }
@@ -7134,40 +9718,121 @@ impl VoidHiFiApp {
             right_used_left = right_ui.min_rect().left();
         }
 
-        // Window Drag Area strictly occupies the unoccupied space between Left & Right controls!
-        let drag_rect = Rect::from_min_max(
-            Pos2::new(left_zone.right(), bar_rect.top()),
-            Pos2::new((right_used_left - 4.0).max(left_zone.right() + 8.0), bar_rect.bottom()),
-        );
-        if drag_rect.width() > 6.0 {
-            let drag_resp =
-                ui.interact(drag_rect, ui.id().with("top_window_drag_zone"), Sense::click_and_drag());
-            if drag_resp.dragged_by(PointerButton::Primary) && !is_fullscreen {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        // Centered [Lyrics | Up next | Details] segmented switcher in Karaoke top bar
+        let mut center_seg_rect: Option<Rect> = None;
+        if in_karaoke_bar {
+            let labels = ["Lyrics", "Up next", "Details"];
+            let seg_font = crate::ui::ui_semibold_font(12.2);
+            let seg_w: f32 = labels
+                .iter()
+                .map(|lbl| {
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap((*lbl).to_string(), seg_font.clone(), PURE_WHITE);
+                    (g.size().x + 22.0).max(52.0)
+                })
+                .sum::<f32>()
+                + 2.0 * ((labels.len() - 1) as f32)
+                + 6.0;
+            let avail_left = left_zone.right() + 8.0;
+            let avail_right = (right_used_left - 8.0).min(bar_rect.right());
+            if avail_right - avail_left >= seg_w {
+                let seg_left = (bar_rect.center().x - seg_w * 0.5)
+                    .clamp(avail_left, (avail_right - seg_w).max(avail_left));
+                let seg_r = Rect::from_min_size(
+                    Pos2::new(seg_left, bar_rect.center().y - 13.5),
+                    Vec2::new(seg_w, 27.0),
+                );
+                let mut seg_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(seg_r)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                seg_ui.set_clip_rect(seg_r.expand(4.0).intersect(ui.clip_rect()));
+                let prev_tab = self.karaoke_right_tab;
+                if let Some(clicked_idx) = paint_segmented_capsule(
+                    &mut seg_ui,
+                    "kar_right_seg",
+                    &labels,
+                    self.karaoke_right_tab.index(),
+                    &mut self.karaoke_tab_spring,
+                    false,
+                    27.0,
+                ) {
+                    let next_tab = match clicked_idx {
+                        0 => KaraokeRightTab::Lyrics,
+                        1 => KaraokeRightTab::UpNext,
+                        _ => KaraokeRightTab::Details,
+                    };
+                    if next_tab != prev_tab {
+                        let dir = if next_tab.index() > prev_tab.index() { 9.0 } else { -9.0 };
+                        self.karaoke_right_tab = next_tab;
+                        self.karaoke_pane_slide_spring.pos = dir;
+                        self.karaoke_pane_slide_spring.target = 0.0;
+                    }
+                }
+                center_seg_rect = Some(seg_r);
             }
-            if drag_resp.double_clicked() {
-                if is_fullscreen {
-                    self.set_fullscreen_safe(ctx, false, is_maximized);
-                } else {
-                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+        }
+
+        // Window Drag Area strictly occupies the unoccupied space between Left, Center & Right controls!
+        let drag_left = if left_needed_w > 0.0 {
+            left_zone.right() + 4.0
+        } else {
+            bar_rect.left()
+        };
+        let drag_right = (right_used_left - 4.0).min(bar_rect.right());
+        let drag_spans: [(f32, f32, &str); 2] = if let Some(cr) = center_seg_rect {
+            [
+                (drag_left, (cr.left() - 4.0).min(drag_right), "top_window_drag_zone_l"),
+                ((cr.right() + 4.0).max(drag_left), drag_right, "top_window_drag_zone_r"),
+            ]
+        } else {
+            [(drag_left, drag_right, "top_window_drag_zone"), (0.0, 0.0, "")]
+        };
+        for (dl, dr, id_name) in drag_spans {
+            if !id_name.is_empty() && dr - dl >= 20.0 {
+                let drag_rect = Rect::from_min_max(
+                    Pos2::new(dl, bar_rect.top()),
+                    Pos2::new(dr, bar_rect.bottom()),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.id().with(id_name),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.dragged_by(PointerButton::Primary) && !is_fullscreen {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    if is_fullscreen {
+                        self.set_fullscreen_safe(ctx, false, is_maximized);
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                    }
                 }
             }
         }
     }
 
-    fn draw_redesigned_sidebar(&mut self, ui: &mut Ui, compact: bool) {
+    fn draw_redesigned_sidebar(&mut self, ui: &mut Ui, compact: bool, raw_top_h: f32) {
         let tr = self.config.language.tr();
         let blur_amt = self.current_blur_amt();
         let bloom = self.current_bloom();
         let accent = self.current_accent();
 
-        // Top 30px integrated sidebar header (VOID + Sidebar toggle + Back/Fwd; drag horizontally to dock Left/Right)
+        // Integrated sidebar header vertically aligned with the top window bar
         {
-            let hdr_h = 30.0_f32;
+            let hdr_h = (raw_top_h - 8.0).max(28.0);
             let (hdr_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), hdr_h), Sense::hover());
+            let title_left_pad = if cfg!(target_os = "macos") && !self.config.layout.sidebar_on_right {
+                72.0_f32
+            } else {
+                4.0_f32
+            };
             ui.painter().text(
-                Pos2::new(hdr_r.left() + 4.0, hdr_r.center().y),
+                Pos2::new(hdr_r.left() + title_left_pad, hdr_r.center().y),
                 Align2::LEFT_CENTER,
                 "VOID",
                 crate::ui::ui_semibold_font(12.5),
@@ -7197,7 +9862,7 @@ impl VoidHiFiApp {
             {
                 self.toggle_sidebar();
             }
-            if soft_icon_button_accent(
+            if soft_icon_button_accent_enabled(
                 &mut hdr_ui,
                 "sb_top_fwd",
                 Icon::NavForward,
@@ -7205,6 +9870,7 @@ impl VoidHiFiApp {
                 11.0,
                 false,
                 false,
+                can_fwd,
                 accent,
                 BloomCtx::off(),
             )
@@ -7214,7 +9880,7 @@ impl VoidHiFiApp {
             {
                 self.navigate_history_step(false, ui.ctx());
             }
-            if soft_icon_button_accent(
+            if soft_icon_button_accent_enabled(
                 &mut hdr_ui,
                 "sb_top_back",
                 Icon::NavBack,
@@ -7222,6 +9888,7 @@ impl VoidHiFiApp {
                 11.0,
                 false,
                 false,
+                can_back,
                 accent,
                 BloomCtx::off(),
             )
@@ -7236,7 +9903,10 @@ impl VoidHiFiApp {
 
         let full_sb = ui.max_rect();
         let body_top = ui.cursor().top();
-        let bot_h = 60.0_f32;
+        let row_h = if compact { 29.0_f32 } else { 33.0_f32 };
+        let s_row_h = if compact { 27.0_f32 } else { 30.0_f32 };
+        let bot_pad = 4.0_f32;
+        let bot_h = 6.0 + s_row_h + 4.0 + row_h + bot_pad;
         let bot_rect = Rect::from_min_max(
             Pos2::new(full_sb.left(), (full_sb.bottom() - bot_h).max(body_top + 48.0)),
             full_sb.max,
@@ -7295,6 +9965,7 @@ impl VoidHiFiApp {
                 SidebarTabId::AllTracks => {
                     self.center_mode == CenterMode::Library && self.nav_tab == NavTab::AllTracks
                 }
+                SidebarTabId::Search => self.center_mode == CenterMode::Search,
                 SidebarTabId::Albums => {
                     self.center_mode == CenterMode::Library && self.nav_tab == NavTab::Albums
                 }
@@ -7336,9 +10007,7 @@ impl VoidHiFiApp {
         let released_now = ui.ctx().input(|i| i.pointer.any_released());
         let sb_op = self.config.ui_prefs.panel_opacity.clamp(0.0, 1.0);
 
-        let row_h = if compact { 29.0_f32 } else { 33.0_f32 };
         let row_gap = 3.0_f32;
-        let s_row_h = if compact { 27.0_f32 } else { 30.0_f32 };
         let s_row_gap = 3.0_f32;
         let sb_tint = lerp_color32(PURE_WHITE, accent, 0.24);
         let hidden_tab_labels: Vec<&'static str> = hidden_tabs
@@ -7356,6 +10025,11 @@ impl VoidHiFiApp {
             .auto_shrink([false, false])
             .show(&mut body_ui, |ui| {
                 crate::ui::apply_anchored_mid_pan(ui, "sb_full_body_scroll");
+                // Unified sliding selection pill background slot across Library <-> Smart Playlists <-> User Playlists!
+                let content_top = ui.cursor().top();
+                let unified_pill_slot = ui.painter().add(egui::Shape::Noop);
+                let mut active_pill_target: Option<(f32, f32, f32, f32)> = None;
+
                 // Section 1: Library & Views (collapsible + restorable hidden items)
                 let (lib_toggled, lib_restore_idx) = draw_collapsible_section_header(
                     ui,
@@ -7365,6 +10039,7 @@ impl VoidHiFiApp {
                     accent,
                     &hidden_tab_labels,
                     tr.ctx_tab_show_hidden,
+                    0.0,
                 );
                 if lib_toggled {
                     save_collapse_cfg = true;
@@ -7381,42 +10056,6 @@ impl VoidHiFiApp {
                 let (nav_block_rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), block_h), Sense::hover());
 
-                if active_nav_idx.is_some() {
-                    let py = nav_block_rect.top() + self.sidebar_pill_spring.pos * (row_h + row_gap);
-                    let pill_rect = Rect::from_min_size(
-                        Pos2::new(nav_block_rect.left(), py),
-                        Vec2::new(nav_block_rect.width(), row_h),
-                    );
-                    let active_fill = Color32::from_rgba_unmultiplied(
-                        sb_tint.r(),
-                        sb_tint.g(),
-                        sb_tint.b(),
-                        (20.0 + sb_op * 14.0).round() as u8,
-                    );
-                    let active_rim = Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 + sb_op * 16.0).round() as u8),
-                    );
-                    draw_motion_blurred_rect(
-                        ui.painter(),
-                        pill_rect,
-                        10,
-                        active_fill,
-                        active_rim,
-                        Vec2::new(0.0, self.sidebar_pill_spring.vel * (row_h + row_gap)),
-                        blur_amt,
-                    );
-                    let ind_h = row_h * 0.50;
-                    let ind_r = Rect::from_min_size(
-                        Pos2::new(pill_rect.left() + 3.0, pill_rect.center().y - ind_h * 0.5),
-                        Vec2::new(3.0, ind_h),
-                    );
-                    if bloom.is_on() {
-                        paint_gaussian_bloom(ui.painter(), bloom.tex, ind_r.expand(2.0), accent, bloom.strength * 0.45);
-                    }
-                    ui.painter().rect_filled(ind_r, CornerRadius::same(2), accent);
-                }
-
                 for (i, &tab_id) in visible_tabs.iter().enumerate() {
                     let (icon, label) = sidebar_tab_meta(tab_id, tr);
                     let y = nav_block_rect.top() + (i as f32) * (row_h + row_gap);
@@ -7432,6 +10071,9 @@ impl VoidHiFiApp {
                         .on_hover_cursor(CursorIcon::PointingHand);
 
                     let is_sel = active_nav_idx == Some(i);
+                    if is_sel {
+                        active_pill_target = Some((r.top() - content_top, r.height(), r.left(), r.width()));
+                    }
                     let is_dragging_me = self.dragging_sidebar_tab == Some(tab_id);
                     let hov_t = ui.ctx().animate_bool_with_time_and_easing(
                         ui.make_persistent_id(("sb_tab_hov", tab_id)),
@@ -7464,12 +10106,16 @@ impl VoidHiFiApp {
                         );
                     }
 
-                    let dist = if active_nav_idx.is_some() {
-                        (self.sidebar_pill_spring.pos - (i as f32)).abs().clamp(0.0, 1.0)
+                    let active_t = if is_sel {
+                        if self.sidebar_pill_primed {
+                            let pill_cy = content_top + self.sidebar_pill_y_spring.pos + self.sidebar_pill_h_spring.pos * 0.5;
+                            1.0 - ((pill_cy - r.center().y).abs() / (row_h + row_gap)).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
                     } else {
-                        1.0
+                        0.0
                     };
-                    let active_t = 1.0 - dist;
                     let fg = if is_dragging_me {
                         Color32::from_rgba_unmultiplied(220, 220, 232, 110)
                     } else {
@@ -7594,6 +10240,7 @@ impl VoidHiFiApp {
                     accent,
                     &hidden_smart_labels,
                     tr.ctx_tab_show_hidden,
+                    0.0,
                 );
                 if sm_toggled {
                     save_collapse_cfg = true;
@@ -7633,10 +10280,24 @@ impl VoidHiFiApp {
                             egui::emath::easing::cubic_out,
                         );
 
+                        if is_sel {
+                            active_pill_target = Some((r.top() - content_top, r.height(), r.left(), r.width()));
+                        }
+                        let smart_active_t = if is_sel {
+                            if self.sidebar_pill_primed {
+                                let pill_cy = content_top + self.sidebar_pill_y_spring.pos + self.sidebar_pill_h_spring.pos * 0.5;
+                                1.0 - ((pill_cy - r.center().y).abs() / (s_row_h + s_row_gap)).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            0.0
+                        };
+
                         if is_dragging_me {
                             ui.painter().rect(
                                 r,
-                                CornerRadius::same(9),
+                                CornerRadius::same(10),
                                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
                                 Stroke::new(
                                     1.0_f32,
@@ -7644,56 +10305,35 @@ impl VoidHiFiApp {
                                 ),
                                 egui::StrokeKind::Inside,
                             );
-                        } else if is_sel {
+                        } else if s_hov > 0.01 && !is_sel {
                             ui.painter().rect_filled(
                                 r,
-                                CornerRadius::same(9),
-                                Color32::from_rgba_unmultiplied(
-                                    sb_tint.r(),
-                                    sb_tint.g(),
-                                    sb_tint.b(),
-                                    (20.0 + sb_op * 14.0).round() as u8,
-                                ),
-                            );
-                            ui.painter().rect_stroke(
-                                r,
-                                CornerRadius::same(9),
-                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
-                                egui::StrokeKind::Inside,
-                            );
-                            let ind_h = s_row_h * 0.48;
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(
-                                    Pos2::new(r.left() + 3.0, r.center().y - ind_h * 0.5),
-                                    Vec2::new(3.0, ind_h),
-                                ),
-                                CornerRadius::same(2),
-                                accent,
-                            );
-                        } else if s_hov > 0.01 {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(9),
+                                CornerRadius::same(10),
                                 Color32::from_rgba_unmultiplied(255, 255, 255, (s_hov * 14.0) as u8),
                             );
                         }
 
                         let fg = if is_dragging_me {
                             Color32::from_rgba_unmultiplied(220, 220, 232, 110)
-                        } else if is_sel {
-                            PURE_WHITE
                         } else {
-                            lerp_color32(Color32::from_rgba_unmultiplied(210, 214, 228, 206), PEARL_WHITE, s_hov)
+                            let off_c = lerp_color32(Color32::from_rgba_unmultiplied(210, 214, 228, 206), PEARL_WHITE, s_hov);
+                            lerp_color32(off_c, PURE_WHITE, smart_active_t)
                         };
+                        let shift_x = s_hov * 1.5 + smart_active_t * 2.0;
                         let chip_r = Rect::from_center_size(
-                            Pos2::new(r.left() + 17.0, r.center().y),
+                            Pos2::new(r.left() + 17.0 + shift_x, r.center().y),
                             Vec2::splat(if compact { 19.0 } else { 20.0 }),
                         );
                         ui.painter().rect_filled(
                             chip_r,
                             CornerRadius::same(6),
-                            if is_sel {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40)
+                            if smart_active_t > 0.1 {
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    (10.0 + smart_active_t * 34.0).round() as u8,
+                                )
                             } else {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, (8.0 + s_hov * 12.0).round() as u8)
                             },
@@ -7760,40 +10400,62 @@ impl VoidHiFiApp {
 
                 ui.add_space(10.0);
 
-                // Section 3: Playlists
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr.playlists)
-                            .size(10.8)
-                            .color(Color32::from_rgba_unmultiplied(195, 198, 220, 155)),
+                // Section 3: Playlists (unified collapsible header + right '+' button)
+                let pl_hdr_min = ui.cursor().min;
+                let pl_hdr_w = ui.available_width();
+                let (pl_toggled, _) = draw_collapsible_section_header(
+                    ui,
+                    "sb_hdr_playlists",
+                    tr.playlists,
+                    &mut self.config.sidebar_playlists_collapsed,
+                    accent,
+                    &[],
+                    tr.ctx_tab_show_hidden,
+                    26.0,
+                );
+                if pl_toggled {
+                    save_collapse_cfg = true;
+                }
+                {
+                    let plus_r = Rect::from_min_size(
+                        Pos2::new(pl_hdr_min.x + pl_hdr_w - 22.0, pl_hdr_min.y),
+                        Vec2::new(22.0, 22.0),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let add_pl_resp = soft_icon_button_accent(
-                            ui,
-                            "sb_add_pl",
-                            Icon::Plus,
-                            24.0,
-                            11.5,
-                            self.creating_playlist || self.dragging_track.is_some(),
-                            false,
-                            accent,
-                            bloom,
-                        );
-                        if self.dragging_track.is_some()
-                            && add_pl_resp.hovered()
-                            && ui.ctx().input(|i| i.pointer.any_released())
-                        {
-                            if let Some(dragged) = self.dragging_track.take() {
-                                let new_id = self.config.create_playlist(String::new());
-                                self.config.add_track_to_playlist(&new_id, dragged.path);
-                                self.cached_visible_key = 0;
-                                emit_ui_sfx(ui.ctx(), UiSoundKind::ToggleOn);
-                            }
-                        } else if add_pl_resp.clicked() {
-                            self.creating_playlist = !self.creating_playlist;
+                    let mut plus_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(plus_r)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    let add_pl_resp = soft_icon_button_accent(
+                        &mut plus_ui,
+                        "sb_add_pl",
+                        Icon::Plus,
+                        22.0,
+                        11.0,
+                        self.creating_playlist || self.dragging_track.is_some(),
+                        false,
+                        accent,
+                        bloom,
+                    );
+                    if self.dragging_track.is_some()
+                        && add_pl_resp.hovered()
+                        && ui.ctx().input(|i| i.pointer.any_released())
+                    {
+                        if let Some(dragged) = self.dragging_track.take() {
+                            let new_id = self.config.create_playlist(String::new());
+                            self.config.add_track_to_playlist(&new_id, dragged.path);
+                            self.config.sidebar_playlists_collapsed = false;
+                            self.cached_visible_key = 0;
+                            emit_ui_sfx(ui.ctx(), UiSoundKind::ToggleOn);
                         }
-                    });
-                });
+                    } else if add_pl_resp.clicked() {
+                        self.creating_playlist = !self.creating_playlist;
+                        if self.creating_playlist && self.config.sidebar_playlists_collapsed {
+                            self.config.sidebar_playlists_collapsed = false;
+                            save_collapse_cfg = true;
+                        }
+                    }
+                }
 
                 if self.creating_playlist {
                     ui.add_space(3.0);
@@ -7837,6 +10499,7 @@ impl VoidHiFiApp {
                 }
 
                 ui.add_space(4.0);
+                if !self.config.sidebar_playlists_collapsed {
                 if self.config.playlists.is_empty() {
                     ui.label(RichText::new(tr.no_playlists).size(11.0).color(TEXT_DIM));
                 }
@@ -7861,43 +10524,11 @@ impl VoidHiFiApp {
                     );
 
                     if selected {
-                        if bloom.is_on() {
-                            paint_gaussian_bloom(
-                                ui.painter(),
-                                bloom.tex,
-                                row_r,
-                                accent,
-                                bloom.strength * 0.24,
-                            );
-                        }
-                        ui.painter().rect_filled(
-                            row_r,
-                            CornerRadius::same(9),
-                            Color32::from_rgba_unmultiplied(
-                                accent.r(),
-                                accent.g(),
-                                accent.b(),
-                                36,
-                            ),
-                        );
-                        ui.painter().rect_stroke(
-                            row_r,
-                            CornerRadius::same(9),
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(
-                                    accent.r(),
-                                    accent.g(),
-                                    accent.b(),
-                                    96,
-                                ),
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
+                        active_pill_target = Some((row_r.top() - content_top, row_r.height(), row_r.left(), row_r.width()));
                     } else if hov_t > 0.01 {
                         ui.painter().rect_filled(
                             row_r,
-                            CornerRadius::same(9),
+                            CornerRadius::same(10),
                             Color32::from_rgba_unmultiplied(255, 255, 255, (hov_t * 16.0) as u8),
                         );
                     }
@@ -7980,6 +10611,7 @@ impl VoidHiFiApp {
                             } else if cov_r.contains(pos) && selected {
                                 pick_cover_for_pl = Some(pl.id.clone());
                             } else {
+                                self.global_search_open = false;
                                 self.push_nav_history();
                                 self.nav_tab = target_tab;
                                 self.center_mode = CenterMode::Library;
@@ -8045,6 +10677,71 @@ impl VoidHiFiApp {
                         }
                     }
                     ui.add_space(2.0);
+                }
+                }
+
+                // Paint the single unified spring-animated sidebar selection pill across ALL sections!
+                if let Some((rel_y, target_h, pill_left, pill_w)) = active_pill_target {
+                    if !self.sidebar_pill_primed {
+                        self.sidebar_pill_y_spring.pos = rel_y;
+                        self.sidebar_pill_y_spring.target = rel_y;
+                        self.sidebar_pill_y_spring.vel = 0.0;
+                        self.sidebar_pill_h_spring.pos = target_h;
+                        self.sidebar_pill_h_spring.target = target_h;
+                        self.sidebar_pill_h_spring.vel = 0.0;
+                        self.sidebar_pill_primed = true;
+                    } else {
+                        self.sidebar_pill_y_spring.target = rel_y;
+                        self.sidebar_pill_h_spring.target = target_h;
+                    }
+                    let py = content_top + self.sidebar_pill_y_spring.pos;
+                    let ph = self.sidebar_pill_h_spring.pos.clamp(24.0, 48.0);
+                    let pill_rect = Rect::from_min_size(Pos2::new(pill_left, py), Vec2::new(pill_w, ph));
+                    let active_fill = Color32::from_rgba_unmultiplied(
+                        sb_tint.r(),
+                        sb_tint.g(),
+                        sb_tint.b(),
+                        (20.0 + sb_op * 14.0).round() as u8,
+                    );
+                    let active_rim = Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 + sb_op * 16.0).round() as u8),
+                    );
+                    let mut shapes = Vec::with_capacity(6);
+                    let vel_y = self.sidebar_pill_y_spring.vel;
+                    let smear = (vel_y.abs() * 0.012 * blur_amt).clamp(0.0, 22.0);
+                    if smear > 1.2 {
+                        let sgn = vel_y.signum();
+                        for step in [1.0_f32, 0.55_f32] {
+                            let trail_r = pill_rect.translate(Vec2::new(0.0, -sgn * smear * step));
+                            shapes.push(egui::Shape::rect_filled(
+                                trail_r,
+                                CornerRadius::same(10),
+                                Color32::from_rgba_unmultiplied(
+                                    active_fill.r(),
+                                    active_fill.g(),
+                                    active_fill.b(),
+                                    ((active_fill.a() as f32) * 0.28 * (1.2 - step)).round() as u8,
+                                ),
+                            ));
+                        }
+                    }
+                    shapes.push(egui::Shape::rect_filled(pill_rect, CornerRadius::same(10), active_fill));
+                    shapes.push(egui::Shape::rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(10),
+                        active_rim,
+                        egui::StrokeKind::Inside,
+                    ));
+                    let ind_h = ph * 0.50;
+                    let ind_r = Rect::from_min_size(
+                        Pos2::new(pill_rect.left() + 3.0, pill_rect.center().y - ind_h * 0.5),
+                        Vec2::new(3.0, ind_h),
+                    );
+                    shapes.push(egui::Shape::rect_filled(ind_r, CornerRadius::same(2), accent));
+                    ui.painter().set(unified_pill_slot, egui::Shape::Vec(shapes));
+                } else {
+                    self.sidebar_pill_primed = false;
                 }
             });
 
@@ -8126,6 +10823,7 @@ impl VoidHiFiApp {
             emit_ui_sfx(ui.ctx(), UiSoundKind::ToggleOn);
         }
         if let Some(tab_id) = tab_action_activate {
+            self.global_search_open = false;
             self.push_nav_history();
             let prev_tab = self.nav_tab.clone();
             match tab_id {
@@ -8135,6 +10833,12 @@ impl VoidHiFiApp {
                         self.trigger_stage_transition(-9.0);
                     }
                     self.switch_center_mode(CenterMode::Library);
+                }
+                SidebarTabId::Search => {
+                    if self.search_query.trim().is_empty() {
+                        self.focus_search_page_next_frame = true;
+                    }
+                    self.switch_center_mode(CenterMode::Search);
                 }
                 SidebarTabId::Albums => {
                     self.nav_tab = NavTab::Albums;
@@ -8177,6 +10881,7 @@ impl VoidHiFiApp {
             emit_ui_sfx(ui.ctx(), UiSoundKind::TabSwitch);
         }
         if let Some(kind) = smart_activate {
+            self.global_search_open = false;
             self.push_nav_history();
             self.center_mode = CenterMode::Library;
             self.nav_tab = NavTab::Smart(kind);
@@ -8190,6 +10895,7 @@ impl VoidHiFiApp {
             emit_ui_sfx(ui.ctx(), UiSoundKind::ToggleOn);
         }
         if let Some(pl) = playlist_to_edit {
+            self.global_search_open = false;
             self.push_nav_history();
             self.nav_tab = NavTab::Playlist(pl.id.clone());
             self.center_mode = CenterMode::Library;
@@ -8238,9 +10944,10 @@ impl VoidHiFiApp {
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
         );
 
+        let chip_s = if compact { 20.0_f32 } else { 22.0_f32 };
         let add_row = Rect::from_min_size(
-            Pos2::new(bot_rect.left(), bot_rect.top() + 5.0),
-            Vec2::new(bot_rect.width(), 26.0),
+            Pos2::new(bot_rect.left(), bot_rect.top() + 6.0),
+            Vec2::new(bot_rect.width(), s_row_h),
         );
         let add_resp = bot_ui
             .interact(add_row, bot_ui.id().with("sb_add_music_row"), Sense::click())
@@ -8254,19 +10961,34 @@ impl VoidHiFiApp {
         if self.show_add_music_popup || add_hov > 0.01 {
             bot_ui.painter().rect_filled(
                 add_row,
-                CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, (add_hov * 18.0) as u8),
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (add_hov * 16.0) as u8),
+            );
+            bot_ui.painter().rect_stroke(
+                add_row,
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (add_hov * 18.0) as u8)),
+                egui::StrokeKind::Inside,
             );
         }
         let add_fg = lerp_color32(
-            Color32::from_rgba_unmultiplied(216, 218, 232, 220),
+            Color32::from_rgba_unmultiplied(212, 215, 228, 212),
             PURE_WHITE,
             add_hov,
         );
+        let add_chip_r = Rect::from_center_size(
+            Pos2::new(add_row.left() + 18.0 + add_hov * 1.5, add_row.center().y),
+            Vec2::splat(chip_s),
+        );
+        bot_ui.painter().rect_filled(
+            add_chip_r,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (8.0 + add_hov * 14.0).round() as u8),
+        );
         paint_icon(
             bot_ui.painter(),
-            Pos2::new(add_row.left() + 14.0, add_row.center().y),
-            12.5,
+            add_chip_r.center(),
+            if compact { 12.0 } else { 12.5 },
             Icon::Plus,
             add_fg,
         );
@@ -8276,10 +10998,10 @@ impl VoidHiFiApp {
             "Add music"
         };
         bot_ui.painter().text(
-            Pos2::new(add_row.left() + 28.0, add_row.center().y),
+            Pos2::new(add_chip_r.right() + 9.0, add_row.center().y),
             Align2::LEFT_CENTER,
             add_short_lbl,
-            FontId::proportional(12.2),
+            FontId::proportional(if compact { 11.8 } else { 12.6 }),
             add_fg,
         );
         if add_resp.clicked() {
@@ -8415,8 +11137,8 @@ impl VoidHiFiApp {
         }
 
         let set_row = Rect::from_min_size(
-            Pos2::new(bot_rect.left(), bot_rect.top() + 33.0),
-            Vec2::new(bot_rect.width(), 26.0),
+            Pos2::new(bot_rect.left(), add_row.bottom() + 4.0),
+            Vec2::new(bot_rect.width(), row_h),
         );
         let set_sel = self.center_mode == CenterMode::Settings;
         let set_resp = bot_ui
@@ -8424,50 +11146,88 @@ impl VoidHiFiApp {
             .on_hover_cursor(CursorIcon::PointingHand);
         let set_hov = bot_ui.ctx().animate_bool_with_time_and_easing(
             bot_ui.make_persistent_id("sb_settings_h"),
-            set_resp.hovered(),
-            0.14,
+            set_resp.hovered() && !set_sel,
+            0.15,
+            egui::emath::easing::cubic_out,
+        );
+        let set_act = bot_ui.ctx().animate_bool_with_time_and_easing(
+            bot_ui.make_persistent_id("sb_settings_a"),
+            set_sel,
+            0.16,
             egui::emath::easing::cubic_out,
         );
         if set_sel {
-            bot_ui.painter().rect_filled(
-                set_row,
-                CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            let active_fill = Color32::from_rgba_unmultiplied(
+                sb_tint.r(),
+                sb_tint.g(),
+                sb_tint.b(),
+                (20.0 + sb_op * 14.0).round() as u8,
             );
+            let active_rim = Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 + sb_op * 16.0).round() as u8),
+            );
+            bot_ui.painter().rect_filled(set_row, CornerRadius::same(10), active_fill);
             bot_ui.painter().rect_stroke(
                 set_row,
-                CornerRadius::same(8),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                CornerRadius::same(10),
+                active_rim,
                 egui::StrokeKind::Inside,
             );
+            let ind_h = set_row.height() * 0.50;
+            let ind_r = Rect::from_min_size(
+                Pos2::new(set_row.left() + 3.0, set_row.center().y - ind_h * 0.5),
+                Vec2::new(3.0, ind_h),
+            );
+            bot_ui.painter().rect_filled(ind_r, CornerRadius::same(2), accent);
         } else if set_hov > 0.01 {
             bot_ui.painter().rect_filled(
                 set_row,
-                CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, (set_hov * 14.0) as u8),
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (set_hov * 15.0) as u8),
+            );
+            bot_ui.painter().rect_stroke(
+                set_row,
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (set_hov * 18.0) as u8)),
+                egui::StrokeKind::Inside,
             );
         }
-        let set_fg = if set_sel {
-            PURE_WHITE
-        } else {
-            lerp_color32(
-                Color32::from_rgba_unmultiplied(216, 218, 232, 220),
-                PURE_WHITE,
-                set_hov,
+        let idle_c = Color32::from_rgba_unmultiplied(212, 215, 228, 212);
+        let set_fg = lerp_color32(lerp_color32(idle_c, PEARL_WHITE, set_hov), PURE_WHITE, set_act);
+        let set_shift_x = set_hov * 1.5 + set_act * 2.0;
+        let set_chip_r = Rect::from_center_size(
+            Pos2::new(set_row.left() + 18.0 + set_shift_x, set_row.center().y),
+            Vec2::splat(chip_s),
+        );
+        let set_chip_bg = if set_act > 0.1 {
+            Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                (10.0 + set_act * 34.0).round() as u8,
             )
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (8.0 + set_hov * 14.0).round() as u8)
         };
+        bot_ui.painter().rect_filled(set_chip_r, CornerRadius::same(7), set_chip_bg);
         paint_icon(
             bot_ui.painter(),
-            Pos2::new(set_row.left() + 14.0, set_row.center().y),
-            13.0,
+            set_chip_r.center(),
+            if compact { 12.0 } else { 13.0 },
             Icon::Settings,
-            set_fg,
+            lerp_color32(set_fg, PURE_WHITE, set_act),
         );
+        let set_font = if set_sel {
+            crate::ui::ui_semibold_font(if compact { 12.0 } else { 12.8 })
+        } else {
+            FontId::proportional(if compact { 11.8 } else { 12.6 })
+        };
         bot_ui.painter().text(
-            Pos2::new(set_row.left() + 28.0, set_row.center().y),
+            Pos2::new(set_chip_r.right() + 9.0, set_row.center().y),
             Align2::LEFT_CENTER,
             tr.tip_tab_settings,
-            FontId::proportional(12.2),
+            set_font,
             set_fg,
         );
         if set_resp.clicked() {
@@ -8530,18 +11290,28 @@ impl VoidHiFiApp {
                     .max_rect(lib_hdr_rect)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            hdr_actions_ui.set_clip_rect(lib_hdr_rect.expand(4.0));
+            hdr_actions_ui.set_clip_rect(ui.clip_rect().intersect(lib_hdr_rect.expand(4.0)));
 
-            let sort_btn_resp = soft_icon_button_accent(
+            let active_sort_lbl = match self.config.sort_field {
+                SortField::Artist => tr.sort_artist,
+                SortField::Genre => tr.sort_genre,
+                SortField::Title => tr.sort_title,
+                SortField::Album => tr.sort_album,
+                SortField::Duration => tr.sort_duration,
+                SortField::Quality => tr.sort_quality,
+            };
+            let sort_pill_text = format!(
+                "{} {}",
+                active_sort_lbl,
+                if self.config.sort_ascending { "↑" } else { "↓" }
+            );
+            let sort_pill_w =
+                (sort_pill_text.chars().count() as f32 * 6.6 + 24.0).clamp(84.0, 152.0);
+            let sort_btn_resp = soft_pill_button_accent(
                 &mut hdr_actions_ui,
                 "lib_sort_view_btn",
-                if self.config.sort_ascending {
-                    Icon::SortAsc
-                } else {
-                    Icon::SortDesc
-                },
-                if compact { 26.0 } else { 28.0 },
-                12.5,
+                &sort_pill_text,
+                Vec2::new(sort_pill_w, if compact { 26.0 } else { 28.0 }),
                 false,
                 false,
                 accent,
@@ -8720,10 +11490,10 @@ impl VoidHiFiApp {
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 // Expand vertical clip slightly so soft Gaussian bloom around the active pill is NEVER chopped into a harsh box!
-                tabs_ui.set_clip_rect(Rect::from_min_max(
+                tabs_ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
                     Pos2::new(tabs_zone.left() - 4.0, tabs_zone.top() - 10.0),
                     Pos2::new(tabs_zone.right() + 2.0, tabs_zone.bottom() + 10.0),
-                ));
+                )));
 
                 ScrollArea::horizontal()
                     .id_salt("sort_tabs_hscroll")
@@ -9127,18 +11897,6 @@ impl VoidHiFiApp {
                     self.pick_primary_music_folder(true);
                 }
             });
-            return;
-        }
-
-        if !self.search_query.is_empty() {
-            let total_secs: f64 = visible_tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
-            ui.label(
-                RichText::new(format_playlist_stats(visible_tracks.len(), total_secs, self.config.language))
-                    .size(11.5)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(4.0);
-            self.draw_adaptive_rows_view(ui, ctx, &visible_tracks, compact, false);
             return;
         }
 
@@ -9558,11 +12316,13 @@ impl VoidHiFiApp {
             PURE_WHITE,
         );
         let stats_txt = if all_tracks_mode && hero_track.duration_secs > 0.5 {
-            format!(
-                "{}  •  {}",
-                format_time(hero_track.duration_secs),
-                format_playlist_stats(visible_tracks.len(), total_secs, self.config.language)
-            )
+            let pl_stats = format_playlist_stats(visible_tracks.len(), total_secs, self.config.language);
+            let clean_stats = pl_stats.trim_start_matches("• ").trim_start_matches('•').trim();
+            if is_ru {
+                format!("Трек {}  |  Библиотека: {clean_stats}", format_time(hero_track.duration_secs))
+            } else {
+                format!("Track {}  |  Library: {clean_stats}", format_time(hero_track.duration_secs))
+            }
         } else {
             format_playlist_stats(visible_tracks.len(), total_secs, self.config.language)
         };
@@ -9730,10 +12490,10 @@ impl VoidHiFiApp {
                 kar_draw,
                 CornerRadius::same(17),
                 Color32::from_rgba_unmultiplied(
-                    255,
-                    255,
-                    255,
-                    (22.0 + op * 14.0 + kar_hov * 22.0).round() as u8,
+                    12,
+                    12,
+                    22,
+                    (165.0 + kar_hov * 42.0).round() as u8,
                 ),
             );
             ui.painter().rect_stroke(
@@ -9741,7 +12501,7 @@ impl VoidHiFiApp {
                 CornerRadius::same(17),
                 Stroke::new(
                     1.0_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 + kar_hov * 28.0) as u8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (58.0 + kar_hov * 50.0) as u8),
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -9822,15 +12582,16 @@ impl VoidHiFiApp {
                     crate::ui::spicy_bold_font(if compact { 15.0 } else { 16.5 }),
                     PURE_WHITE,
                 );
+                let see_w = (tr.lbl_see_all.chars().count() as f32 * 7.2 + 16.0).max(68.0);
                 let see_r = Rect::from_min_max(
-                    Pos2::new((sh_r.right() - 68.0).max(sh_r.left()), sh_r.top()),
+                    Pos2::new((sh_r.right() - see_w).max(sh_r.left()), sh_r.top()),
                     sh_r.max,
                 );
                 let see_resp = ui
                     .interact(see_r, ui.id().with("shelf_see_all"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 ui.painter().text(
-                    Pos2::new(see_r.right() - 2.0, see_r.center().y),
+                    Pos2::new(see_r.right() - 4.0, see_r.center().y),
                     Align2::RIGHT_CENTER,
                     tr.lbl_see_all,
                     FontId::proportional(11.8),
@@ -9941,13 +12702,12 @@ impl VoidHiFiApp {
         let ctx = ui.ctx().clone();
         let accent = self.current_accent();
         let bloom = self.current_bloom();
-        let q = self.search_query.trim().to_lowercase();
 
         let atlas_gen = self.thumb_atlas.generation();
         if self.cached_artists.key_rev != self.library_rev
             || self.cached_artists.key_atlas_gen != atlas_gen
             || self.cached_artists.key_is_ru != is_ru
-            || self.cached_artists.key_q != q
+            || !self.cached_artists.key_q.is_empty()
         {
             #[allow(clippy::type_complexity)]
             let mut artist_map: BTreeMap<
@@ -9969,9 +12729,6 @@ impl VoidHiFiApp {
                         continue;
                     }
                     let key = clean.to_lowercase();
-                    if !q.is_empty() && !t.matches_search(&q) && !key.contains(&q) {
-                        continue;
-                    }
                     let entry = artist_map.entry(key).or_insert_with(|| {
                         (clean.to_string(), 0, 0.0, t_idx, BTreeMap::new())
                     });
@@ -10006,9 +12763,6 @@ impl VoidHiFiApp {
                             continue;
                         }
                         let key = clean.to_lowercase();
-                        if !q.is_empty() && !t.matches_search(&q) && !key.contains(&q) {
-                            continue;
-                        }
                         let entry = artist_map.entry(key).or_insert_with(|| {
                             (clean.to_string(), 0, 0.0, t_idx, BTreeMap::new())
                         });
@@ -10055,7 +12809,7 @@ impl VoidHiFiApp {
                 key_rev: self.library_rev,
                 key_atlas_gen: atlas_gen,
                 key_is_ru: is_ru,
-                key_q: q,
+                key_q: String::new(),
                 artists_order,
                 by_key,
             });
@@ -10169,7 +12923,7 @@ impl VoidHiFiApp {
                 .max_rect(left_rect.shrink2(Vec2::new(10.0, 12.0)))
                 .layout(Layout::top_down(Align::Min)),
         );
-        left_ui.set_clip_rect(left_rect.shrink(4.0));
+        left_ui.set_clip_rect(left_rect.shrink(4.0).intersect(ui.clip_rect()));
         left_ui.horizontal(|ui| {
             let cnt_s = format!("{}", artist_list.len());
             let pw = (cnt_s.len() as f32 * 7.0 + 16.0).max(28.0);
@@ -10387,7 +13141,7 @@ impl VoidHiFiApp {
                 .max_rect(right_rect.shrink2(Vec2::new(14.0, 12.0)))
                 .layout(Layout::top_down(Align::Min)),
         );
-        right_ui.set_clip_rect(right_rect.shrink(4.0));
+        right_ui.set_clip_rect(right_rect.shrink(4.0).intersect(ui.clip_rect()));
 
         if let Some(sel_key) = self.selected_artist_filter.clone() {
             if let Some((art_disp, total_cnt, total_dur, rep_idx, album_vec)) =
@@ -11422,20 +14176,15 @@ impl VoidHiFiApp {
                         .tracks
                         .iter()
                         .filter(|t| !pl.tracks.contains(&t.path))
-                        .filter(|t| {
-                            q_low.is_empty()
-                                || t.title.to_lowercase().contains(&q_low)
-                                || t.artist.to_lowercase().contains(&q_low)
-                                || t.album.to_lowercase().contains(&q_low)
-                        })
-                        .take(40)
+                        .filter(|t| q_low.is_empty() || t.matches_search(&q_low))
                         .cloned()
                         .collect();
 
+                    let total_cands = candidates.len();
                     ScrollArea::vertical()
                         .id_salt(("pl_quick_add_scroll", &pl.id))
-                        .max_height(132.0)
-                        .show(ui, |ui| {
+                        .max_height(156.0)
+                        .show_rows(ui, 26.0, total_cands.max(1), |ui, row_range| {
                             crate::ui::apply_anchored_mid_pan(ui, ("pl_quick_add_scroll", &pl.id));
                             if candidates.is_empty() {
                                 ui.label(
@@ -11443,11 +14192,16 @@ impl VoidHiFiApp {
                                         .size(12.0)
                                         .color(TEXT_DIM),
                                 );
+                                return;
                             }
-                            for cand in candidates {
+                            for idx in row_range {
+                                let Some(cand) = candidates.get(idx) else {
+                                    continue;
+                                };
                                 ui.horizontal(|ui| {
+                                    ui.set_min_height(24.0);
                                     let lbl = format!(
-                                        "{} — {}",
+                                        "{} - {}",
                                         truncate_chars(&cand.artist, 24),
                                         truncate_chars(&cand.title, 34)
                                     );
@@ -11622,15 +14376,28 @@ impl VoidHiFiApp {
                                 bloom.tex,
                                 row_rect,
                                 accent,
-                                bloom.strength * 0.08,
+                                bloom.strength * 0.05,
                             );
                         }
                         painter.rect(
                             row_rect,
                             CornerRadius::same(10),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                            Color32::from_rgba_unmultiplied(16, 18, 28, 168),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    82,
+                                ),
+                            ),
                             egui::StrokeKind::Inside,
+                        );
+                        painter.rect_filled(
+                            row_rect,
+                            CornerRadius::same(10),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22),
                         );
                         let bar_r = Rect::from_min_size(
                             Pos2::new(row_rect.left() + 3.0, row_rect.top() + 7.0),
@@ -11721,18 +14488,23 @@ impl VoidHiFiApp {
 
                     let mut right_cursor = body_rect.right() - 4.0;
 
+                    let row_sub_col = if is_current {
+                        Color32::from_rgba_unmultiplied(226, 230, 244, 224)
+                    } else {
+                        TEXT_SECONDARY
+                    };
                     if show_duration_column && right_cursor > left_x + 90.0 {
                         let dur_str = format_time(track.duration_secs);
                         let g = painter.layout_no_wrap(
                             dur_str,
                             FontId::monospace(10.5),
-                            TEXT_SECONDARY,
+                            row_sub_col,
                         );
                         right_cursor -= g.size().x;
                         painter.galley(
                             Pos2::new(right_cursor, tag_cy - g.size().y * 0.5),
                             g,
-                            TEXT_SECONDARY,
+                            row_sub_col,
                         );
                         right_cursor -= 8.0;
                     }
@@ -11757,22 +14529,26 @@ impl VoidHiFiApp {
                                 false,
                             );
                         }
-                        if track.is_hires() {
-                            right_cursor = paint_inline_tag_rtl(
-                                painter,
-                                Pos2::new(right_cursor, tag_cy),
-                                "HI-RES",
-                                accent,
-                                true,
-                            );
-                        } else if track.is_lossless {
-                            right_cursor = paint_inline_tag_rtl(
-                                painter,
-                                Pos2::new(right_cursor, tag_cy),
-                                "LOSSLESS",
-                                accent,
-                                false,
-                            );
+                        // Avoid badge soup: when the detailed format pill (e.g. FLAC 96k/24b) is already shown,
+                        // skip the redundant HI-RES / LOSSLESS pill so each row stays crisp (max 2 badges).
+                        if !show_quality_column {
+                            if track.is_hires() {
+                                right_cursor = paint_inline_tag_rtl(
+                                    painter,
+                                    Pos2::new(right_cursor, tag_cy),
+                                    "HI-RES",
+                                    accent,
+                                    true,
+                                );
+                            } else if track.is_lossless {
+                                right_cursor = paint_inline_tag_rtl(
+                                    painter,
+                                    Pos2::new(right_cursor, tag_cy),
+                                    "LOSSLESS",
+                                    accent,
+                                    false,
+                                );
+                            }
                         }
                     }
 
@@ -11820,7 +14596,7 @@ impl VoidHiFiApp {
                         text_painter.text(
                             Pos2::new(left_x, tag_cy),
                             Align2::LEFT_CENTER,
-                            format!("{}  —  {}", track.title, track.artist),
+                            format!("{}  -  {}", track.title, track.artist),
                             FontId::proportional(12.5),
                             title_col,
                         );
@@ -11873,7 +14649,7 @@ impl VoidHiFiApp {
                             Align2::LEFT_BOTTOM,
                             sub,
                             FontId::proportional(sub_sz),
-                            if artist_hov { accent } else { TEXT_SECONDARY },
+                            if artist_hov { accent } else { row_sub_col },
                         );
                         if artist_hov && artist_w > 4.0 {
                             text_painter.line_segment(
@@ -12575,7 +15351,12 @@ impl VoidHiFiApp {
             return false;
         }
 
-        let pos_secs = self.audio.telemetry.position_secs();
+        let offset_secs = self
+            .current_track
+            .as_ref()
+            .map(|t| self.config.lyrics_offset_ms(&t.path.to_string_lossy()) as f64 / 1000.0)
+            .unwrap_or(0.0);
+        let pos_secs = (self.audio.telemetry.position_secs() + offset_secs).max(0.0);
         let perf_mode = self.config.ui_prefs.performance_mode || self.is_ultra_perf();
 
         // Adapt base lyric ink RGB (255,255,255 on dark/normal fluid, dark ink only on ultra-bright custom light wallpaper)
@@ -12587,6 +15368,11 @@ impl VoidHiFiApp {
         };
 
         let ctx_clone = ui.ctx().clone();
+        let show_rom = self.config.ui_prefs.lyrics_show_romanization;
+        let show_tr = self.config.ui_prefs.lyrics_show_translation;
+        if (show_rom || show_tr) && self.screenshot_rig.is_none() {
+            self.ensure_lyrics_translation_or_romaji(&ctx_clone);
+        }
         let out = self.spicy_karaoke.draw(
             ui,
             &ctx_clone,
@@ -12597,6 +15383,8 @@ impl VoidHiFiApp {
             compact,
             font_mul,
             perf_mode,
+            show_rom,
+            show_tr,
             accent,
             ink_rgb,
             tr.snap_to_current_line,
@@ -12908,34 +15696,35 @@ impl VoidHiFiApp {
         let ctrl_card = ctrl_rect.translate(Vec2::new(slide_dx, 0.0));
         let _ = (panel_alpha, panel_border, use_diffuse);
 
-        let ctrl_inner = ctrl_card.shrink2(Vec2::new(if compact { 12.0 } else { 18.0 }, 12.0));
+        let ctrl_inner = ctrl_card.shrink2(Vec2::new(if compact { 12.0 } else { 18.0 }, 10.0));
         let mut ctrl_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(ctrl_inner)
                 .layout(Layout::top_down(Align::Center)),
         );
+        ctrl_ui.spacing_mut().item_spacing.y = 4.0;
         ctrl_ui.set_clip_rect(ctrl_card.shrink(2.0));
 
-        // Vertical centering of Cover Art + Player Controls (Up Next lives in the right tab!)
+        // Accurate vertical budget so Cover Art + Title + Seek Wave + 5 Transport Buttons + Volume Bar ALWAYS fit!
         let max_ctrl_w = ctrl_inner.width().max(80.0);
         let extra_tools_h: f32 =
             if self.config.ui_prefs.karaoke_show_extra_tools && fs_vis > 0.15 && self.current_track.is_some() {
-                29.0
+                32.0
             } else {
                 0.0
             };
-        let title_row_h: f32 = 60.0;
+        let title_row_h: f32 = 64.0;
         let center_pill_h: f32 = if center_t > 0.35 { 34.0 * center_t } else { 0.0 };
         let interactive_ctrl_h: f32 =
-            (if compact { 130.0 } else { 142.0 }) + extra_tools_h + center_pill_h;
+            (if compact { 172.0 } else { 188.0 }) + extra_tools_h + center_pill_h;
         let controls_below_art_h: f32 = title_row_h + interactive_ctrl_h * fs_vis;
         let avail_above_next = ctrl_inner.height().max(180.0);
-        let min_art = 112.0_f32.min((max_ctrl_w - 8.0).max(60.0));
-        let max_art = (avail_above_next - controls_below_art_h - 14.0)
-            .min((max_ctrl_w - 8.0).max(min_art))
-            .clamp(min_art, 340.0_f32.max(min_art));
+        let min_art = 92.0_f32.min((max_ctrl_w - 8.0).max(60.0));
+        let max_art = (avail_above_next - controls_below_art_h - 16.0)
+            .min((max_ctrl_w - 10.0).max(min_art))
+            .clamp(min_art, 326.0_f32.max(min_art));
         let total_stack_h = max_art + controls_below_art_h;
-        let top_air = ((avail_above_next - total_stack_h) * 0.5).max(6.0);
+        let top_air = ((avail_above_next - total_stack_h) * 0.45).max(4.0);
         ctrl_ui.add_space(top_air);
 
         // Large Responsive Cover Art (+ Dynamic Moving Cover-Colored Border!)
@@ -12977,17 +15766,8 @@ impl VoidHiFiApp {
             .translate(Vec2::new(skip_x, -bounce * 0.35))
             .expand(bounce * 0.25);
 
-        // Soft ambient layered drop shadow under cover art (shifted downward so top/sides stay frameless)
-        ctrl_ui.painter().rect_filled(
-            art_rect.expand(8.0).translate(Vec2::new(0.0, 16.0)),
-            CornerRadius::same(22),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 26),
-        );
-        ctrl_ui.painter().rect_filled(
-            art_rect.expand(2.0).translate(Vec2::new(0.0, 8.0)),
-            CornerRadius::same(16),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 44),
-        );
+        // Soft multi-layer ambient drop shadow under cover art (no harsh dark rectangle peeking out)
+        crate::ui::diffuse::paint_cover_ambient_shadow(ctrl_ui.painter(), art_rect, 14, 1.0);
 
         let dyn_border = !self.is_ultra_perf()
             && self.config.ui_prefs.enable_dynamic_cover_border;
@@ -13154,13 +15934,19 @@ impl VoidHiFiApp {
                     );
                     let f_scale = 1.0 + f_hov * 0.065 - f_prs * 0.09;
                     let f_rad = 15.0 * f_scale;
-                    let f_bg = Color32::from_rgba_unmultiplied(
-                        (255.0 - f_act * 7.0) as u8,
-                        (255.0 - f_act * 142.0) as u8,
-                        (255.0 - f_act * 95.0) as u8,
-                        ((14.0 + kar_op * 18.0) + f_act * (16.0 + kar_op * 8.0) + f_hov * 24.0)
-                            .clamp(0.0, 255.0) as u8,
+                    let idle_bg = Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (14.0 + kar_op * 18.0 + f_hov * 24.0).clamp(0.0, 255.0) as u8,
                     );
+                    let active_bg = Color32::from_rgba_unmultiplied(
+                        236,
+                        72,
+                        134,
+                        (196.0 + f_hov * 42.0).clamp(0.0, 255.0) as u8,
+                    );
+                    let f_bg = lerp_color32(idle_bg, active_bg, f_act);
                     ctrl_ui.painter().circle_filled(fav_btn_r.center(), f_rad, f_bg);
                     ctrl_ui.painter().circle_stroke(
                         fav_btn_r.center(),
@@ -13168,25 +15954,20 @@ impl VoidHiFiApp {
                         Stroke::new(
                             1.0_f32,
                             Color32::from_rgba_unmultiplied(
-                                (255.0 - f_act * 7.0) as u8,
-                                (255.0 - f_act * 142.0) as u8,
-                                (255.0 - f_act * 95.0) as u8,
+                                255,
+                                (255.0 - f_act * 90.0) as u8,
+                                (255.0 - f_act * 65.0) as u8,
                                 (28.0 + kar_op * 16.0 + f_act * 65.0 + f_hov * 32.0)
                                     .clamp(0.0, 255.0) as u8,
                             ),
                         ),
                     );
-                    let f_col = if f_act > 0.5 {
-                        Color32::from_rgb(248, 113, 160)
-                    } else {
-                        PURE_WHITE
-                    };
                     paint_icon(
                         ctrl_ui.painter(),
                         fav_btn_r.center(),
                         13.5 * f_scale,
                         if is_fav { Icon::HeartFilled } else { Icon::HeartOutline },
-                        f_col,
+                        PURE_WHITE,
                     );
                     if f_resp.clicked() {
                         self.toggle_favorite_path(&track_path);
@@ -13260,8 +16041,16 @@ impl VoidHiFiApp {
                 }
                 let more_popup_id = egui::Id::new("kar_more_popup");
                 if m_resp.clicked() {
+                    let was_open = ctrl_ui.memory(|m| m.is_popup_open(more_popup_id));
                     ctrl_ui.memory_mut(|m| m.toggle_popup(more_popup_id));
-                    emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                    emit_ui_sfx(
+                        ctx,
+                        if was_open {
+                            UiSoundKind::PopClose
+                        } else {
+                            UiSoundKind::PopOpen
+                        },
+                    );
                 }
                 egui::popup_below_widget(
                     ctrl_ui,
@@ -13288,6 +16077,39 @@ impl VoidHiFiApp {
                             .changed()
                         {
                             self.config.save();
+                        }
+                        let is_ru_pop = self.config.language == Language::Ru;
+                        if ui
+                            .checkbox(
+                                &mut self.config.ui_prefs.lyrics_show_romanization,
+                                if is_ru_pop {
+                                    "Транслитерация / Ромадзи (Aa)"
+                                } else {
+                                    "Romanization / Romaji (Aa)"
+                                },
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                            if self.config.ui_prefs.lyrics_show_romanization {
+                                self.ensure_lyrics_translation_or_romaji(ctx);
+                            }
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.config.ui_prefs.lyrics_show_translation,
+                                if is_ru_pop {
+                                    "Авто-перевод текста"
+                                } else {
+                                    "Auto-translate lyrics"
+                                },
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                            if self.config.ui_prefs.lyrics_show_translation {
+                                self.ensure_lyrics_translation_or_romaji(ctx);
+                            }
                         }
                         ui.separator();
                         if self.active_lyrics.is_synced {
@@ -13943,7 +16765,120 @@ impl VoidHiFiApp {
         }
 
         match self.karaoke_right_tab {
-            KaraokeRightTab::Lyrics => self.draw_centered_lyrics_stage(&mut lrc_ui, dt, compact),
+            KaraokeRightTab::Lyrics => {
+                let anim = self.draw_centered_lyrics_stage(&mut lrc_ui, dt, compact);
+                // Compact floating Lyrics Options (Romanization / Auto-Translate) neatly tucked in bottom-right of lyrics pane
+                if !self.active_lyrics.is_empty() && fs_vis > 0.06 {
+                    let is_ru = self.config.language == Language::Ru;
+                    let rom_on = self.config.ui_prefs.lyrics_show_romanization;
+                    let tr_on = self.config.ui_prefs.lyrics_show_translation;
+                    let any_active = rom_on || tr_on;
+                    let btn_sz = Vec2::new(36.0, 28.0);
+                    let btn_r = Rect::from_min_size(
+                        Pos2::new(
+                            lrc_rect.right() - btn_sz.x - 16.0,
+                            lrc_rect.bottom() - btn_sz.y - 14.0 + (1.0 - fs_vis) * 12.0,
+                        ),
+                        btn_sz,
+                    );
+                    let mut fab_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(btn_r)
+                            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                    );
+                    fab_ui.set_clip_rect(lrc_rect);
+                    fab_ui.multiply_opacity(fs_vis);
+                    let btn_resp = soft_pill_button_accent(
+                        &mut fab_ui,
+                        "kar_lyrics_lang_fab",
+                        if self.lyrics_tr_in_flight && tr_on { "..." } else { "Aa" },
+                        btn_sz,
+                        any_active || self.show_karaoke_lyrics_menu,
+                        any_active,
+                        accent,
+                        BloomCtx::off(),
+                    )
+                    .on_hover_text(if is_ru {
+                        "Перевод и транскрипция текста"
+                    } else {
+                        "Lyrics translation & romanization"
+                    });
+                    if btn_resp.clicked() {
+                        self.show_karaoke_lyrics_menu = !self.show_karaoke_lyrics_menu;
+                        emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                    }
+                    if self.show_karaoke_lyrics_menu {
+                        let pop_w = 196.0_f32;
+                        let pop_h = 84.0_f32;
+                        let pop_r = Rect::from_min_size(
+                            Pos2::new(
+                                (btn_r.right() - pop_w).max(lrc_rect.left() + 8.0),
+                                (btn_r.top() - pop_h - 8.0).max(lrc_rect.top() + 8.0),
+                            ),
+                            Vec2::new(pop_w, pop_h),
+                        );
+                        if ctx.input(|i| {
+                            i.pointer.primary_clicked()
+                                && i.pointer.interact_pos().is_some_and(|p| !pop_r.contains(p) && !btn_r.contains(p))
+                        }) {
+                            self.show_karaoke_lyrics_menu = false;
+                        } else {
+                            let mut pop_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(pop_r)
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            pop_ui.set_clip_rect(lrc_rect);
+                            paint_glass_card(pop_ui.painter(), pop_r, 12, 232, 34);
+                            let mut inner = pop_ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(pop_r.shrink2(Vec2::new(10.0, 8.0)))
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            inner.spacing_mut().item_spacing.y = 6.0;
+                            if soft_pill_button_accent(
+                                &mut inner,
+                                "kar_menu_romaji",
+                                if is_ru { "Aa  Транскрипция" } else { "Aa  Romanization" },
+                                Vec2::new(pop_w - 20.0, 29.0),
+                                rom_on,
+                                rom_on,
+                                accent,
+                                BloomCtx::off(),
+                            )
+                            .clicked()
+                            {
+                                self.config.ui_prefs.lyrics_show_romanization = !rom_on;
+                                self.config.save();
+                                if self.config.ui_prefs.lyrics_show_romanization {
+                                    self.ensure_lyrics_translation_or_romaji(ctx);
+                                }
+                                emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                            }
+                            if soft_pill_button_accent(
+                                &mut inner,
+                                "kar_menu_translate",
+                                if is_ru { "Перевод текста" } else { "Auto-Translate" },
+                                Vec2::new(pop_w - 20.0, 29.0),
+                                tr_on,
+                                tr_on,
+                                accent,
+                                BloomCtx::off(),
+                            )
+                            .clicked()
+                            {
+                                self.config.ui_prefs.lyrics_show_translation = !tr_on;
+                                self.config.save();
+                                if self.config.ui_prefs.lyrics_show_translation {
+                                    self.ensure_lyrics_translation_or_romaji(ctx);
+                                }
+                                emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                            }
+                        }
+                    }
+                }
+                anim
+            }
             KaraokeRightTab::UpNext => {
                 let card_r = lrc_ui.available_rect_before_wrap().shrink2(Vec2::new(8.0, 14.0));
                 paint_glass_card(lrc_ui.painter(), card_r, 18, 148, 26);
@@ -13952,7 +16887,7 @@ impl VoidHiFiApp {
                         .max_rect(card_r.shrink(16.0))
                         .layout(Layout::top_down(Align::Min)),
                 );
-                inner_ui.set_clip_rect(card_r.shrink(8.0));
+                inner_ui.set_clip_rect(card_r.shrink(8.0).intersect(lrc_ui.clip_rect()));
 
                 inner_ui.horizontal(|ui| {
                     ui.label(RichText::new("UP NEXT").size(12.0).strong().color(TEXT_SECONDARY));
@@ -14087,11 +17022,12 @@ impl VoidHiFiApp {
                         .max_rect(card_area)
                         .layout(Layout::top_down(Align::Min)),
                 );
-                det_ui.set_clip_rect(card_area.expand(2.0));
+                det_ui.set_clip_rect(card_area.expand(2.0).intersect(lrc_ui.clip_rect()));
                 let cw = card_area.width().min(540.0);
 
-                // Bento Card 1: SIGNAL PATH
-                let (c1, _) = det_ui.allocate_exact_size(Vec2::new(cw, 86.0), Sense::hover());
+                // Bento Card 1: HONEST SIGNAL PATH (Real AudioEngine Telemetry)
+                let sp = self.audio.signal_path_info();
+                let (c1, _) = det_ui.allocate_exact_size(Vec2::new(cw, 90.0), Sense::hover());
                 paint_glass_card(det_ui.painter(), c1, 16, 115, 14);
                 det_ui.painter().text(
                     Pos2::new(c1.left() + 16.0, c1.top() + 18.0),
@@ -14100,29 +17036,70 @@ impl VoidHiFiApp {
                     FontId::proportional(11.0),
                     TEXT_SECONDARY,
                 );
-                let badge_txt = if self.config.eq_enabled { "DSP Active" } else { "Bit-Perfect" };
-                let b_r = Rect::from_min_size(Pos2::new(c1.right() - 88.0, c1.top() + 9.0), Vec2::new(72.0, 20.0));
-                det_ui.painter().rect_filled(b_r, CornerRadius::same(10), Color32::from_rgba_unmultiplied(255, 255, 255, 24));
+                let (badge_txt, badge_col) = if sp.is_bit_perfect {
+                    ("Bit-Perfect", Color32::from_rgb(104, 224, 152))
+                } else if sp.eq_active {
+                    ("DSP Active", accent)
+                } else if sp.resampling_active {
+                    ("Resampled", Color32::from_rgb(245, 196, 102))
+                } else {
+                    ("Native Rate", Color32::from_rgb(140, 210, 255))
+                };
+                let b_w = (badge_txt.chars().count() as f32 * 6.5 + 18.0).clamp(74.0, 112.0);
+                let b_r = Rect::from_min_size(Pos2::new(c1.right() - b_w - 14.0, c1.top() + 9.0), Vec2::new(b_w, 20.0));
+                det_ui.painter().rect_filled(
+                    b_r,
+                    CornerRadius::same(10),
+                    Color32::from_rgba_unmultiplied(badge_col.r(), badge_col.g(), badge_col.b(), 34),
+                );
+                det_ui.painter().rect_stroke(
+                    b_r,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(badge_col.r(), badge_col.g(), badge_col.b(), 90)),
+                    egui::StrokeKind::Inside,
+                );
                 det_ui.painter().text(b_r.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(10.0), PURE_WHITE);
 
-                let src_fmt = self
-                    .current_track
-                    .as_ref()
-                    .map(|t| t.quality_badge())
-                    .unwrap_or_else(|| "Lossless".to_string());
-                let out_dev = self
-                    .config
-                    .output_device_name
-                    .as_deref()
-                    .map(|s| truncate_chars(s, 18))
-                    .unwrap_or_else(|| "System Audio".to_string());
+                let src_fmt = if !sp.source_codec.is_empty() && sp.source_sample_rate > 0 {
+                    let sr_k = sp.source_sample_rate as f32 / 1000.0;
+                    if let Some(bd) = sp.source_bit_depth {
+                        format!("{} {:.1}k/{}b", sp.source_codec, sr_k, bd)
+                    } else {
+                        format!("{} {:.1}k", sp.source_codec, sr_k)
+                    }
+                } else {
+                    self.current_track
+                        .as_ref()
+                        .map(|t| t.quality_badge())
+                        .unwrap_or_else(|| "Audio".to_string())
+                };
+                let dsp_stage = if sp.eq_active {
+                    if sp.auto_preamp_db < -0.05 {
+                        format!("32f EQ ({:.1}dB)", sp.auto_preamp_db)
+                    } else {
+                        "32f EQ".to_string()
+                    }
+                } else if sp.resampling_active {
+                    format!("32f Resample → {:.1}k", sp.output_sample_rate as f32 / 1000.0)
+                } else {
+                    "32f Direct".to_string()
+                };
+                let out_dev = if !sp.output_device_name.is_empty() {
+                    truncate_chars(&sp.output_device_name, 26)
+                } else {
+                    self.config
+                        .output_device_name
+                        .as_deref()
+                        .map(|s| truncate_chars(s, 26))
+                        .unwrap_or_else(|| sp.output_mode.clone())
+                };
                 let chain_r = Rect::from_min_max(Pos2::new(c1.left() + 14.0, c1.top() + 38.0), Pos2::new(c1.right() - 14.0, c1.bottom() - 14.0));
                 paint_glass_card(det_ui.painter(), chain_r, 10, 110, 18);
                 det_ui.painter().text(
                     chain_r.center(),
                     Align2::CENTER_CENTER,
-                    format!("{src_fmt}   ->   32-bit Float DSP   ->   {out_dev}"),
-                    FontId::monospace(11.5),
+                    format!("{src_fmt}  →  {dsp_stage}  →  {out_dev}"),
+                    FontId::monospace(11.0),
                     PURE_WHITE,
                 );
 
@@ -14159,35 +17136,56 @@ impl VoidHiFiApp {
 
                 det_ui.add_space(10.0);
 
-                // Bento Card 3: AUDIO & TRACK METADATA + Quick EQ button
-                let (c3, _) = det_ui.allocate_exact_size(Vec2::new(cw, 116.0), Sense::hover());
+                // Bento Card 3: AUDIO & TRACK METADATA + Technical Telemetry + Quick EQ button
+                let (c3, _) = det_ui.allocate_exact_size(Vec2::new(cw, 162.0), Sense::hover());
                 paint_glass_card(det_ui.painter(), c3, 16, 152, 26);
-                let eq_lbl = if self.config.language == Language::Ru {
-                    self.config.eq_preset.label_ru()
+                let eq_lbl = if let Some(ref aid) = self.config.active_autoeq_id {
+                    crate::audio::autoeq::find_by_id(aid)
+                        .map(|p| format!("AutoEQ {}", p.model))
+                        .unwrap_or_else(|| self.config.eq_preset.label_en().to_string())
+                } else if self.config.language == Language::Ru {
+                    self.config.eq_preset.label_ru().to_string()
                 } else {
-                    self.config.eq_preset.label_en()
+                    self.config.eq_preset.label_en().to_string()
                 };
                 let album_lbl = self
                     .current_track
                     .as_ref()
-                    .map(|t| truncate_chars(&t.album, 24))
+                    .map(|t| truncate_chars(&t.album, 22))
                     .unwrap_or_else(|| "-".to_string());
-                let genre_lbl = self
-                    .current_track
-                    .as_ref()
-                    .map(|t| truncate_chars(&t.genre, 24))
-                    .unwrap_or_else(|| "-".to_string());
+                let bitrate_size_lbl = match (
+                    sp.source_bitrate_kbps
+                        .or_else(|| self.current_track.as_ref().and_then(|t| t.bitrate_kbps)),
+                    sp.file_size_bytes,
+                ) {
+                    (Some(b), Some(sz)) => format!("{b} kbps  ·  {:.1} MB", sz as f64 / (1024.0 * 1024.0)),
+                    (Some(b), None) => format!("{b} kbps"),
+                    (None, Some(sz)) => format!("{:.1} MB", sz as f64 / (1024.0 * 1024.0)),
+                    (None, None) => "-".to_string(),
+                };
+                let rg_lbl = sp
+                    .replay_gain_db
+                    .map(|g| format!("{:+.1} dB", g))
+                    .unwrap_or_else(|| "Off".to_string());
+                let out_mode_lbl = if sp.output_sample_rate > 0 {
+                    format!("{} ({:.1} kHz)", sp.output_mode, sp.output_sample_rate as f32 / 1000.0)
+                } else {
+                    sp.output_mode.clone()
+                };
 
                 let col1_x = c3.left() + 16.0;
                 let col2_x = c3.center().x + 8.0;
+                let meta_key_col = Color32::from_rgba_unmultiplied(195, 200, 224, 185);
                 for (x, y, k, v) in [
-                    (col1_x, c3.top() + 18.0, "EQ PROFILE", format!("{eq_lbl} ({})", if self.config.eq_enabled { "On" } else { "Off" })),
-                    (col2_x, c3.top() + 18.0, "OUTPUT DEVICE", out_dev.clone()),
-                    (col1_x, c3.top() + 64.0, "ALBUM", album_lbl),
-                    (col2_x, c3.top() + 64.0, "GENRE", genre_lbl),
+                    (col1_x, c3.top() + 16.0, "EQ PROFILE", truncate_chars(&format!("{eq_lbl} ({})", if self.config.eq_enabled { "On" } else { "Off" }), 24)),
+                    (col2_x, c3.top() + 16.0, "OUTPUT ENGINE", truncate_chars(&out_mode_lbl, 24)),
+                    (col1_x, c3.top() + 62.0, "BITRATE / SIZE", bitrate_size_lbl),
+                    (col2_x, c3.top() + 62.0, "REPLAYGAIN / PREAMP", format!("{rg_lbl}  ·  {:+.1} dB", sp.auto_preamp_db)),
+                    (col1_x, c3.top() + 108.0, "ALBUM", album_lbl),
+                    (col2_x, c3.top() + 108.0, "OUTPUT DEVICE", out_dev.clone()),
                 ] {
-                    det_ui.painter().text(Pos2::new(x, y), Align2::LEFT_TOP, k, FontId::proportional(10.0), TEXT_DIM);
-                    det_ui.painter().text(Pos2::new(x, y + 14.0), Align2::LEFT_TOP, v, FontId::proportional(12.5), PURE_WHITE);
+                    det_ui.painter().text(Pos2::new(x, y), Align2::LEFT_TOP, k, FontId::proportional(10.0), meta_key_col);
+                    det_ui.painter().text(Pos2::new(x, y + 14.0), Align2::LEFT_TOP, v, FontId::proportional(12.2), PURE_WHITE);
                 }
 
                 let eq_btn_r = Rect::from_min_size(Pos2::new(c3.right() - 108.0, c3.top() + 12.0), Vec2::new(92.0, 24.0));
@@ -14442,47 +17440,53 @@ impl VoidHiFiApp {
                                     .color(PURE_WHITE),
                             );
                             ui.add_space(6.0);
-                            let pr_lbl = match lang {
-                                Language::Ru => self.config.eq_preset.label_ru(),
-                                Language::En => self.config.eq_preset.label_en(),
+                            let pr_lbl = if let Some(ref aid) = self.config.active_autoeq_id {
+                                crate::audio::autoeq::find_by_id(aid)
+                                    .map(|p| format!("AutoEQ: {}", p.model))
+                                    .unwrap_or_else(|| self.config.eq_preset.label_en().to_string())
+                            } else {
+                                match lang {
+                                    Language::Ru => self.config.eq_preset.label_ru().to_string(),
+                                    Language::En => self.config.eq_preset.label_en().to_string(),
+                                }
                             };
-                            let pr_w = (pr_lbl.chars().count() as f32 * 6.4 + 18.0).clamp(54.0, 132.0);
+                            let pr_w = (pr_lbl.chars().count() as f32 * 6.4 + 20.0).clamp(60.0, 176.0);
                             let (pr_r, _) =
                                 ui.allocate_exact_size(Vec2::new(pr_w, 22.0), Sense::hover());
                             ui.painter().rect_filled(
                                 pr_r,
                                 CornerRadius::same(11),
-                                Color32::from_rgba_unmultiplied(
-                                    accent.r(),
-                                    accent.g(),
-                                    accent.b(),
-                                    if self.config.eq_enabled { 30 } else { 14 },
-                                ),
+                                Color32::from_rgba_unmultiplied(12, 13, 22, 195),
                             );
                             ui.painter().rect_stroke(
                                 pr_r,
                                 CornerRadius::same(11),
                                 Stroke::new(
                                     1.0_f32,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                    Color32::from_rgba_unmultiplied(
+                                        accent.r(),
+                                        accent.g(),
+                                        accent.b(),
+                                        if self.config.eq_enabled { 120 } else { 40 },
+                                    ),
                                 ),
                                 egui::StrokeKind::Inside,
                             );
                             ui.painter().text(
                                 pr_r.center(),
                                 Align2::CENTER_CENTER,
-                                pr_lbl,
+                                &pr_lbl,
                                 crate::ui::ui_semibold_font(10.5),
-                                if self.config.eq_enabled { accent } else { TEXT_DIM },
+                                if self.config.eq_enabled { PURE_WHITE } else { TEXT_DIM },
                             );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 if soft_pill_button_accent(
                                     ui,
                                     "eq_reset_flat",
                                     tr.eq_reset,
-                                    Vec2::new(76.0, 28.0),
+                                    Vec2::new(70.0, 28.0),
                                     false,
                                     false,
                                     accent,
@@ -14491,6 +17495,85 @@ impl VoidHiFiApp {
                                 .clicked()
                                 {
                                     self.pending_confirm = Some(PendingConfirmAction::ResetEqualizer);
+                                }
+
+                                // A/B Compare bypass pill
+                                let ab_bypass = self.audio.is_eq_ab_bypassed();
+                                if soft_pill_button_accent(
+                                    ui,
+                                    "eq_ab_compare",
+                                    if ab_bypass { "A/B: Raw" } else { "A/B" },
+                                    Vec2::new(if ab_bypass { 74.0 } else { 44.0 }, 28.0),
+                                    ab_bypass,
+                                    ab_bypass,
+                                    accent,
+                                    BloomCtx::off(),
+                                )
+                                .on_hover_text(if is_ru {
+                                    "Мгновенное сравнение A/B (обоход EQ без сброса)"
+                                } else {
+                                    "Instant A/B compare (bypass EQ without losing curve)"
+                                })
+                                .clicked()
+                                {
+                                    self.audio.toggle_eq_ab_bypass();
+                                    emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+                                }
+
+                                // Auto-Preamp headroom guard pill
+                                let auto_db = self.audio.eq_auto_preamp_db();
+                                let ap_lbl = if self.config.auto_preamp && auto_db < -0.05 {
+                                    format!("Auto {:.1}dB", auto_db)
+                                } else if is_ru {
+                                    "Авто-преамп".to_string()
+                                } else {
+                                    "Auto-Preamp".to_string()
+                                };
+                                let ap_w = (ap_lbl.chars().count() as f32 * 6.4 + 18.0).clamp(84.0, 114.0);
+                                if soft_pill_button_accent(
+                                    ui,
+                                    "eq_auto_preamp_pill",
+                                    &ap_lbl,
+                                    Vec2::new(ap_w, 28.0),
+                                    self.config.auto_preamp,
+                                    self.config.auto_preamp,
+                                    accent,
+                                    BloomCtx::off(),
+                                )
+                                .on_hover_text(if is_ru {
+                                    "Автоматически снижает преамп при плюсовых бустах, чтобы убрать клиппинг"
+                                } else {
+                                    "Automatically offsets headroom when bands boost above 0 dB to prevent clipping"
+                                })
+                                .clicked()
+                                {
+                                    self.config.auto_preamp = !self.config.auto_preamp;
+                                    self.audio.set_eq_auto_preamp(self.config.auto_preamp);
+                                    self.config.save();
+                                    emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+                                }
+
+                                // AutoEQ Headphones database button
+                                if soft_icon_pill_button_accent(
+                                    ui,
+                                    "eq_autoeq_btn",
+                                    Icon::Headphones,
+                                    "AutoEQ",
+                                    Vec2::new(86.0, 28.0),
+                                    self.show_autoeq_picker || self.config.active_autoeq_id.is_some(),
+                                    self.show_autoeq_picker,
+                                    accent,
+                                    bloom,
+                                )
+                                .on_hover_text(if is_ru {
+                                    "База профилей наушников AutoEQ (78 моделей IEM / Over-Ear / TWS / Gaming)"
+                                } else {
+                                    "AutoEQ headphone & IEM correction database (78 curated profiles)"
+                                })
+                                .clicked()
+                                {
+                                    self.show_autoeq_picker = !self.show_autoeq_picker;
+                                    emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
                                 }
 
                                 // Sleek Master Power Pill (`ON` / `OFF`)
@@ -14554,7 +17637,11 @@ impl VoidHiFiApp {
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
-                                let dot_col = lerp_color32(TEXT_DIM, accent, sw_t);
+                                let dot_col = lerp_color32(
+                                    TEXT_DIM,
+                                    Color32::from_rgb(22, 163, 74),
+                                    sw_t,
+                                );
                                 ui.painter().circle_filled(
                                     Pos2::new(pwr_r.left() + 13.0, pwr_r.center().y),
                                     3.6,
@@ -14638,17 +17725,17 @@ impl VoidHiFiApp {
                             );
                         }
 
-                        // Subtle frequency zone captions along the bottom-top margin
+                        // Subtle frequency zone captions pinned cleanly in the TOP margin (never overlapping live spectrum bars)
                         let graph_left = card_rect.left() + pad_left_axis;
                         let graph_right = (card_rect.right() - pad_right).max(graph_left + 80.0);
                         let inner_w = graph_right - graph_left;
-                        for (u, zone_lbl) in [(0.14_f32, "BASS"), (0.50_f32, "MIDS"), (0.86_f32, "TREBLE")] {
+                        for (u, zone_lbl) in [(0.16_f32, "BASS"), (0.50_f32, "MIDS"), (0.84_f32, "TREBLE")] {
                             painter.text(
-                                Pos2::new(graph_left + inner_w * u, card_rect.top() + 13.0),
+                                Pos2::new(graph_left + inner_w * u, card_rect.top() + 14.0),
                                 Align2::CENTER_CENTER,
                                 zone_lbl,
-                                FontId::monospace(8.5),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+                                FontId::monospace(8.8),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 92),
                             );
                         }
 
@@ -15270,7 +18357,7 @@ impl VoidHiFiApp {
                                     })
                                     .collect();
                                 let line_col = if sel {
-                                    accent
+                                    Color32::from_rgb(20, 22, 34)
                                 } else {
                                     lerp_color32(TEXT_SECONDARY, accent, 0.35 + p_hov * 0.45)
                                 };
@@ -15279,6 +18366,7 @@ impl VoidHiFiApp {
 
                                 if p_resp.clicked() {
                                     self.config.eq_preset = preset;
+                                    self.config.active_autoeq_id = None;
                                     if let Some(gains) = preset.gains_db() {
                                         self.config.eq_bands_db = gains;
                                     }
@@ -15288,6 +18376,258 @@ impl VoidHiFiApp {
                                 }
                             }
                         });
+
+                        // 5. AutoEQ Headphone Correction Database (78 models, visible right inside EQ with category filters & curve sparklines)
+                        if self.show_autoeq_picker {
+                            ui.add_space(12.0);
+                            let total_models = crate::audio::autoeq::all_profiles().len();
+                            let dev_key = self
+                                .config
+                                .output_device_name
+                                .clone()
+                                .unwrap_or_else(|| "System Default".to_string());
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(13, 14, 24, card_a.max(150)))
+                                .corner_radius(CornerRadius::same(16))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 84),
+                                ))
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(if is_ru {
+                                                format!("Пресеты наушников AutoEQ ({total_models} моделей)")
+                                            } else {
+                                                format!("AutoEQ Headphone Presets ({total_models} Models)")
+                                            })
+                                            .font(crate::ui::ui_semibold_font(13.5))
+                                            .color(PURE_WHITE),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let save_dev_lbl = if is_ru {
+                                                format!("Запомнить для «{}»", truncate_chars(&dev_key, 18))
+                                            } else {
+                                                format!("Bind to \"{}\"", truncate_chars(&dev_key, 18))
+                                            };
+                                            let sw = (save_dev_lbl.chars().count() as f32 * 6.2 + 20.0).clamp(120.0, 224.0);
+                                            if soft_pill_button_accent(
+                                                ui,
+                                                "eq_bind_device_btn",
+                                                &save_dev_lbl,
+                                                Vec2::new(sw, 24.0),
+                                                self.config.device_eq_profiles.contains_key(&dev_key),
+                                                false,
+                                                accent,
+                                                BloomCtx::off(),
+                                            )
+                                            .clicked()
+                                            {
+                                                let preset_name = self
+                                                    .config
+                                                    .active_autoeq_id
+                                                    .as_deref()
+                                                    .and_then(crate::audio::autoeq::find_by_id)
+                                                    .map(|p| format!("{} {}", p.brand, p.model))
+                                                    .unwrap_or_else(|| self.config.eq_preset.label_en().to_string());
+                                                self.config.device_eq_profiles.insert(
+                                                    dev_key.clone(),
+                                                    crate::config::DeviceEqProfile {
+                                                        preset_name: preset_name.clone(),
+                                                        autoeq_id: self.config.active_autoeq_id.clone(),
+                                                        gains: self.config.eq_bands_db,
+                                                        enabled: self.config.eq_enabled,
+                                                    },
+                                                );
+                                                self.config.save();
+                                                self.show_action_toast(
+                                                    if is_ru {
+                                                        format!("Профиль «{preset_name}» привязан к {dev_key}")
+                                                    } else {
+                                                        format!("Bound \"{preset_name}\" EQ to {dev_key}")
+                                                    },
+                                                    false,
+                                                );
+                                                emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(7.0);
+
+                                    // Category filter pills (All | Over-Ear | IEM | TWS | Gaming) + search input
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        let all_lbl = if is_ru { "Все" } else { "All" };
+                                        let all_sel = self.autoeq_category_filter.is_none();
+                                        if soft_pill_button_accent(
+                                            ui,
+                                            "autoeq_cat_all",
+                                            all_lbl,
+                                            Vec2::new(48.0, 24.0),
+                                            all_sel,
+                                            all_sel,
+                                            accent,
+                                            BloomCtx::off(),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.autoeq_category_filter = None;
+                                            emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+                                        }
+                                        for &cat in crate::audio::autoeq::AUTOEQ_CATEGORIES {
+                                            let sel = self.autoeq_category_filter == Some(cat);
+                                            let cw = (cat.chars().count() as f32 * 6.8 + 20.0).clamp(54.0, 92.0);
+                                            if soft_pill_button_accent(
+                                                ui,
+                                                ("autoeq_cat", cat),
+                                                cat,
+                                                Vec2::new(cw, 24.0),
+                                                sel,
+                                                sel,
+                                                accent,
+                                                BloomCtx::off(),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.autoeq_category_filter = Some(cat);
+                                                emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+                                            }
+                                        }
+                                        let sr_w = (ui.available_width() - 4.0).max(160.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.autoeq_search)
+                                                .hint_text(if is_ru {
+                                                    "Поиск: HD600, AirPods, HyperX, Moondrop, Sony..."
+                                                } else {
+                                                    "Search: HD600, AirPods, HyperX, Moondrop, Sony..."
+                                                })
+                                                .desired_width(sr_w),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+
+                                    let matches = crate::audio::autoeq::search_profiles_filtered(
+                                        &self.autoeq_search,
+                                        self.autoeq_category_filter,
+                                    );
+                                    ScrollArea::vertical()
+                                        .id_salt("autoeq_list_scroll")
+                                        .max_height(215.0)
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
+                                                for prof in matches {
+                                                    let sel = self.config.active_autoeq_id.as_deref() == Some(prof.id);
+                                                    let title_lbl = format!("{} {}", prof.brand, prof.model);
+                                                    let cat_w = (prof.form_factor.chars().count() as f32 * 5.6 + 14.0).max(38.0);
+                                                    let cw = (title_lbl.chars().count() as f32 * 6.5 + cat_w + 26.0).clamp(182.0, 268.0);
+                                                    let (cr, c_resp) =
+                                                        ui.allocate_exact_size(Vec2::new(cw, 52.0), Sense::click());
+                                                    let c_resp = c_resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(format!(
+                                                            "{} {} ({}) | Target: {} | Preamp: {:+.1} dB",
+                                                            prof.brand, prof.model, prof.form_factor, prof.target, prof.recommended_preamp_db
+                                                        ));
+                                                    let hov = c_resp.hovered();
+                                                    let fill = if sel {
+                                                        PURE_WHITE
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(18, 19, 30, if hov { 220 } else { 175 })
+                                                    };
+                                                    ui.painter().rect_filled(cr, CornerRadius::same(11), fill);
+                                                    if !sel {
+                                                        ui.painter().rect_stroke(
+                                                            cr,
+                                                            CornerRadius::same(11),
+                                                            Stroke::new(
+                                                                1.0_f32,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    255,
+                                                                    255,
+                                                                    255,
+                                                                    if hov { 64 } else { 24 },
+                                                                ),
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    let title_clip = Rect::from_min_max(
+                                                        Pos2::new(cr.left() + 10.0, cr.top() + 3.0),
+                                                        Pos2::new((cr.right() - cat_w - 8.0).max(cr.left() + 60.0), cr.top() + 24.0),
+                                                    );
+                                                    ui.painter().with_clip_rect(title_clip).text(
+                                                        Pos2::new(cr.left() + 10.0, cr.top() + 13.5),
+                                                        Align2::LEFT_CENTER,
+                                                        truncate_chars(&title_lbl, 22),
+                                                        crate::ui::ui_semibold_font(10.8),
+                                                        if sel { Color32::from_rgb(12, 12, 18) } else { PURE_WHITE },
+                                                    );
+                                                    ui.painter().text(
+                                                        Pos2::new(cr.right() - 9.0, cr.top() + 13.5),
+                                                        Align2::RIGHT_CENTER,
+                                                        prof.form_factor,
+                                                        FontId::monospace(8.5),
+                                                        if sel {
+                                                            Color32::from_rgba_unmultiplied(12, 12, 18, 165)
+                                                        } else {
+                                                            Color32::from_rgba_unmultiplied(185, 192, 215, 165)
+                                                        },
+                                                    );
+                                                    // Mini 10-band AutoEQ curve sparkline
+                                                    let spark_r = Rect::from_min_max(
+                                                        Pos2::new(cr.left() + 10.0, cr.top() + 25.0),
+                                                        Pos2::new(cr.right() - 10.0, cr.bottom() - 6.0),
+                                                    );
+                                                    let scy = spark_r.center().y;
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(spark_r.left(), scy), Pos2::new(spark_r.right(), scy)],
+                                                        Stroke::new(
+                                                            1.0_f32,
+                                                            if sel {
+                                                                Color32::from_rgba_unmultiplied(12, 12, 18, 42)
+                                                            } else {
+                                                                Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                                            },
+                                                        ),
+                                                    );
+                                                    let sh = (spark_r.height() * 0.48).max(3.0);
+                                                    let step_x = spark_r.width() / ((EQ_BANDS - 1) as f32);
+                                                    let pts: Vec<Pos2> = prof
+                                                        .gains_db
+                                                        .iter()
+                                                        .enumerate()
+                                                        .map(|(bi, &g)| {
+                                                            let px = spark_r.left() + (bi as f32) * step_x;
+                                                            let py = scy - (g.clamp(-8.0, 8.0) / 8.0) * sh;
+                                                            Pos2::new(px, py)
+                                                        })
+                                                        .collect();
+                                                    let line_col = if sel {
+                                                        Color32::from_rgb(20, 22, 34)
+                                                    } else if hov {
+                                                        accent
+                                                    } else {
+                                                        lerp_color32(TEXT_SECONDARY, accent, 0.45)
+                                                    };
+                                                    ui.painter()
+                                                        .add(egui::Shape::line(pts, Stroke::new(1.6_f32, line_col)));
+
+                                                    if c_resp.clicked() {
+                                                        self.config.eq_preset = EqPreset::Custom;
+                                                        self.config.active_autoeq_id = Some(prof.id.to_string());
+                                                        self.config.eq_bands_db = prof.gains_db;
+                                                        self.config.eq_enabled = true;
+                                                        self.audio.set_eq_ab_bypass(false);
+                                                        eq_changed = true;
+                                                        emit_ui_sfx(ui.ctx(), UiSoundKind::SoftTap);
+                                                    }
+                                                }
+                                            });
+                                        });
+                                });
+                        }
                     });
                 });
             });
@@ -15332,26 +18672,45 @@ impl VoidHiFiApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let has_any =
                             self.stats.total_listen_secs > 0.0 || self.stats.total_plays > 0;
-                        if has_any
-                            && soft_pill_button_accent(
-                                ui,
-                                "stats_reset_btn",
+                        if has_any {
+                            let (rr, r_resp) = ui.allocate_exact_size(Vec2::new(72.0, 26.0), Sense::click());
+                            let r_resp = r_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                rr,
+                                CornerRadius::same(13),
+                                Color32::from_rgba_unmultiplied(
+                                    230,
+                                    72,
+                                    82,
+                                    if r_resp.hovered() { 64 } else { 24 },
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                rr,
+                                CornerRadius::same(13),
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(245, 110, 118, if r_resp.hovered() { 165 } else { 78 }),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rr.center(),
+                                Align2::CENTER_CENTER,
                                 tr.stats_reset,
-                                Vec2::new(78.0, 26.0),
-                                false,
-                                false,
-                                accent,
-                                BloomCtx::off(),
-                            )
-                            .clicked()
-                        {
-                            reset_stats_req = true;
+                                FontId::proportional(11.0),
+                                Color32::from_rgb(255, 175, 180),
+                            );
+                            if r_resp.clicked() {
+                                reset_stats_req = true;
+                            }
+                            ui.add_space(10.0);
                         }
                         if soft_pill_button_accent(
                             ui,
                             "stats_sort_plays",
                             tr.stats_sort_plays,
-                            Vec2::new(98.0, 26.0),
+                            Vec2::new(96.0, 26.0),
                             self.stats_sort_by_plays,
                             self.stats_sort_by_plays,
                             accent,
@@ -15366,7 +18725,7 @@ impl VoidHiFiApp {
                             ui,
                             "stats_sort_time",
                             tr.stats_sort_time,
-                            Vec2::new(98.0, 26.0),
+                            Vec2::new(96.0, 26.0),
                             !self.stats_sort_by_plays,
                             !self.stats_sort_by_plays,
                             accent,
@@ -15380,25 +18739,56 @@ impl VoidHiFiApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
+                // Time Range filter row (7D / 30D / Year / All)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (ri, range) in crate::stats::StatsTimeRange::ALL.into_iter().enumerate() {
+                        let sel = self.stats_time_range == range;
+                        let lbl = range.label(is_ru);
+                        let rw = (lbl.chars().count() as f32 * 6.8 + 20.0).clamp(52.0, 96.0);
+                        if soft_pill_button_accent(
+                            ui,
+                            ("stats_range", ri),
+                            lbl,
+                            Vec2::new(rw, 24.0),
+                            sel,
+                            sel,
+                            accent,
+                            BloomCtx::off(),
+                        )
+                        .clicked()
+                        {
+                            self.stats_time_range = range;
+                            emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                        }
+                    }
+                });
 
-                // 3 KPI summary cards
+                ui.add_space(8.0);
+
+                // 3 KPI summary cards (time-range aware)
+                let range_summary = self.stats.summary_for_range(self.stats_time_range);
                 let gap = 10.0_f32;
                 let kpi_w = ((max_w - gap * 2.0) / 3.0).max(90.0);
                 let kpi_h = if compact { 58.0_f32 } else { 66.0_f32 };
                 let kpi_items = [
                     (
                         tr.stats_total_time,
-                        format_listen_duration(self.stats.total_listen_secs, is_ru),
+                        format_listen_duration(range_summary.total_listen_secs, is_ru),
                     ),
-                    (tr.stats_total_plays, self.stats.total_plays.to_string()),
+                    (tr.stats_total_plays, range_summary.total_plays.to_string()),
                     (
                         tr.stats_unique_tracks,
-                        format!(
-                            "{} / {}",
-                            self.stats.active_track_count(),
-                            self.stats.unique_artist_count()
-                        ),
+                        if self.stats_time_range == crate::stats::StatsTimeRange::AllTime {
+                            format!(
+                                "{} / {}",
+                                self.stats.active_track_count(),
+                                self.stats.unique_artist_count()
+                            )
+                        } else {
+                            range_summary.unique_tracks.to_string()
+                        },
                     ),
                 ];
                 ui.horizontal(|ui| {
@@ -15445,7 +18835,101 @@ impl VoidHiFiApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                // Hi-Fi Format Breakdown strip
+                let fb = &range_summary.format_breakdown;
+                if fb.total_count > 0 {
+                    let (fb_r, _) = ui.allocate_exact_size(Vec2::new(max_w, 40.0), Sense::hover());
+                    let fp = ui.painter_at(fb_r);
+                    if card_alpha > 0 {
+                        fp.rect_filled(
+                            fb_r,
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(14, 14, 24, card_alpha),
+                        );
+                    }
+                    fp.rect_stroke(
+                        fb_r,
+                        CornerRadius::same(12),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                crate::ui::panel_border_alpha(op, 0.0),
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let col_hires = Color32::from_rgb(245, 194, 86);
+                    let col_cd = Color32::from_rgb(86, 204, 242);
+                    let col_dsd = Color32::from_rgb(184, 134, 255);
+                    let col_lossy = Color32::from_rgb(138, 146, 168);
+
+                    let lossless_pct = fb.total_lossless_pct();
+                    let legend_items = [
+                        (col_hires, format!("Hi-Res {:.0}%", fb.hires_lossless_pct())),
+                        (col_cd, format!("CD Lossless {:.0}%", fb.cd_lossless_pct())),
+                        (col_dsd, format!("DSD {:.0}%", fb.dsd_pct())),
+                        (col_lossy, format!("Lossy {:.0}%", fb.lossy_pct())),
+                    ];
+                    let legend_y = fb_r.top() + 13.0;
+                    let legend_font = FontId::monospace(10.2);
+                    let lossless_lbl = format!("Lossless {:.0}%", lossless_pct);
+                    let lossless_g = fp.layout_no_wrap(lossless_lbl, legend_font.clone(), PEARL_WHITE);
+                    let lossless_x = fb_r.right() - 12.0 - lossless_g.size().x;
+                    if lossless_x > fb_r.left() + 180.0 {
+                        fp.galley(
+                            Pos2::new(lossless_x, legend_y - lossless_g.size().y * 0.5),
+                            lossless_g,
+                            PEARL_WHITE,
+                        );
+                    }
+                    let mut lx = fb_r.left() + 14.0;
+                    let max_lx = (lossless_x - 10.0).max(fb_r.left() + 160.0);
+                    for (dot_c, lbl) in legend_items {
+                        let g = fp.layout_no_wrap(lbl, legend_font.clone(), Color32::from_rgb(206, 210, 224));
+                        if lx + 11.0 + g.size().x > max_lx {
+                            break;
+                        }
+                        fp.circle_filled(Pos2::new(lx + 3.5, legend_y), 3.4, dot_c);
+                        fp.galley(
+                            Pos2::new(lx + 11.0, legend_y - g.size().y * 0.5),
+                            g.clone(),
+                            Color32::from_rgb(206, 210, 224),
+                        );
+                        lx += 11.0 + g.size().x + 14.0;
+                    }
+                    let bar_r = Rect::from_min_max(
+                        Pos2::new(fb_r.left() + 12.0, fb_r.bottom() - 11.0),
+                        Pos2::new(fb_r.right() - 12.0, fb_r.bottom() - 5.5),
+                    );
+                    fp.rect_filled(
+                        bar_r,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                    );
+                    let segs = [
+                        (fb.hires_lossless_pct() / 100.0, col_hires),
+                        (fb.cd_lossless_pct() / 100.0, col_cd),
+                        (fb.dsd_pct() / 100.0, col_dsd),
+                        (fb.lossy_pct() / 100.0, col_lossy),
+                    ];
+                    let mut seg_x = bar_r.left();
+                    for (frac, col) in segs {
+                        let w = (bar_r.width() * frac).max(0.0);
+                        if w >= 1.5 {
+                            fp.rect_filled(
+                                Rect::from_min_size(Pos2::new(seg_x, bar_r.top()), Vec2::new(w, bar_r.height())),
+                                CornerRadius::same(2),
+                                col,
+                            );
+                            seg_x += w;
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
 
                 // 4 sub-tabs: Tracks | Artists | Albums | Genres
                 ui.horizontal(|ui| {
@@ -15490,7 +18974,11 @@ impl VoidHiFiApp {
                         let list_w = ui.available_width().max(200.0);
                         match self.stats_subtab {
                             0 => {
-                                let items = self.stats.top_tracks(self.stats_sort_by_plays, 50);
+                                let items = self.stats.top_tracks_for_range(
+                                    self.stats_time_range,
+                                    self.stats_sort_by_plays,
+                                    50,
+                                );
                                 if items.is_empty() {
                                     ui.add_space(60.0);
                                     ui.vertical_centered(|ui| {
@@ -15524,12 +19012,17 @@ impl VoidHiFiApp {
                                     let sub = if item.album.is_empty() {
                                         item.artist.clone()
                                     } else {
-                                        format!("{} — {}", item.artist, item.album)
+                                        format!("{} · {}", item.artist, item.album)
+                                    };
+                                    let plays_unit = if !is_ru && item.play_count == 1 {
+                                        "play"
+                                    } else {
+                                        tr.stats_plays_unit
                                     };
                                     let right_lbl = format!(
                                         "{} {} · {}",
                                         item.play_count,
-                                        tr.stats_plays_unit,
+                                        plays_unit,
                                         format_listen_duration(item.listen_secs, is_ru)
                                     );
                                     if paint_stat_rank_row(
@@ -15653,9 +19146,29 @@ impl VoidHiFiApp {
         }
         if let Some(album) = open_album_req {
             self.push_nav_history();
-            self.nav_tab = NavTab::AllTracks;
-            self.search_query = album;
-            self.search_expanded = true;
+            let alb_trim = album.trim();
+            if let Some(trk) = self
+                .tracks
+                .iter()
+                .find(|t| t.album.trim().eq_ignore_ascii_case(alb_trim))
+            {
+                let primary_art = trk
+                    .artists
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| trk.artist.clone())
+                    .trim()
+                    .to_lowercase();
+                if !primary_art.is_empty() {
+                    self.nav_tab = NavTab::Artists;
+                    self.selected_artist_filter = Some(primary_art);
+                    self.selected_artist_album = Some(ArtistAlbumView::Album(album));
+                } else {
+                    self.nav_tab = NavTab::Albums;
+                }
+            } else {
+                self.nav_tab = NavTab::Albums;
+            }
             self.switch_center_mode(CenterMode::Library);
         }
         if let Some(genre) = open_genre_req {
@@ -15933,11 +19446,8 @@ impl VoidHiFiApp {
             self.action_toast = Some((msg, 3.5));
             return;
         }
-        let redir = if self.config.spotify.redirect_uri.trim().is_empty() {
-            spotify::DEFAULT_REDIRECT_URI.to_string()
-        } else {
-            self.config.spotify.redirect_uri.trim().to_string()
-        };
+        let redir = spotify::normalize_redirect_uri(&self.config.spotify.redirect_uri);
+        self.config.spotify.redirect_uri = redir.clone();
         self.spotify_oauth_running = true;
         self.spotify_login_feedback = Some((tr.stream_spotify_oauth_waiting.to_string(), false));
         let tx = self.track_assets_tx.clone();
@@ -15946,6 +19456,43 @@ impl VoidHiFiApp {
             .name("void-spotify-oauth".to_string())
             .spawn(move || {
                 let result = spotify::run_pkce_oauth_login(&cid, &redir);
+                let _ = tx.send(TrackAsyncEvent::SpotifyOAuthDone { result });
+                ctx_wake.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_spotify_sp_dc_login(&mut self, raw_sp_dc: String, ctx: &Context) {
+        if self.spotify_oauth_running {
+            return;
+        }
+        let is_ru = self.config.language == Language::Ru;
+        let Some(clean) = spotify::clean_sp_dc_input(&raw_sp_dc) else {
+            let msg = if is_ru {
+                "Вставьте cookie sp_dc (или выберите cookies.txt)"
+            } else {
+                "Paste your sp_dc cookie (or pick cookies.txt)"
+            }
+            .to_string();
+            self.spotify_login_feedback = Some((msg.clone(), true));
+            self.action_toast = Some((msg, 3.5));
+            return;
+        };
+        self.spotify_oauth_running = true;
+        self.spotify_login_feedback = Some((
+            if is_ru {
+                "Проверка сессии Spotify (sp_dc)...".to_string()
+            } else {
+                "Verifying Spotify web session (sp_dc)...".to_string()
+            },
+            false,
+        ));
+        let tx = self.track_assets_tx.clone();
+        let ctx_wake = ctx.clone();
+        std::thread::Builder::new()
+            .name("void-spotify-spdc".to_string())
+            .spawn(move || {
+                let result = spotify::exchange_sp_dc_for_token(&clean);
                 let _ = tx.send(TrackAsyncEvent::SpotifyOAuthDone { result });
                 ctx_wake.request_repaint();
             })
@@ -16010,13 +19557,15 @@ impl VoidHiFiApp {
                         result,
                     });
                 } else if !sp_cfg.is_connected() {
+                    let result = spotify::search_spotify_guest_catalog(&q, page_size)
+                        .map_err(|e| format!("{need_auth_msg} ({e})"));
                     let _ = tx.send(TrackAsyncEvent::SpotifySearchDone {
                         ticket,
                         append: false,
                         requested_count: page_size,
                         has_more: false,
                         refreshed_tokens: None,
-                        result: Err(need_auth_msg),
+                        result,
                     });
                 } else {
                     match spotify::ensure_valid_token(&sp_cfg) {
@@ -16557,9 +20106,16 @@ impl VoidHiFiApp {
         std::thread::Builder::new()
             .name("void-tidal-auth".to_string())
             .spawn(move || {
-                let result = providers::connect_tidal_token(&tok).map(
+                let clean_tok = tok
+                    .trim()
+                    .strip_prefix("Bearer ")
+                    .or_else(|| tok.trim().strip_prefix("bearer "))
+                    .unwrap_or(tok.trim())
+                    .trim()
+                    .to_string();
+                let result = providers::connect_tidal_token(&clean_tok).map(
                     |(user_id, country_code, display_name)| ProviderAuthOutcome::Tidal {
-                        access_token: tok,
+                        access_token: clean_tok,
                         refresh_token: None,
                         user_id,
                         country_code,
@@ -16691,6 +20247,7 @@ impl VoidHiFiApp {
         let mut toggle_drawer_spotify = false;
         let mut signout_spotify = false;
         let mut start_spotify_oauth = false;
+        let mut start_spotify_sp_dc: Option<String> = None;
         let mut save_spotify_cfg = false;
 
         let mut open_provider: Option<StreamProvider> = None;
@@ -16877,9 +20434,9 @@ impl VoidHiFiApp {
                                                 } else if sp_configured {
                                                     if is_ru { "Настроен" } else { "Configured" }
                                                 } else if is_ru {
-                                                    "Ссылки"
+                                                    "Гость"
                                                 } else {
-                                                    "Links only"
+                                                    "Guest"
                                                 };
                                                 let sub = if sp_conn {
                                                     self.config
@@ -16969,7 +20526,9 @@ impl VoidHiFiApp {
                                         );
                                         let c_hov = ui.ctx().animate_bool_with_time_and_easing(
                                             ui.make_persistent_id(("hub_card_hov", id_tag)),
-                                            card_hover_resp.hovered() || drawer_open,
+                                            card_hover_resp.hovered()
+                                                || ui.rect_contains_pointer(cr)
+                                                || drawer_open,
                                             0.16,
                                             egui::emath::easing::cubic_out,
                                         );
@@ -16979,7 +20538,7 @@ impl VoidHiFiApp {
                                         if fill_a > 0 {
                                             ui.painter().rect_filled(
                                                 cr,
-                                                CornerRadius::same(18),
+                                                CornerRadius::same(RADIUS_XL),
                                                 Color32::from_rgba_unmultiplied(15, 16, 26, fill_a),
                                             );
                                         }
@@ -17000,7 +20559,7 @@ impl VoidHiFiApp {
                                         };
                                         ui.painter().rect_stroke(
                                             cr,
-                                            CornerRadius::same(18),
+                                            CornerRadius::same(RADIUS_XL),
                                             Stroke::new(1.0_f32, rim_col),
                                             egui::StrokeKind::Inside,
                                         );
@@ -17015,12 +20574,14 @@ impl VoidHiFiApp {
                                             brand_col,
                                         );
 
+                                        let clipped_card = cr.shrink(4.0).intersect(ui.clip_rect());
+                                        if clipped_card.is_positive() {
                                         let mut c_ui = ui.new_child(
                                             egui::UiBuilder::new()
                                                 .max_rect(cr.shrink2(Vec2::new(16.0, 14.0)))
                                                 .layout(Layout::top_down(Align::Min)),
                                         );
-                                        c_ui.set_clip_rect(cr.shrink(4.0));
+                                        c_ui.set_clip_rect(clipped_card);
 
                                         // Top row: Icon Tile + Name/Status + Pin Icon Button
                                         c_ui.horizontal(|ui| {
@@ -17217,6 +20778,7 @@ impl VoidHiFiApp {
                                                     }),
                                             );
                                         }
+                                        }
                                     }
                                 });
                                 ui.add_space(grid_gap);
@@ -17241,7 +20803,7 @@ impl VoidHiFiApp {
                                     };
                                     egui::Frame::NONE
                                         .fill(Color32::from_rgba_unmultiplied(15, 16, 26, card_alpha.max(195)))
-                                        .corner_radius(CornerRadius::same(16))
+                                        .corner_radius(CornerRadius::same(RADIUS_LG))
                                         .stroke(Stroke::new(
                                             1.0_f32,
                                             Color32::from_rgba_unmultiplied(
@@ -17495,22 +21057,137 @@ impl VoidHiFiApp {
                                                 HubSvc::Spotify => {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(tr.stream_spotify_hint)
-                                                                .size(12.0)
-                                                                .color(stage_sec),
+                                                            RichText::new(if is_ru {
+                                                                "Быстрый вход без Developer App: войдите на open.spotify.com и вставьте cookie sp_dc (DevTools -> Application -> Cookies) или импортируйте cookies.txt."
+                                                            } else {
+                                                                "Quick sign-in without Developer App: sign in on open.spotify.com and paste your sp_dc cookie (DevTools -> Application -> Cookies) or import cookies.txt."
+                                                            })
+                                                            .size(12.0)
+                                                            .color(stage_sec),
                                                         )
                                                         .wrap(),
                                                     );
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new("sp_dc:")
+                                                                .size(12.0)
+                                                                .strong()
+                                                                .color(brand_col),
+                                                        );
+                                                        ui.add_sized(
+                                                            Vec2::new(
+                                                                (ui.available_width() - 8.0)
+                                                                    .clamp(120.0, 380.0),
+                                                                26.0,
+                                                            ),
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.spotify_sp_dc_input,
+                                                            )
+                                                            .password(true)
+                                                            .hint_text("AQB... (cookie sp_dc)"),
+                                                        );
+                                                    });
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                                        let spdc_lbl = if self.spotify_oauth_running {
+                                                            tr.stream_btn_connecting
+                                                        } else if is_ru {
+                                                            "Войти по sp_dc"
+                                                        } else {
+                                                            "Connect sp_dc"
+                                                        };
+                                                        if soft_pill_button_accent(
+                                                            ui,
+                                                            "hub_spotify_spdc_btn",
+                                                            spdc_lbl,
+                                                            Vec2::new(152.0, 28.0),
+                                                            true,
+                                                            true,
+                                                            brand_col,
+                                                            bloom,
+                                                        )
+                                                        .clicked()
+                                                            && !self.spotify_oauth_running
+                                                        {
+                                                            start_spotify_sp_dc =
+                                                                Some(self.spotify_sp_dc_input.clone());
+                                                        }
+                                                        if soft_pill_button_accent(
+                                                            ui,
+                                                            "hub_spotify_cookies_txt",
+                                                            if is_ru {
+                                                                "Из cookies.txt"
+                                                            } else {
+                                                                "Import cookies.txt"
+                                                            },
+                                                            Vec2::new(146.0, 28.0),
+                                                            false,
+                                                            false,
+                                                            brand_col,
+                                                            BloomCtx::off(),
+                                                        )
+                                                        .clicked()
+                                                            && !self.spotify_oauth_running
+                                                        {
+                                                            if let Some(file) = rfd::FileDialog::new()
+                                                                .add_filter("Cookies", &["txt"])
+                                                                .pick_file()
+                                                            {
+                                                                match spotify::extract_sp_dc_from_cookies_file(&file) {
+                                                                    Ok(val) => {
+                                                                        start_spotify_sp_dc = Some(val);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        self.spotify_login_feedback =
+                                                                            Some((e.clone(), true));
+                                                                        self.action_toast = Some((e, 4.0));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if soft_pill_button_accent(
+                                                            ui,
+                                                            "hub_spotify_open_web",
+                                                            if is_ru {
+                                                                "Открыть Spotify Web"
+                                                            } else {
+                                                                "Open Spotify Web"
+                                                            },
+                                                            Vec2::new(160.0, 28.0),
+                                                            false,
+                                                            false,
+                                                            brand_col,
+                                                            BloomCtx::off(),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            updater::open_external_url(
+                                                                "https://open.spotify.com",
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.add_space(6.0);
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(tr.stream_spotify_drm_note)
-                                                                .size(11.5)
+                                                                .size(11.2)
                                                                 .color(TEXT_DIM),
                                                         )
                                                         .wrap(),
                                                     );
                                                     ui.add_space(8.0);
+                                                    ui.label(
+                                                        RichText::new(if is_ru {
+                                                            "Или через OAuth2 PKCE (свой Spotify Developer App, Redirect URI только 127.0.0.1):"
+                                                        } else {
+                                                            "Or via OAuth2 PKCE (own Spotify Developer App, use 127.0.0.1 Redirect URI):"
+                                                        })
+                                                        .size(11.5)
+                                                        .color(stage_sec),
+                                                    );
+                                                    ui.add_space(6.0);
                                                     ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new(tr.stream_spotify_client_id)
@@ -17538,8 +21215,8 @@ impl VoidHiFiApp {
                                                         );
                                                         ui.add_sized(
                                                             Vec2::new(
-                                                                (ui.available_width() - 8.0)
-                                                                    .clamp(110.0, 360.0),
+                                                                (ui.available_width() - 102.0)
+                                                                    .clamp(110.0, 290.0),
                                                                 26.0,
                                                             ),
                                                             egui::TextEdit::singleline(
@@ -17547,6 +21224,33 @@ impl VoidHiFiApp {
                                                             )
                                                             .hint_text(spotify::DEFAULT_REDIRECT_URI),
                                                         );
+                                                        if soft_pill_button_accent(
+                                                            ui,
+                                                            "hub_spotify_copy_redir",
+                                                            if is_ru { "Копир. URI" } else { "Copy URI" },
+                                                            Vec2::new(90.0, 26.0),
+                                                            false,
+                                                            false,
+                                                            brand_col,
+                                                            BloomCtx::off(),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            let norm = spotify::normalize_redirect_uri(
+                                                                &self.config.spotify.redirect_uri,
+                                                            );
+                                                            self.config.spotify.redirect_uri = norm.clone();
+                                                            ctx.copy_text(norm);
+                                                            self.action_toast = Some((
+                                                                if is_ru {
+                                                                    "Redirect URI скопирован".to_string()
+                                                                } else {
+                                                                    "Redirect URI copied".to_string()
+                                                                },
+                                                                2.0,
+                                                            ));
+                                                            emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                                                        }
                                                     });
                                                     ui.add_space(8.0);
                                                     ui.horizontal_wrapped(|ui| {
@@ -17580,25 +21284,18 @@ impl VoidHiFiApp {
                                                             "hub_spotify_oauth",
                                                             oauth_lbl,
                                                             Vec2::new(oauth_w, 28.0),
-                                                            true,
-                                                            true,
+                                                            false,
+                                                            false,
                                                             brand_col,
-                                                            bloom,
+                                                            BloomCtx::off(),
                                                         )
                                                         .clicked()
                                                             && !self.spotify_oauth_running
                                                         {
-                                                            if self
-                                                                .config
-                                                                .spotify
-                                                                .redirect_uri
-                                                                .trim()
-                                                                .is_empty()
-                                                            {
-                                                                self.config.spotify.redirect_uri =
-                                                                    spotify::DEFAULT_REDIRECT_URI
-                                                                        .to_string();
-                                                            }
+                                                            self.config.spotify.redirect_uri =
+                                                                spotify::normalize_redirect_uri(
+                                                                    &self.config.spotify.redirect_uri,
+                                                                );
                                                             self.config.save();
                                                             start_spotify_oauth = true;
                                                         }
@@ -17629,6 +21326,7 @@ impl VoidHiFiApp {
                                                         .clicked()
                                                         {
                                                             self.config.spotify.clear_session();
+                                                            self.spotify_sp_dc_input.clear();
                                                             self.spotify_setup_open = false;
                                                             auth_changed = true;
                                                         }
@@ -17963,6 +21661,7 @@ impl VoidHiFiApp {
                                     ui.add_space(grid_gap);
                                 }
                             }
+                            ui.add_space(16.0);
                         });
                     });
                 });
@@ -18028,9 +21727,8 @@ impl VoidHiFiApp {
             auth_changed = true;
         }
         if save_spotify_cfg {
-            if self.config.spotify.redirect_uri.trim().is_empty() {
-                self.config.spotify.redirect_uri = spotify::DEFAULT_REDIRECT_URI.to_string();
-            }
+            self.config.spotify.redirect_uri =
+                spotify::normalize_redirect_uri(&self.config.spotify.redirect_uri);
             self.config.save();
             self.action_toast = Some((tr.stream_spotify_saved_toast.to_string(), 2.5));
             emit_ui_sfx(ctx, UiSoundKind::SoftTap);
@@ -18054,6 +21752,9 @@ impl VoidHiFiApp {
         if open_ytm {
             self.switch_center_mode(CenterMode::YouTubeMusic);
             emit_ui_sfx(ctx, UiSoundKind::TabSwitch);
+        }
+        if let Some(sp_dc_val) = start_spotify_sp_dc {
+            self.spawn_spotify_sp_dc_login(sp_dc_val, ctx);
         }
         if start_spotify_oauth {
             self.spawn_spotify_oauth_login(ctx);
@@ -18107,13 +21808,13 @@ impl VoidHiFiApp {
         painter.rect_filled(
             rect,
             CornerRadius::same(rad),
-            Color32::from_rgba_unmultiplied(14, 15, 21, bg_a),
+            Color32::from_rgba_unmultiplied(12, 13, 19, bg_a),
         );
         if !ultra && rect.width() > 64.0 && rect.height() > 22.0 {
             let inset_y = (rad as f32 * 0.36).min(rect.height() * 0.25);
             let x0 = rect.left() + 3.0;
-            let x1 = rect.left() + (rect.width() * 0.16).max(40.0);
-            let x2 = rect.left() + (rect.width() * 0.56).min(rect.width() - 8.0);
+            let x1 = rect.left() + (rect.width() * 0.18).max(44.0);
+            let x2 = rect.left() + (rect.width() * 0.62).min(rect.width() - 8.0);
             let x3 = rect.right() - 3.0;
             let ys = [
                 rect.top() + 1.5,
@@ -18122,16 +21823,62 @@ impl VoidHiFiApp {
                 rect.bottom() - 1.5,
             ];
             let xs = [x0, x1, x2, x3];
-            let glow_c = lerp_color32(style.glow_tint, style.accent, 0.24);
-            let cols = [
-                Color32::from_rgba_unmultiplied(glow_c.r(), glow_c.g(), glow_c.b(), 36),
-                Color32::from_rgba_unmultiplied(glow_c.r(), glow_c.g(), glow_c.b(), 94),
-                Color32::from_rgba_unmultiplied(glow_c.r(), glow_c.g(), glow_c.b(), 30),
-                Color32::from_rgba_unmultiplied(glow_c.r(), glow_c.g(), glow_c.b(), 0),
-            ];
+            let glow_left = lerp_color32(style.glow_tint, style.accent, 0.32);
+            let glow_mid = lerp_color32(style.glow_tint, style.secondary_accent, 0.28);
+            let cols = match style.kind {
+                StreamPlatformKind::Spotify => [
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 108),
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 74),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 26),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 0),
+                ],
+                StreamPlatformKind::YandexMusic => [
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 98),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 82),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 34),
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 12),
+                ],
+                StreamPlatformKind::Tidal => [
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 82),
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 48),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 18),
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 30),
+                ],
+                StreamPlatformKind::Qobuz => [
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 92),
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 64),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 28),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 14),
+                ],
+                StreamPlatformKind::YouTubeMusic => [
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 54),
+                    Color32::from_rgba_unmultiplied(glow_left.r(), glow_left.g(), glow_left.b(), 106),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 34),
+                    Color32::from_rgba_unmultiplied(glow_mid.r(), glow_mid.g(), glow_mid.b(), 0),
+                ],
+            };
             let mut mesh = egui::Mesh::default();
             for (ry, &y) in ys.iter().enumerate() {
-                let row_fade = if ry == 0 || ry == 3 { 0.30_f32 } else { 1.0_f32 };
+                let row_fade = match style.kind {
+                    StreamPlatformKind::Spotify => {
+                        if ry == 0 {
+                            1.0_f32
+                        } else if ry == 1 {
+                            0.78_f32
+                        } else if ry == 2 {
+                            0.42_f32
+                        } else {
+                            0.18_f32
+                        }
+                    }
+                    _ => {
+                        if ry == 0 || ry == 3 {
+                            0.32_f32
+                        } else {
+                            1.0_f32
+                        }
+                    }
+                };
                 for (rx, &x) in xs.iter().enumerate() {
                     let base = cols[rx];
                     let a = ((base.a() as f32) * row_fade) as u8;
@@ -18152,13 +21899,111 @@ impl VoidHiFiApp {
                 }
             }
             painter.add(egui::Shape::mesh(mesh));
+
+            // Signature subtle platform motif inside the banner (purely vector, zero perf cost)
+            let clipped = painter.with_clip_rect(rect.shrink(1.5));
+            match style.kind {
+                StreamPlatformKind::YandexMusic => {
+                    // Warm golden "My Wave" subtle concentric rings on the left-center
+                    let c = Pos2::new(rect.left() + 86.0, rect.center().y + 4.0);
+                    for (ri, r) in [24.0_f32, 38.0, 54.0].into_iter().enumerate() {
+                        let ring_c = if ri == 1 {
+                            style.secondary_accent
+                        } else {
+                            style.accent
+                        };
+                        clipped.circle_stroke(
+                            c,
+                            r,
+                            Stroke::new(
+                                1.1_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    ring_c.r(),
+                                    ring_c.g(),
+                                    ring_c.b(),
+                                    26u8.saturating_sub((ri as u8) * 6),
+                                ),
+                            ),
+                        );
+                    }
+                }
+                StreamPlatformKind::Tidal => {
+                    // Sharp Hi-Fi corner bracket accents (architectural cyan/silver)
+                    let corner_c = Color32::from_rgba_unmultiplied(
+                        style.accent.r(),
+                        style.accent.g(),
+                        style.accent.b(),
+                        120,
+                    );
+                    let tl = rect.left_top() + Vec2::new(1.5, 1.5);
+                    let br = rect.right_bottom() - Vec2::new(1.5, 1.5);
+                    clipped.line_segment([tl, tl + Vec2::new(18.0, 0.0)], Stroke::new(1.5_f32, corner_c));
+                    clipped.line_segment([tl, tl + Vec2::new(0.0, 14.0)], Stroke::new(1.5_f32, corner_c));
+                    clipped.line_segment([br, br - Vec2::new(18.0, 0.0)], Stroke::new(1.5_f32, corner_c));
+                    clipped.line_segment([br, br - Vec2::new(0.0, 14.0)], Stroke::new(1.5_f32, corner_c));
+                }
+                StreamPlatformKind::Qobuz => {
+                    // Refined champagne-gold studio top accent hairline
+                    let gold = style.secondary_accent;
+                    clipped.line_segment(
+                        [
+                            Pos2::new(rect.left() + 14.0, rect.top() + 1.5),
+                            Pos2::new(rect.left() + (rect.width() * 0.45).max(120.0), rect.top() + 1.5),
+                        ],
+                        Stroke::new(
+                            1.5_f32,
+                            Color32::from_rgba_unmultiplied(gold.r(), gold.g(), gold.b(), 135),
+                        ),
+                    );
+                }
+                StreamPlatformKind::Spotify => {
+                    // Top emerald header sheen
+                    clipped.line_segment(
+                        [
+                            Pos2::new(rect.left() + 16.0, rect.top() + 1.5),
+                            Pos2::new(rect.right() - 16.0, rect.top() + 1.5),
+                        ],
+                        Stroke::new(
+                            1.4_f32,
+                            Color32::from_rgba_unmultiplied(
+                                style.accent.r(),
+                                style.accent.g(),
+                                style.accent.b(),
+                                92,
+                            ),
+                        ),
+                    );
+                }
+                StreamPlatformKind::YouTubeMusic => {
+                    // Signature crimson ambient top edge highlight
+                    clipped.line_segment(
+                        [
+                            Pos2::new(rect.left() + 18.0, rect.top() + 1.5),
+                            Pos2::new(rect.left() + (rect.width() * 0.36).max(96.0), rect.top() + 1.5),
+                        ],
+                        Stroke::new(
+                            1.6_f32,
+                            Color32::from_rgba_unmultiplied(
+                                style.accent.r(),
+                                style.accent.g(),
+                                style.accent.b(),
+                                130,
+                            ),
+                        ),
+                    );
+                }
+            }
         }
         let bar_h = (rect.height() - 16.0).max(12.0);
         let accent_bar = Rect::from_min_size(
             Pos2::new(rect.left() + 4.0, rect.center().y - bar_h * 0.5),
-            Vec2::new(2.5, bar_h),
+            Vec2::new(if style.kind == StreamPlatformKind::Tidal { 2.0 } else { 3.0 }, bar_h),
         );
-        painter.rect_filled(accent_bar, CornerRadius::same(2), style.accent);
+        painter.rect_filled(
+            accent_bar,
+            CornerRadius::same(if style.kind == StreamPlatformKind::Tidal { 0 } else { 2 }),
+            style.accent,
+        );
         painter.rect_stroke(
             rect,
             CornerRadius::same(rad),
@@ -18168,7 +22013,7 @@ impl VoidHiFiApp {
                     style.accent.r(),
                     style.accent.g(),
                     style.accent.b(),
-                    46,
+                    if style.kind == StreamPlatformKind::Tidal { 64 } else { 46 },
                 ),
             ),
             egui::StrokeKind::Inside,
@@ -18176,32 +22021,73 @@ impl VoidHiFiApp {
     }
 
     fn paint_stream_badge_pill(ui: &mut Ui, label: &str, style: StreamPlatformStyle) {
+        let badge_col = if style.kind == StreamPlatformKind::Qobuz {
+            style.secondary_accent
+        } else {
+            style.accent
+        };
         egui::Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(
-                style.accent.r(),
-                style.accent.g(),
-                style.accent.b(),
-                28,
+                badge_col.r(),
+                badge_col.g(),
+                badge_col.b(),
+                30,
             ))
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(style.pill_radius.min(10)))
             .stroke(Stroke::new(
                 1.0_f32,
                 Color32::from_rgba_unmultiplied(
-                    style.accent.r(),
-                    style.accent.g(),
-                    style.accent.b(),
-                    90,
+                    badge_col.r(),
+                    badge_col.g(),
+                    badge_col.b(),
+                    108,
                 ),
             ))
-            .inner_margin(Margin::symmetric(7, 2))
+            .inner_margin(Margin::symmetric(8, 2))
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(label)
                         .font(FontId::monospace(9.8))
                         .strong()
-                        .color(lerp_color32(style.accent, PURE_WHITE, 0.25)),
+                        .color(lerp_color32(badge_col, PURE_WHITE, 0.25)),
                 );
             });
+    }
+
+    fn draw_stream_mood_chips(
+        ui: &mut Ui,
+        ctx: &Context,
+        id_salt: &str,
+        chips: &[(&str, &str)],
+        current_query: &str,
+        style: StreamPlatformStyle,
+        bloom: BloomCtx,
+    ) -> Option<String> {
+        let mut picked: Option<String> = None;
+        let q_low = current_query.trim().to_ascii_lowercase();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            for (idx, &(label, query)) in chips.iter().enumerate() {
+                let active = !q_low.is_empty() && q_low == query.to_ascii_lowercase();
+                let w = (label.chars().count() as f32 * 6.8 + 22.0).clamp(56.0, 140.0);
+                if soft_pill_button_accent(
+                    ui,
+                    ("stream_mood", id_salt, idx),
+                    label,
+                    Vec2::new(w, 25.0),
+                    active,
+                    active,
+                    style.accent,
+                    if active { bloom } else { BloomCtx::off() },
+                )
+                .clicked()
+                {
+                    emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                    picked = Some(query.to_string());
+                }
+            }
+        });
+        picked
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18963,9 +22849,11 @@ impl VoidHiFiApp {
                                     );
                                     let card_resp =
                                         card_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    let card_hovered =
+                                        card_resp.hovered() || ui.rect_contains_pointer(card_rect);
                                     let hov = ui.ctx().animate_bool_with_time_and_easing(
                                         ui.make_persistent_id(("sgrid_c", platform_id, is_artists, &g.key)),
-                                        card_resp.hovered(),
+                                        card_hovered,
                                         0.16,
                                         egui::emath::easing::cubic_out,
                                     );
@@ -19105,7 +22993,7 @@ impl VoidHiFiApp {
                                             Align2::CENTER_CENTER,
                                             truncate_chars(&g.name, max_ch),
                                             FontId::proportional(12.5),
-                                            if card_resp.hovered() { PURE_WHITE } else { stage_pri },
+                                            if card_hovered { PURE_WHITE } else { stage_pri },
                                         );
                                         p.text(
                                             Pos2::new(card_rect.center().x, txt_top + 23.0),
@@ -19120,7 +23008,7 @@ impl VoidHiFiApp {
                                             Align2::LEFT_CENTER,
                                             truncate_chars(&g.name, max_ch),
                                             FontId::proportional(12.5),
-                                            if card_resp.hovered() { PURE_WHITE } else { stage_pri },
+                                            if card_hovered { PURE_WHITE } else { stage_pri },
                                         );
                                         let sub = if g.subtitle.is_empty() {
                                             count_lbl
@@ -19216,7 +23104,7 @@ impl VoidHiFiApp {
                 .max_rect(banner_rect.shrink2(Vec2::new(14.0, 8.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        hero_ui.set_clip_rect(banner_rect.shrink(2.0));
+        hero_ui.set_clip_rect(banner_rect.shrink(2.0).intersect(ui.clip_rect()));
         {
             let ui = &mut hero_ui;
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -19624,6 +23512,42 @@ impl VoidHiFiApp {
             }
         });
 
+        // Signature YouTube Music quick mood/genre filter chips
+        ui.add_space(6.0);
+        let ytm_chips: &[(&str, &str)] = if is_ru {
+            &[
+                ("Чилл", "chill beats"),
+                ("Фонк", "phonk"),
+                ("Lo-Fi", "lofi hip hop"),
+                ("Синтвейв", "synthwave"),
+                ("Инди", "indie rock"),
+                ("Энергия", "electronic workout"),
+                ("Фокус", "ambient focus"),
+            ]
+        } else {
+            &[
+                ("Chill", "chill beats"),
+                ("Phonk", "phonk"),
+                ("Lo-Fi", "lofi hip hop"),
+                ("Synthwave", "synthwave"),
+                ("Indie", "indie rock"),
+                ("Energy", "electronic workout"),
+                ("Focus", "ambient focus"),
+            ]
+        };
+        if let Some(chip_q) = Self::draw_stream_mood_chips(
+            ui,
+            ctx,
+            "ytm",
+            ytm_chips,
+            &self.ytm_search_query,
+            style,
+            bloom,
+        ) {
+            self.ytm_search_query = chip_q;
+            search_trigger = true;
+        }
+
         if self.ytm_loading {
             ui.add_space(6.0);
             ui.label(RichText::new(tr.stream_loading).size(12.0).color(accent));
@@ -19644,15 +23568,16 @@ impl VoidHiFiApp {
 
         if self.ytm_tracks.is_empty() && !self.ytm_loading {
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.28);
+                ui.add_space(ui.available_height() * 0.24);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                 paint_icon(
                     ui.painter(),
-                    ui.cursor().min + Vec2::new(0.0, -16.0),
+                    icon_rect.center(),
                     28.0,
                     Icon::YouTubeMusic,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(tr.stream_empty_hint)
                         .size(13.5)
@@ -19896,7 +23821,8 @@ impl VoidHiFiApp {
         let tr = self.config.language.tr();
         let prefs = self.config.ui_prefs.clone();
         let show_covers = self.config.stream_show_covers;
-        let accent = StreamPlatformKind::YouTubeMusic.style(self.config.language == Language::Ru).accent;
+        let style = StreamPlatformKind::YouTubeMusic.style(self.config.language == Language::Ru);
+        let accent = style.accent;
         let bloom = self.current_bloom();
         let (stage_pri, stage_sec, _) = self.stage_ink_colors();
         let cur_path = self.current_track.as_ref().map(|t| t.path.clone());
@@ -19990,15 +23916,28 @@ impl VoidHiFiApp {
                                 bloom.tex,
                                 row_rect,
                                 accent,
-                                bloom.strength * 0.08,
+                                bloom.strength * 0.05,
                             );
                         }
                         painter.rect(
                             row_rect,
                             CornerRadius::same(10),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                            Color32::from_rgba_unmultiplied(16, 18, 28, 168),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    82,
+                                ),
+                            ),
                             egui::StrokeKind::Inside,
+                        );
+                        painter.rect_filled(
+                            row_rect,
+                            CornerRadius::same(10),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22),
                         );
                         let bar_r = Rect::from_min_size(
                             Pos2::new(row_rect.left() + 3.0, row_rect.top() + 7.0),
@@ -20324,7 +24263,8 @@ impl VoidHiFiApp {
     fn draw_ytm_tiles_view(&mut self, ui: &mut Ui, ctx: &Context, compact: bool) {
         let tr = self.config.language.tr();
         let prefs = self.config.ui_prefs.clone();
-        let accent = StreamPlatformKind::YouTubeMusic.style(self.config.language == Language::Ru).accent;
+        let style = StreamPlatformKind::YouTubeMusic.style(self.config.language == Language::Ru);
+        let accent = style.accent;
         let bloom = self.current_bloom();
         let (stage_pri, stage_sec, _) = self.stage_ink_colors();
         let cur_path = self.current_track.as_ref().map(|t| t.path.clone());
@@ -20402,7 +24342,7 @@ impl VoidHiFiApp {
                             let card_resp = card_resp.on_hover_cursor(CursorIcon::PointingHand);
                             let hover_t = ui.ctx().animate_bool_with_time_and_easing(
                                 ui.make_persistent_id(("ytm_tile_h", &item.video_id)),
-                                card_resp.hovered(),
+                                card_resp.hovered() || ui.rect_contains_pointer(card_rect),
                                 0.18,
                                 egui::emath::easing::cubic_out,
                             );
@@ -20440,10 +24380,11 @@ impl VoidHiFiApp {
                                     (190.0 + hover_t * 45.0) as u8,
                                 )
                             };
-                            painter.rect_filled(draw_rect, CornerRadius::same(14), card_bg);
+                            let tile_rad = CornerRadius::same(style.card_radius);
+                            painter.rect_filled(draw_rect, tile_rad, card_bg);
                             painter.rect_stroke(
                                 draw_rect,
-                                CornerRadius::same(14),
+                                tile_rad,
                                 Stroke::new(
                                     1.0_f32,
                                     if is_current {
@@ -20742,7 +24683,7 @@ impl VoidHiFiApp {
                 .max_rect(banner_rect.shrink2(Vec2::new(14.0, 8.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        hero_ui.set_clip_rect(banner_rect.shrink(2.0));
+        hero_ui.set_clip_rect(banner_rect.shrink(2.0).intersect(ui.clip_rect()));
         {
             let ui = &mut hero_ui;
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -20750,15 +24691,24 @@ impl VoidHiFiApp {
             let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             ui.painter().circle_filled(
                 badge_r.center(),
-                17.0,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
+                15.0,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
             );
-            ui.painter().circle_filled(
+            ui.painter().circle_stroke(
                 badge_r.center(),
-                14.0,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46),
+                14.5,
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90),
+                ),
             );
-            paint_icon(ui.painter(), badge_r.center(), 16.0, Icon::Spotify, accent);
+            paint_icon(
+                ui.painter(),
+                badge_r.center(),
+                17.0,
+                Icon::Spotify,
+                lerp_color32(accent, PURE_WHITE, 0.35),
+            );
 
             ui.label(
                 RichText::new("Spotify")
@@ -21137,6 +25087,40 @@ impl VoidHiFiApp {
             }
         });
 
+        // Signature Spotify quick discovery pills
+        ui.add_space(6.0);
+        let sp_chips: &[(&str, &str)] = if is_ru {
+            &[
+                ("Топ хиты", "Top Hits"),
+                ("Чилл микс", "Chill Mix"),
+                ("Фонк", "Phonk"),
+                ("Инди", "Indie"),
+                ("Ночной драйв", "Night Drive"),
+                ("Электроника", "Electronic"),
+            ]
+        } else {
+            &[
+                ("Top Hits", "Top Hits"),
+                ("Chill Mix", "Chill Mix"),
+                ("Phonk", "Phonk"),
+                ("Indie", "Indie"),
+                ("Night Drive", "Night Drive"),
+                ("Electronic", "Electronic"),
+            ]
+        };
+        if let Some(chip_q) = Self::draw_stream_mood_chips(
+            ui,
+            ctx,
+            "sp",
+            sp_chips,
+            &self.spotify_search_query,
+            style,
+            bloom,
+        ) {
+            self.spotify_search_query = chip_q;
+            search_trigger = true;
+        }
+
         if self.spotify_loading {
             ui.add_space(6.0);
             ui.label(
@@ -21161,15 +25145,16 @@ impl VoidHiFiApp {
 
         if self.spotify_tracks.is_empty() && !self.spotify_loading {
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.28);
+                ui.add_space(ui.available_height() * 0.24);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                 paint_icon(
                     ui.painter(),
-                    ui.cursor().min + Vec2::new(0.0, -16.0),
+                    icon_rect.center(),
                     28.0,
                     Icon::Spotify,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(tr.stream_spotify_empty_hint)
                         .size(13.5)
@@ -21418,7 +25403,8 @@ impl VoidHiFiApp {
         let tr = self.config.language.tr();
         let prefs = self.config.ui_prefs.clone();
         let show_covers = self.config.stream_show_covers;
-        let accent = Color32::from_rgb(30, 215, 96);
+        let style = StreamPlatformKind::Spotify.style(self.config.language == Language::Ru);
+        let accent = style.accent;
         let bloom = self.current_bloom();
         let (stage_pri, stage_sec, _) = self.stage_ink_colors();
         let cur_path = self.current_track.as_ref().map(|t| t.path.clone());
@@ -21513,15 +25499,28 @@ impl VoidHiFiApp {
                                 bloom.tex,
                                 row_rect,
                                 accent,
-                                bloom.strength * 0.08,
+                                bloom.strength * 0.05,
                             );
                         }
                         painter.rect(
                             row_rect,
                             CornerRadius::same(10),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                            Color32::from_rgba_unmultiplied(16, 18, 28, 168),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    82,
+                                ),
+                            ),
                             egui::StrokeKind::Inside,
+                        );
+                        painter.rect_filled(
+                            row_rect,
+                            CornerRadius::same(10),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22),
                         );
                         let bar_r = Rect::from_min_size(
                             Pos2::new(row_rect.left() + 3.0, row_rect.top() + 7.0),
@@ -21768,7 +25767,7 @@ impl VoidHiFiApp {
                                 &mut save_album_req,
                                 &mut save_offline_req,
                             );
-                            if !item.id.starts_with("it_") {
+                            if !item.id.starts_with("it_") && !item.id.starts_with("guest_") {
                                 ui.separator();
                                 if ui.button(tr.stream_spotify_ctx_open_browser).clicked() {
                                     open_browser_id = Some(item.id.clone());
@@ -21850,7 +25849,8 @@ impl VoidHiFiApp {
     fn draw_spotify_tiles_view(&mut self, ui: &mut Ui, ctx: &Context, compact: bool) {
         let tr = self.config.language.tr();
         let prefs = self.config.ui_prefs.clone();
-        let accent = Color32::from_rgb(30, 215, 96);
+        let style = StreamPlatformKind::Spotify.style(self.config.language == Language::Ru);
+        let accent = style.accent;
         let bloom = self.current_bloom();
         let (stage_pri, stage_sec, _) = self.stage_ink_colors();
         let cur_path = self.current_track.as_ref().map(|t| t.path.clone());
@@ -21929,7 +25929,7 @@ impl VoidHiFiApp {
                             let card_resp = card_resp.on_hover_cursor(CursorIcon::PointingHand);
                             let hover_t = ui.ctx().animate_bool_with_time_and_easing(
                                 ui.make_persistent_id(("sp_tile_h", &item.id)),
-                                card_resp.hovered(),
+                                card_resp.hovered() || ui.rect_contains_pointer(card_rect),
                                 0.18,
                                 egui::emath::easing::cubic_out,
                             );
@@ -21967,10 +25967,11 @@ impl VoidHiFiApp {
                                     (190.0 + hover_t * 45.0) as u8,
                                 )
                             };
-                            painter.rect_filled(draw_rect, CornerRadius::same(14), card_bg);
+                            let tile_rad = CornerRadius::same(style.card_radius);
+                            painter.rect_filled(draw_rect, tile_rad, card_bg);
                             painter.rect_stroke(
                                 draw_rect,
-                                CornerRadius::same(14),
+                                tile_rad,
                                 Stroke::new(
                                     1.0_f32,
                                     if is_current {
@@ -22145,7 +26146,7 @@ impl VoidHiFiApp {
                                     &mut save_album_req,
                                     &mut save_offline_req,
                                 );
-                                if !item.id.starts_with("it_") {
+                                if !item.id.starts_with("it_") && !item.id.starts_with("guest_") {
                                     ui.separator();
                                     if ui.button(tr.stream_spotify_ctx_open_browser).clicked() {
                                         open_browser_id = Some(item.id.clone());
@@ -22301,7 +26302,7 @@ impl VoidHiFiApp {
                 .max_rect(banner_rect.shrink2(Vec2::new(14.0, 8.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        hero_ui.set_clip_rect(banner_rect.shrink(2.0));
+        hero_ui.set_clip_rect(banner_rect.shrink(2.0).intersect(ui.clip_rect()));
         {
             let ui = &mut hero_ui;
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -22697,6 +26698,57 @@ impl VoidHiFiApp {
             }
         });
 
+        // Signature platform discovery chips (Yandex My Wave / Tidal Studio / Qobuz Hi-Res)
+        ui.add_space(6.0);
+        let prov_chips: &[(&str, &str)] = match provider {
+            StreamProvider::YandexMusic => {
+                if is_ru {
+                    &[
+                        ("Моя волна", "популярное"),
+                        ("Ночь", "night chill"),
+                        ("Фонк", "phonk"),
+                        ("Инди", "инди"),
+                        ("Фокус", "ambient"),
+                    ]
+                } else {
+                    &[
+                        ("My Wave", "popular"),
+                        ("Night", "night chill"),
+                        ("Phonk", "phonk"),
+                        ("Indie", "indie"),
+                        ("Focus", "ambient"),
+                    ]
+                }
+            }
+            StreamProvider::Tidal => &[
+                ("Hi-Res Jazz", "Jazz"),
+                ("Audiophile", "Acoustic"),
+                ("Electronic", "Electronic"),
+                ("Synthwave", "Synthwave"),
+                ("Ambient", "Ambient"),
+            ],
+            StreamProvider::Qobuz => &[
+                ("Classical", "Classical"),
+                ("Jazz Studio", "Jazz"),
+                ("Soul", "Soul"),
+                ("Acoustic", "Acoustic"),
+                ("Ambient", "Ambient"),
+            ],
+        };
+        let cur_prov_q = self.provider_state_ref(provider).search_query.clone();
+        if let Some(chip_q) = Self::draw_stream_mood_chips(
+            ui,
+            ctx,
+            provider.prefix(),
+            prov_chips,
+            &cur_prov_q,
+            style,
+            bloom,
+        ) {
+            self.provider_state_mut(provider).search_query = chip_q;
+            search_trigger = true;
+        }
+
         if is_loading {
             ui.add_space(6.0);
             ui.label(
@@ -22725,15 +26777,16 @@ impl VoidHiFiApp {
 
         if track_count == 0 && !is_loading {
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.28);
+                ui.add_space(ui.available_height() * 0.24);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                 paint_icon(
                     ui.painter(),
-                    ui.cursor().min + Vec2::new(0.0, -16.0),
+                    icon_rect.center(),
                     28.0,
                     p_icon,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(tr.stream_provider_empty_hint)
                         .size(13.5)
@@ -22994,8 +27047,9 @@ impl VoidHiFiApp {
         let tr = self.config.language.tr();
         let prefs = self.config.ui_prefs.clone();
         let show_covers = self.config.stream_show_covers;
-        let (r, g, b) = provider.accent_rgb();
-        let accent = Color32::from_rgb(r, g, b);
+        let style = StreamPlatformKind::from_provider(provider)
+            .style(self.config.language == Language::Ru);
+        let accent = style.accent;
         let bloom = self.current_bloom();
         let (stage_pri, stage_sec, _) = self.stage_ink_colors();
         let cur_path = self.current_track.as_ref().map(|t| t.path.clone());
@@ -23097,15 +27151,28 @@ impl VoidHiFiApp {
                                 bloom.tex,
                                 row_rect,
                                 accent,
-                                bloom.strength * 0.08,
+                                bloom.strength * 0.05,
                             );
                         }
                         painter.rect(
                             row_rect,
                             CornerRadius::same(10),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                            Color32::from_rgba_unmultiplied(16, 18, 28, 168),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    82,
+                                ),
+                            ),
                             egui::StrokeKind::Inside,
+                        );
+                        painter.rect_filled(
+                            row_rect,
+                            CornerRadius::same(10),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22),
                         );
                         let bar_r = Rect::from_min_size(
                             Pos2::new(row_rect.left() + 3.0, row_rect.top() + 7.0),
@@ -23452,8 +27519,9 @@ impl VoidHiFiApp {
     ) {
         let tr = self.config.language.tr();
         let prefs = self.config.ui_prefs.clone();
-        let (r, g, b) = provider.accent_rgb();
-        let accent = Color32::from_rgb(r, g, b);
+        let style = StreamPlatformKind::from_provider(provider)
+            .style(self.config.language == Language::Ru);
+        let accent = style.accent;
         let bloom = self.current_bloom();
         let (stage_pri, stage_sec, _) = self.stage_ink_colors();
         let cur_path = self.current_track.as_ref().map(|t| t.path.clone());
@@ -23536,7 +27604,7 @@ impl VoidHiFiApp {
                             let card_resp = card_resp.on_hover_cursor(CursorIcon::PointingHand);
                             let hover_t = ui.ctx().animate_bool_with_time_and_easing(
                                 ui.make_persistent_id(("prov_th", provider.prefix(), &item.id)),
-                                card_resp.hovered(),
+                                card_resp.hovered() || ui.rect_contains_pointer(card_rect),
                                 0.18,
                                 egui::emath::easing::cubic_out,
                             );
@@ -23574,10 +27642,11 @@ impl VoidHiFiApp {
                                     (190.0 + hover_t * 45.0) as u8,
                                 )
                             };
-                            painter.rect_filled(draw_rect, CornerRadius::same(14), card_bg);
+                            let tile_rad = CornerRadius::same(style.card_radius);
+                            painter.rect_filled(draw_rect, tile_rad, card_bg);
                             painter.rect_stroke(
                                 draw_rect,
-                                CornerRadius::same(14),
+                                tile_rad,
                                 Stroke::new(
                                     1.0_f32,
                                     if is_current {
@@ -23908,15 +27977,84 @@ impl VoidHiFiApp {
                                 .color(PURE_WHITE),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let search_w = (hdr_col_w * 0.36).clamp(130.0, 220.0);
+                            let search_w = (hdr_col_w * 0.36).clamp(150.0, 232.0);
                             let hint = if lang == Language::Ru {
                                 "Поиск настройки..."
                             } else {
                                 "Search settings..."
                             };
-                            let sr = ui.add_sized(
-                                Vec2::new(search_w, 28.0),
-                                egui::TextEdit::singleline(&mut self.settings_search).hint_text(hint),
+                            let (sr_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(search_w, 28.0), Sense::hover());
+                            let sr_id = ui.make_persistent_id("settings_search_input");
+                            let sr_foc = ctx.memory(|m| m.has_focus(sr_id));
+                            let set_op = self.config.ui_prefs.panel_opacity.clamp(0.0, 1.0);
+                            let set_card_a = crate::ui::panel_surface_alpha(set_op);
+                            let sr_fill_a = if sr_foc {
+                                set_card_a.max(150)
+                            } else {
+                                set_card_a.max(115)
+                            };
+                            ui.painter().rect_filled(
+                                sr_rect,
+                                CornerRadius::same(14),
+                                Color32::from_rgba_unmultiplied(14, 15, 24, sr_fill_a),
+                            );
+                            ui.painter().rect_stroke(
+                                sr_rect,
+                                CornerRadius::same(14),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if sr_foc {
+                                        Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            155,
+                                        )
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            crate::ui::panel_border_alpha(set_op, 0.0),
+                                        )
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Pos2::new(sr_rect.left() + 13.0, sr_rect.center().y),
+                                12.0,
+                                Icon::Search,
+                                if sr_foc || !self.settings_search.is_empty() {
+                                    PURE_WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            );
+                            let ed_r = Rect::from_min_max(
+                                Pos2::new(sr_rect.left() + 26.0, sr_rect.top() + 2.0),
+                                Pos2::new(sr_rect.right() - 10.0, sr_rect.bottom() - 2.0),
+                            );
+                            let mut ed_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(ed_r)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            ed_ui.set_clip_rect(ed_r.intersect(ui.clip_rect()));
+                            let sr = ed_ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_search)
+                                    .id(sr_id)
+                                    .frame(false)
+                                    .font(FontId::proportional(12.0))
+                                    .text_color(PURE_WHITE)
+                                    .hint_text(
+                                        RichText::new(hint)
+                                            .size(11.8)
+                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 138)),
+                                    )
+                                    .desired_width(ed_r.width()),
                             );
                             if sr.secondary_clicked() && !self.settings_search.is_empty() {
                                 self.settings_search.clear();
@@ -24133,11 +28271,16 @@ impl VoidHiFiApp {
                                     });
 
                                     ui.add_space(4.0);
+                                    let scale_lbl = if self.config.ui_scale_enabled {
+                                        format!("{} ({:.0}%)", tr.lbl_ui_scale, self.pending_ui_scale * 100.0)
+                                    } else {
+                                        format!("{} (Auto 100%)", tr.lbl_ui_scale)
+                                    };
                                     let (scale_tg_changed, scale_committed) =
                                         soft_param_row_deferred(
                                             ui,
                                             "prm_ui_scale",
-                                            tr.lbl_ui_scale,
+                                            &scale_lbl,
                                             &mut self.config.ui_scale_enabled,
                                             &mut self.pending_ui_scale,
                                             0.75,
@@ -24155,35 +28298,27 @@ impl VoidHiFiApp {
                                     }
 
                                     ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(tr.lbl_font)
-                                            .size(13.0)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (idx, fc) in FontChoice::ALL.into_iter().enumerate() {
-                                            let sel = self.config.font_choice == fc;
-                                            let lbl = fc.label(lang);
-                                            let fw = (lbl.chars().count() as f32 * 6.8 + 20.0)
-                                                .clamp(120.0, 215.0);
-                                            if soft_pill_button_accent(
-                                                ui,
-                                                ("font_opt", idx),
-                                                lbl,
-                                                Vec2::new(fw, 30.0),
-                                                sel,
-                                                sel,
-                                                accent,
-                                                bloom,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.config.font_choice = fc;
-                                                font_updated = true;
-                                                changed = true;
-                                            }
-                                        }
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(tr.lbl_font)
+                                                .size(13.0)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            egui::ComboBox::from_id_salt("void_font_combo")
+                                                .selected_text(self.config.font_choice.label(lang))
+                                                .width(230.0)
+                                                .show_ui(ui, |ui| {
+                                                    for fc in FontChoice::ALL {
+                                                        let sel = self.config.font_choice == fc;
+                                                        if ui.selectable_label(sel, fc.label(lang)).clicked() {
+                                                            self.config.font_choice = fc;
+                                                            font_updated = true;
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
                                     });
                                 });
                             }
@@ -25531,62 +29666,68 @@ impl VoidHiFiApp {
                                         accent,
                                         bloom,
                                     );
-                                    changed |= soft_param_row(
-                                        ui,
-                                        "prm_minimize_to_tray",
-                                        tr.opt_minimize_to_tray,
-                                        &mut self.config.minimize_to_tray,
-                                        None,
-                                        accent,
-                                        bloom,
-                                    );
-                                    changed |= soft_param_row(
-                                        ui,
-                                        "prm_taskbar_widget",
-                                        tr.opt_taskbar_widget,
-                                        &mut self.config.show_taskbar_widget,
-                                        None,
-                                        accent,
-                                        bloom,
-                                    );
-                                    if self.config.show_taskbar_widget
-                                        && self.config.taskbar_widget_x.is_some()
-                                    {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(6.0);
-                                            if soft_pill_button_accent(
-                                                ui,
-                                                "prm_reset_tb_widget_pos",
-                                                if lang == Language::Ru {
-                                                    "Сбросить позицию виджета"
-                                                } else {
-                                                    "Reset taskbar widget position"
-                                                },
-                                                Vec2::new(196.0, 24.0),
-                                                false,
-                                                false,
-                                                accent,
-                                                BloomCtx::off(),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.config.taskbar_widget_x = None;
-                                                crate::taskbar_widget::set_taskbar_widget_offset_x(
-                                                    None,
-                                                );
-                                                changed = true;
-                                            }
-                                        });
+                                    if crate::taskbar::supports_system_tray() {
+                                        changed |= soft_param_row(
+                                            ui,
+                                            "prm_minimize_to_tray",
+                                            tr.opt_minimize_to_tray,
+                                            &mut self.config.minimize_to_tray,
+                                            None,
+                                            accent,
+                                            bloom,
+                                        );
                                     }
-                                    if soft_param_row(
-                                        ui,
-                                        "prm_global_hotkeys",
-                                        tr.opt_global_hotkeys,
-                                        &mut self.config.global_hotkeys_enabled,
-                                        None,
-                                        accent,
-                                        bloom,
-                                    ) {
+                                    if crate::taskbar::supports_taskbar_widget() {
+                                        changed |= soft_param_row(
+                                            ui,
+                                            "prm_taskbar_widget",
+                                            tr.opt_taskbar_widget,
+                                            &mut self.config.show_taskbar_widget,
+                                            None,
+                                            accent,
+                                            bloom,
+                                        );
+                                        if self.config.show_taskbar_widget
+                                            && self.config.taskbar_widget_x.is_some()
+                                        {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(6.0);
+                                                if soft_pill_button_accent(
+                                                    ui,
+                                                    "prm_reset_tb_widget_pos",
+                                                    if lang == Language::Ru {
+                                                        "Сбросить позицию виджета"
+                                                    } else {
+                                                        "Reset taskbar widget position"
+                                                    },
+                                                    Vec2::new(196.0, 24.0),
+                                                    false,
+                                                    false,
+                                                    accent,
+                                                    BloomCtx::off(),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.config.taskbar_widget_x = None;
+                                                    crate::taskbar_widget::set_taskbar_widget_offset_x(
+                                                        None,
+                                                    );
+                                                    changed = true;
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if crate::taskbar::supports_global_hotkeys()
+                                        && soft_param_row(
+                                            ui,
+                                            "prm_global_hotkeys",
+                                            tr.opt_global_hotkeys,
+                                            &mut self.config.global_hotkeys_enabled,
+                                            None,
+                                            accent,
+                                            bloom,
+                                        )
+                                    {
                                         crate::taskbar::set_global_hotkeys_enabled(
                                             self.config.global_hotkeys_enabled,
                                         );
@@ -25623,6 +29764,194 @@ impl VoidHiFiApp {
                                         }
                                     });
                                 });
+                            }
+
+                            // Scrobbling (Last.fm & ListenBrainz) + OpenSubsonic / Navidrome
+                            if show_group(
+                                SettingsTab::System,
+                                "скробблинг lastfm listenbrainz subsonic navidrome jellyfin server scrobble",
+                            ) {
+                                any_card_rendered = true;
+                                let is_ru = lang == Language::Ru;
+                                Self::settings_group_card(
+                                    ui,
+                                    if is_ru {
+                                        "Скробблинг (ListenBrainz & Last.fm)"
+                                    } else {
+                                        "Scrobbling (ListenBrainz & Last.fm)"
+                                    },
+                                    panel_op,
+                                    |ui| {
+                                        let mut sc_changed = false;
+                                        sc_changed |= soft_param_row(
+                                            ui,
+                                            "prm_lb_enabled",
+                                            "ListenBrainz",
+                                            &mut self.config.scrobble.listenbrainz_enabled,
+                                            None,
+                                            accent,
+                                            bloom,
+                                        );
+                                        if self.config.scrobble.listenbrainz_enabled {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("User Token:").size(11.5).color(TEXT_SECONDARY));
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.config.scrobble.listenbrainz_token,
+                                                        )
+                                                        .password(true)
+                                                        .hint_text("ListenBrainz token")
+                                                        .desired_width(260.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    sc_changed = true;
+                                                }
+                                            });
+                                        }
+                                        sc_changed |= soft_param_row(
+                                            ui,
+                                            "prm_lfm_enabled",
+                                            "Last.fm",
+                                            &mut self.config.scrobble.lastfm_enabled,
+                                            None,
+                                            accent,
+                                            bloom,
+                                        );
+                                        if self.config.scrobble.lastfm_enabled {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("API Key:").size(11.5).color(TEXT_SECONDARY));
+                                                sc_changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.config.scrobble.lastfm_api_key)
+                                                            .desired_width(170.0),
+                                                    )
+                                                    .changed();
+                                                ui.label(RichText::new("Secret:").size(11.5).color(TEXT_SECONDARY));
+                                                sc_changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.config.scrobble.lastfm_api_secret)
+                                                            .password(true)
+                                                            .desired_width(140.0),
+                                                    )
+                                                    .changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Session Key:").size(11.5).color(TEXT_SECONDARY));
+                                                sc_changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.config.scrobble.lastfm_session_key)
+                                                            .password(true)
+                                                            .desired_width(240.0),
+                                                    )
+                                                    .changed();
+                                            });
+                                        }
+                                        if sc_changed {
+                                            self.scrobbler.reconfigure(self.config.scrobble.clone());
+                                            changed = true;
+                                        }
+                                        let status_txt = self.scrobbler.status_summary();
+                                        let pending = self.scrobbler.pending_count();
+                                        ui.label(
+                                            RichText::new(if pending > 0 {
+                                                format!("{status_txt} ({pending} queued)")
+                                            } else {
+                                                status_txt
+                                            })
+                                            .size(11.0)
+                                            .color(TEXT_DIM),
+                                        );
+                                    },
+                                );
+
+                                ui.add_space(8.0);
+                                Self::settings_group_card(
+                                    ui,
+                                    "OpenSubsonic / Navidrome",
+                                    panel_op,
+                                    |ui| {
+                                        changed |= soft_param_row(
+                                            ui,
+                                            "prm_subsonic_enabled",
+                                            if is_ru {
+                                                "Подключить сервер Navidrome / Subsonic"
+                                            } else {
+                                                "Enable Navidrome / OpenSubsonic server"
+                                            },
+                                            &mut self.config.subsonic.enabled,
+                                            None,
+                                            accent,
+                                            bloom,
+                                        );
+                                        if self.config.subsonic.enabled {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("URL:").size(11.5).color(TEXT_SECONDARY));
+                                                changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.config.subsonic.server_url)
+                                                            .hint_text("https://music.example.com")
+                                                            .desired_width(280.0),
+                                                    )
+                                                    .changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("User:").size(11.5).color(TEXT_SECONDARY));
+                                                changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.config.subsonic.username)
+                                                            .desired_width(140.0),
+                                                    )
+                                                    .changed();
+                                                ui.label(RichText::new("Pass:").size(11.5).color(TEXT_SECONDARY));
+                                                changed |= ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.config.subsonic.password)
+                                                            .password(true)
+                                                            .desired_width(140.0),
+                                                    )
+                                                    .changed();
+                                                let testing = self.subsonic_ping_rx.is_some();
+                                                if soft_pill_button_accent(
+                                                    ui,
+                                                    "btn_subsonic_ping",
+                                                    if testing { "..." } else if is_ru { "Проверить" } else { "Test" },
+                                                    Vec2::new(82.0, 24.0),
+                                                    false,
+                                                    false,
+                                                    accent,
+                                                    BloomCtx::off(),
+                                                )
+                                                .clicked()
+                                                    && !testing
+                                                {
+                                                    let cfg = self.config.subsonic.clone();
+                                                    let (tx, rx) = mpsc::channel();
+                                                    let ctx_c = ctx.clone();
+                                                    self.subsonic_ping_rx = Some(rx);
+                                                    std::thread::Builder::new()
+                                                        .name("void-subsonic-ping".to_string())
+                                                        .spawn(move || {
+                                                            let res = crate::streaming::subsonic::ping(&cfg);
+                                                            let _ = tx.send(res);
+                                                            ctx_c.request_repaint();
+                                                        })
+                                                        .ok();
+                                                }
+                                            });
+                                            if let Some((ref msg, is_err)) = self.subsonic_status_msg {
+                                                ui.label(
+                                                    RichText::new(msg).size(11.0).color(if is_err {
+                                                        Color32::from_rgb(240, 125, 125)
+                                                    } else {
+                                                        Color32::from_rgb(115, 228, 165)
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
                             }
 
                             if show_group(
@@ -26297,19 +30626,28 @@ impl VoidHiFiApp {
             }
 
             let is_playing = self.audio.telemetry.is_playing();
-            if soft_icon_button_accent(
-                &mut c_ui,
-                "pill_play_btn",
+            let (play_r, play_resp) = c_ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+            let play_resp = play_resp.on_hover_cursor(CursorIcon::PointingHand);
+            let play_hov = ctx.animate_bool_with_time_and_easing(
+                c_ui.make_persistent_id("pill_play_hov"),
+                play_resp.hovered(),
+                0.14,
+                egui::emath::easing::cubic_out,
+            );
+            let play_rad = 14.0 + play_hov * 0.9;
+            c_ui.painter().circle_filled(
+                play_r.center(),
+                play_rad,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (238.0 + play_hov * 17.0) as u8),
+            );
+            paint_icon(
+                c_ui.painter(),
+                play_r.center(),
+                13.5,
                 if is_playing { Icon::Pause } else { Icon::Play },
-                30.0,
-                16.0,
-                false,
-                false,
-                PURE_WHITE,
-                BloomCtx::off(),
-            )
-            .clicked()
-            {
+                Color32::from_rgb(12, 12, 20),
+            );
+            if play_resp.clicked() {
                 if self.current_track.is_some() {
                     self.audio.toggle_pause();
                 } else {
@@ -26537,6 +30875,32 @@ impl VoidHiFiApp {
                 self.config.muted = !self.config.muted;
                 self.audio.set_muted(self.config.muted);
                 self.config.save();
+            }
+
+            if soft_icon_button_accent(
+                &mut r_ui,
+                "pill_signal_path_btn",
+                Icon::SignalPath,
+                24.0,
+                12.5,
+                self.show_signal_path_popover,
+                false,
+                accent,
+                bloom,
+            )
+            .on_hover_text(if self.config.language == Language::Ru {
+                "Путь сигнала (Signal Path)"
+            } else {
+                "Signal Path Telemetry"
+            })
+            .clicked()
+            {
+                if self.show_signal_path_popover {
+                    self.show_signal_path_popover = false;
+                } else {
+                    self.open_signal_path_popover(ctx);
+                }
+                emit_ui_sfx(ctx, UiSoundKind::SoftTap);
             }
 
             if soft_icon_button_accent(
@@ -27516,6 +31880,36 @@ impl VoidHiFiApp {
                                 {
                                     close_clicked = true;
                                 }
+                                let mut undo_queue_req = false;
+                                if self.last_queue_undo.is_some()
+                                    && soft_pill_button_accent(
+                                        ui,
+                                        "queue_drawer_undo",
+                                        if self.config.language == Language::Ru {
+                                            "Отменить"
+                                        } else {
+                                            "Undo"
+                                        },
+                                        Vec2::new(66.0, 24.0),
+                                        false,
+                                        false,
+                                        accent,
+                                        BloomCtx::off(),
+                                    )
+                                    .clicked()
+                                {
+                                    undo_queue_req = true;
+                                }
+                                if undo_queue_req {
+                                    if let Some((prev_q, prev_idx)) = self.last_queue_undo.take() {
+                                        self.playback_queue = prev_q;
+                                        self.current_queue_idx = prev_idx;
+                                        let anchor = self.current_track.as_ref().map(|t| t.path.clone());
+                                        self.rebuild_shuffle_order(anchor.as_ref());
+                                        self.preload_next_gapless_track();
+                                        emit_ui_sfx(ctx, UiSoundKind::SoftTap);
+                                    }
+                                }
                                 if upcoming_count > 0
                                     && soft_pill_button_accent(
                                         ui,
@@ -28027,11 +32421,31 @@ impl VoidHiFiApp {
             self.show_queue_drawer = false;
         }
         if clear_upcoming {
+            let snapshot: Vec<PathBuf> = self
+                .shuffled_order
+                .iter()
+                .filter_map(|&qi| self.playback_queue.get(qi).cloned())
+                .collect();
+            self.last_queue_undo = Some((snapshot, self.current_queue_idx));
             self.shuffled_order.truncate(up_next_start);
             self.manual_queue_len = 0;
             self.preload_next_gapless_track();
+            self.show_action_toast(
+                if self.config.language == Language::Ru {
+                    "Очередь очищена (можно отменить в панели очереди)".to_string()
+                } else {
+                    "Queue cleared (click Undo in Queue drawer to restore)".to_string()
+                },
+                false,
+            );
         } else if let Some(ord) = remove_ord {
             if ord < self.shuffled_order.len() {
+                let snapshot: Vec<PathBuf> = self
+                    .shuffled_order
+                    .iter()
+                    .filter_map(|&qi| self.playback_queue.get(qi).cloned())
+                    .collect();
+                self.last_queue_undo = Some((snapshot, self.current_queue_idx));
                 self.shuffled_order.remove(ord);
                 self.preload_next_gapless_track();
             }
@@ -28947,14 +33361,20 @@ fn paint_inline_tag_rtl(
         painter.rect_filled(
             rect,
             pill_r,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            Color32::from_rgba_unmultiplied(14, 15, 24, 148),
+        );
+        painter.rect_stroke(
+            rect,
+            pill_r,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            egui::StrokeKind::Inside,
         );
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             text,
             font,
-            TEXT_SECONDARY,
+            Color32::from_rgb(206, 210, 224),
         );
     }
     rect.left() - 5.5
@@ -29067,6 +33487,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 fn sidebar_tab_meta(id: SidebarTabId, tr: &crate::i18n::Tr) -> (Icon, &'static str) {
     match id {
         SidebarTabId::AllTracks => (Icon::Library, tr.all_tracks),
+        SidebarTabId::Search => (Icon::Search, tr.search_nav),
         SidebarTabId::Albums => (Icon::Disc, tr.albums),
         SidebarTabId::Favorites => (Icon::HeartOutline, tr.favorites),
         SidebarTabId::Artists => (Icon::Artist, tr.artists),
@@ -29098,9 +33519,17 @@ fn draw_collapsible_section_header(
     accent: Color32,
     hidden_labels: &[&'static str],
     ctx_show_hidden_title: &str,
+    right_reserve: f32,
 ) -> (bool, Option<usize>) {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let full_w = ui.available_width();
+    let (full_r, _) = ui.allocate_exact_size(Vec2::new(full_w, 22.0), Sense::hover());
+    let r = Rect::from_min_max(
+        full_r.min,
+        Pos2::new((full_r.right() - right_reserve).max(full_r.left() + 40.0), full_r.bottom()),
+    );
+    let resp = ui
+        .interact(r, ui.id().with((id_salt, "hdr_hit")), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     let hov = ui.ctx().animate_bool_with_time_and_easing(
         ui.make_persistent_id((id_salt, "hov")),
         resp.hovered(),
@@ -29135,16 +33564,18 @@ fn draw_collapsible_section_header(
     ui.painter().line_segment([p1, p2], Stroke::new(1.5_f32, chev_ink));
 
     let lbl_col = lerp_color32(
-        Color32::from_rgba_unmultiplied(195, 198, 220, 155),
+        Color32::from_rgba_unmultiplied(198, 202, 224, 168),
         PURE_WHITE,
         hov * 0.75,
     );
-    let galley = ui
-        .painter()
-        .layout_no_wrap(title.to_string(), FontId::proportional(10.8), lbl_col);
+    let galley = ui.painter().layout_no_wrap(
+        title.to_string(),
+        crate::ui::ui_semibold_font(10.8),
+        lbl_col,
+    );
     let txt_x = r.left() + 17.0;
     let txt_y = r.center().y - galley.size().y * 0.5;
-    let max_txt_right = (r.right() - 8.0).max(txt_x + 24.0);
+    let max_txt_right = (r.right() - 6.0).max(txt_x + 24.0);
     ui.painter()
         .with_clip_rect(Rect::from_min_max(
             Pos2::new(txt_x, r.top()),
@@ -29263,8 +33694,12 @@ fn paint_stat_rank_row(
         );
     }
 
+    let right_g = p.layout_no_wrap(right_label.to_string(), FontId::monospace(11.5), pri_col);
+    let right_w = right_g.size().x;
+
     if bar_frac > 0.005 {
-        let fill_w = (rect.width() * bar_frac.clamp(0.0, 1.0)).max(6.0);
+        let max_bar_w = (rect.width() - right_w - 30.0).max(24.0);
+        let fill_w = (max_bar_w * bar_frac.clamp(0.0, 1.0)).max(6.0);
         let fill_r = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
         p.rect_filled(
             fill_r,
@@ -29273,8 +33708,18 @@ fn paint_stat_rank_row(
                 accent.r(),
                 accent.g(),
                 accent.b(),
-                if hov { 38 } else { 24 },
+                if hov { 28 } else { 18 },
             ),
+        );
+        // Clean left accent pill indicator (no jarring bottom stroke glitch, preserves high subtitle contrast)
+        let left_bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 3.0, rect.top() + 8.0),
+            Vec2::new(2.6, (rect.height() - 16.0).max(8.0)),
+        );
+        p.rect_filled(
+            left_bar,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if rank <= 3 { 225 } else { 155 }),
         );
     }
 
@@ -29292,7 +33737,12 @@ fn paint_stat_rank_row(
         egui::StrokeKind::Inside,
     );
 
-    let rank_col = if rank <= 3 { accent } else { sec_col };
+    let bright_sub = lerp_color32(sec_col, PEARL_WHITE, 0.42);
+    let rank_col = if rank <= 3 {
+        accent
+    } else {
+        lerp_color32(sec_col, PURE_WHITE, 0.55)
+    };
     p.text(
         Pos2::new(rect.left() + 18.0, rect.center().y),
         Align2::CENTER_CENTER,
@@ -29301,8 +33751,6 @@ fn paint_stat_rank_row(
         rank_col,
     );
 
-    let right_g = p.layout_no_wrap(right_label.to_string(), FontId::monospace(11.5), pri_col);
-    let right_w = right_g.size().x;
     p.galley(
         Pos2::new(rect.right() - 14.0 - right_w, rect.center().y - right_g.size().y * 0.5),
         right_g,
@@ -29326,7 +33774,7 @@ fn paint_stat_rank_row(
         Align2::LEFT_CENTER,
         subtitle,
         FontId::proportional(11.0),
-        sec_col,
+        bright_sub,
     );
 
     let _ = id_salt;
@@ -29481,6 +33929,7 @@ impl VoidHiFiApp {
         self.top_pill_spring.vel = 0.0;
         self.sidebar_pill_spring.vel = 0.0;
         self.karaoke_tab_spring.vel = 0.0;
+        self.sidebar_pill_primed = false;
         match scene {
             0 => {
                 // Scene 0: Reference-2 Albums + Hero + Recently Added + Compact Floating Pill
@@ -29518,8 +33967,15 @@ impl VoidHiFiApp {
                 // Scene 2: 10-Band Real-Time DSP Equalizer Stage over Diffuse Fluid Glass
                 self.mini_player_mode = false;
                 self.center_mode = CenterMode::Equalizer;
-                self.sidebar_pill_spring.pos = 5.0;
-                self.sidebar_pill_spring.target = 5.0;
+                let eq_idx = self
+                    .config
+                    .sidebar_tabs
+                    .iter()
+                    .filter(|e| e.visible)
+                    .position(|e| e.id == SidebarTabId::Equalizer)
+                    .unwrap_or(6) as f32;
+                self.sidebar_pill_spring.pos = eq_idx;
+                self.sidebar_pill_spring.target = eq_idx;
                 self.config.eq_enabled = true;
                 self.config.eq_preset = EqPreset::HarmanV;
                 if let Some(gains) = EqPreset::HarmanV.gains_db() {
@@ -29568,8 +34024,15 @@ impl VoidHiFiApp {
                 self.mini_player_mode = false;
                 self.center_mode = CenterMode::Stats;
                 self.stats_subtab = 0;
-                self.sidebar_pill_spring.pos = 6.0;
-                self.sidebar_pill_spring.target = 6.0;
+                let st_idx = self
+                    .config
+                    .sidebar_tabs
+                    .iter()
+                    .filter(|e| e.visible)
+                    .position(|e| e.id == SidebarTabId::Stats)
+                    .unwrap_or(7) as f32;
+                self.sidebar_pill_spring.pos = st_idx;
+                self.sidebar_pill_spring.target = st_idx;
             }
             7 => {
                 // Scene 7: Redesigned Settings Stage

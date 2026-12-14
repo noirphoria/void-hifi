@@ -4,7 +4,7 @@ set -euo pipefail
 BIN_PATH="${1:-target/release/void_hifi}"
 OUT_DIR="${2:-release_bundle/VOID.app}"
 APP_VERSION="${3:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)}"
-APP_VERSION="${APP_VERSION:-1.3.0}"
+APP_VERSION="${APP_VERSION:-1.4.0}"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/Contents/MacOS" "$OUT_DIR/Contents/Resources"
@@ -24,7 +24,7 @@ if [ -f "assets/void_logo_512.png" ] && command -v sips >/dev/null 2>&1 && comma
   sips -z 256 256   assets/void_logo_512.png --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
   sips -z 512 512   assets/void_logo_512.png --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
   sips -z 512 512   assets/void_logo_512.png --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
-  cp assets/void_logo_512.png "$ICONSET_DIR/icon_512x512@2x.png"
+  sips -z 1024 1024 assets/void_logo_512.png --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
   iconutil -c icns "$ICONSET_DIR" -o "$OUT_DIR/Contents/Resources/AppIcon.icns"
   rm -rf "$(dirname "$ICONSET_DIR")"
   ICON_PLIST=$'  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>'

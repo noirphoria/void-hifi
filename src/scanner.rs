@@ -420,18 +420,24 @@ fn ffprobe_metadata(path: &Path) -> Option<FfprobeMeta> {
     })
 }
 
-/// Extracts album artwork into RGBA pixels (`max_dim x max_dim`).
+fn resize_cover_high_quality(img: image::DynamicImage, max_dim: u32) -> (usize, usize, Vec<u8>) {
+    let max_dim = max_dim.max(32);
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    (rgba.width() as usize, rgba.height() as usize, rgba.into_raw())
+}
+
+/// Extracts album artwork into RGBA pixels (`max_dim x max_dim`) with high-quality Lanczos3 resampling.
 pub fn load_track_artwork_rgba_sized(track: &Track, max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
     if let Ok(tagged) = lofty::read_from_path(&track.path) {
         for tag in tagged.tags() {
             if let Some(pic) = tag.pictures().first() {
                 if let Ok(img) = image::load_from_memory(pic.data()) {
-                    let thumb = img.thumbnail(max_dim, max_dim).to_rgba8();
-                    return Some((
-                        thumb.width() as usize,
-                        thumb.height() as usize,
-                        thumb.into_raw(),
-                    ));
+                    return Some(resize_cover_high_quality(img, max_dim));
                 }
             }
         }
@@ -452,12 +458,7 @@ pub fn load_track_artwork_rgba_sized(track: &Track, max_dim: u32) -> Option<(usi
             if candidate.is_file() {
                 if let Ok(bytes) = fs::read(&candidate) {
                     if let Ok(img) = image::load_from_memory(&bytes) {
-                        let thumb = img.thumbnail(max_dim, max_dim).to_rgba8();
-                        return Some((
-                            thumb.width() as usize,
-                            thumb.height() as usize,
-                            thumb.into_raw(),
-                        ));
+                        return Some(resize_cover_high_quality(img, max_dim));
                     }
                 }
             }
@@ -468,7 +469,7 @@ pub fn load_track_artwork_rgba_sized(track: &Track, max_dim: u32) -> Option<(usi
 }
 
 pub fn load_track_artwork_rgba(track: &Track) -> Option<(usize, usize, Vec<u8>)> {
-    load_track_artwork_rgba_sized(track, 400)
+    load_track_artwork_rgba_sized(track, 800)
 }
 
 pub fn write_track_tags_and_cover(

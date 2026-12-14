@@ -1,9 +1,7 @@
 use crate::models::{CenterMode, SidebarTabId, Track};
 use crate::streaming::ytmusic::{get_cached_stream_url, put_cached_stream_url, YtMusicAuthMode};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PROVIDER_PAGE_SIZE: usize = 50;
@@ -260,76 +258,7 @@ impl QobuzConfig {
 
 /// Pure-Rust RFC 1321 MD5 digest in lowercase hex (used by Yandex Music & Qobuz API signing).
 pub fn md5_hex(data: &[u8]) -> String {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-    ];
-
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for i in 0..16 {
-            m[i] = u32::from_le_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = if i < 16 {
-                ((b & c) | ((!b) & d), i)
-            } else if i < 32 {
-                ((d & b) | ((!d) & c), (5 * i + 1) % 16)
-            } else if i < 48 {
-                (b ^ c ^ d, (3 * i + 5) % 16)
-            } else {
-                (c ^ (b | (!d)), (7 * i) % 16)
-            };
-            let temp = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
-            b = b.wrapping_add(sum.rotate_left(S[i]));
-            a = temp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-
-    let mut digest = [0u8; 16];
-    digest[0..4].copy_from_slice(&a0.to_le_bytes());
-    digest[4..8].copy_from_slice(&b0.to_le_bytes());
-    digest[8..12].copy_from_slice(&c0.to_le_bytes());
-    digest[12..16].copy_from_slice(&d0.to_le_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::http::md5_hex(data)
 }
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
@@ -362,85 +291,39 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn curl_bin() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    }
-}
-
-fn url_encode_q(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 fn http_request_json(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let mut cmd = Command::new(curl_bin());
-    cmd.args(["-sS", "-L", "--max-time", "10", "-X", method, "-w", "\n__PRV_CODE:%{http_code}"])
-        .arg("-H")
-        .arg("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .arg("-H")
-        .arg("Accept: application/json");
-    if !headers.is_empty() || body.is_some() {
-        cmd.arg("-K").arg("-");
+    let mut all_headers: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 2);
+    let has_ua = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+    let has_accept = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+    if !has_ua {
+        all_headers.push((
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        ));
     }
-    cmd.arg(url)
-        .stdin(if !headers.is_empty() || body.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    if !has_accept {
+        all_headers.push(("Accept", "application/json"));
     }
+    all_headers.extend_from_slice(headers);
 
-    let mut child = cmd.spawn().map_err(|e| format!("HTTP curl error: {e}"))?;
-    if !headers.is_empty() || body.is_some() {
-        if let Some(mut stdin) = child.stdin.take() {
-            for (k, v) in headers {
-                let esc = v.replace('\\', "\\\\").replace('"', "\\\"");
-                let _ = writeln!(stdin, "header = \"{k}: {esc}\"");
-            }
-            if let Some(b) = body {
-                let esc = b.replace('\\', "\\\\").replace('"', "\\\"");
-                let _ = writeln!(stdin, "data = \"{esc}\"");
-            }
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("HTTP wait error: {e}"))?;
-    let full = String::from_utf8(out.stdout).map_err(|_| "HTTP UTF-8 error".to_string())?;
-    let (resp_body, code_str) = full.rsplit_once("\n__PRV_CODE:").ok_or_else(|| {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if err_txt.is_empty() {
-            "HTTP response truncated".to_string()
-        } else {
-            format!("Network error: {err_txt}")
-        }
-    })?;
-    let status: u16 = code_str.trim().parse().unwrap_or(0);
-    if !(200..300).contains(&status) {
-        let msg = serde_json::from_str::<serde_json::Value>(resp_body)
+    let resp = if method.eq_ignore_ascii_case("POST") {
+        crate::http::post_bytes(url, &all_headers, body.unwrap_or("").as_bytes(), 10)?
+    } else {
+        crate::http::get(url, &all_headers, 10)?
+    };
+
+    let resp_body = resp.text();
+    if !resp.is_success() {
+        let msg = serde_json::from_str::<serde_json::Value>(&resp_body)
             .ok()
             .and_then(|v| {
                 let err_str = v
@@ -463,10 +346,10 @@ fn http_request_json(
                     (None, None) => None,
                 }
             })
-            .unwrap_or_else(|| format!("HTTP {status}"));
+            .unwrap_or_else(|| format!("HTTP {}", resp.status));
         return Err(msg);
     }
-    serde_json::from_str(resp_body).map_err(|e| format!("JSON parse error: {e}"))
+    serde_json::from_str(&resp_body).map_err(|e| format!("JSON parse error: {e}"))
 }
 
 pub fn parse_itunes_album_lookup_json(
@@ -571,7 +454,7 @@ pub fn fetch_album_tracks_via_catalog(
     };
     let search_url = format!(
         "https://itunes.apple.com/search?term={}&media=music&entity=album&limit=8",
-        url_encode_q(&term),
+        crate::http::url_encode(&term),
     );
     let search_val = http_request_json("GET", &search_url, &[], None)?;
     let albums = search_val
@@ -668,7 +551,7 @@ pub fn parse_yandex_track_obj(obj: &serde_json::Value) -> Option<ProviderTrack> 
         .or_else(|| obj.get("ogImage"))
         .and_then(|u| u.as_str())
         .map(|u| {
-            let clean = u.replace("%%", "400x400");
+            let clean = u.replace("%%", "1000x1000");
             if clean.starts_with("http") {
                 clean
             } else {
@@ -794,7 +677,7 @@ pub fn search_yandex_page(
     let page = offset / limit.max(1);
     let url = format!(
         "https://api.music.yandex.net/search?type=track&text={}&page={page}&pageSize={}",
-        url_encode_q(q),
+        crate::http::url_encode(q),
         limit.clamp(1, 50),
     );
     let tok = clean_auth_token(&cfg.oauth_token);
@@ -828,18 +711,34 @@ pub fn search_yandex_page(
     Ok((tracks, has_more))
 }
 
+#[cfg(test)]
 pub fn sign_yandex_download_url(host: &str, path: &str, ts: &str, s: &str) -> String {
+    sign_yandex_download_url_for_codec(host, path, ts, s, "mp3")
+}
+
+pub fn sign_yandex_download_url_for_codec(
+    host: &str,
+    path: &str,
+    ts: &str,
+    s: &str,
+    codec: &str,
+) -> String {
     let clean_path = path.strip_prefix('/').unwrap_or(path);
     let sign_input = format!("XGRlBW9FXlekgbPrRHuSiA{clean_path}{s}");
     let sign = md5_hex(sign_input.as_bytes());
-    format!("https://{host}/get-mp3/{sign}/{ts}/{clean_path}")
+    let endpoint = if codec.eq_ignore_ascii_case("flac") {
+        "get-flac"
+    } else {
+        "get-mp3"
+    };
+    format!("https://{host}/{endpoint}/{sign}/{ts}/{clean_path}")
 }
 
 pub fn resolve_yandex_audio_url(
     cfg: &YandexMusicConfig,
     track_id: &str,
-    _title: &str,
-    _artist: &str,
+    title: &str,
+    artist: &str,
     _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
     let cache_key = format!("ym:{track_id}");
@@ -847,14 +746,26 @@ pub fn resolve_yandex_audio_url(
         return Ok(cached);
     }
 
-    if !cfg.is_connected() || track_id.starts_with("it_") {
+    if !cfg.is_connected() {
         return Err(
             "Yandex Music playback requires signing in with your OAuth token.".to_string(),
         );
     }
 
+    let real_id = if track_id.starts_with("it_") {
+        let q = format!("{} {}", artist.trim(), title.trim());
+        let (found, _) = search_yandex_page(cfg, &q, 0, 5)?;
+        found
+            .into_iter()
+            .find(|t| !t.id.starts_with("it_"))
+            .map(|t| t.id)
+            .ok_or_else(|| format!("Track not found on Yandex Music: {q}"))?
+    } else {
+        track_id.to_string()
+    };
+
     let auth_hdr = format!("OAuth {}", clean_auth_token(&cfg.oauth_token));
-    let info_url = format!("https://api.music.yandex.net/tracks/{track_id}/download-info");
+    let info_url = format!("https://api.music.yandex.net/tracks/{real_id}/download-info");
     let info_val = http_request_json(
         "GET",
         &info_url,
@@ -889,11 +800,16 @@ pub fn resolve_yandex_audio_url(
             codec_score + br
         })
         .ok_or_else(|| "No audio formats returned by Yandex Music.".to_string())?;
+    let best_codec = best.get("codec").and_then(|c| c.as_str()).unwrap_or("mp3");
     let dl_url = best
         .get("downloadInfoUrl")
         .and_then(|u| u.as_str())
         .ok_or_else(|| "Yandex Music downloadInfoUrl missing.".to_string())?;
-    let json_dl = format!("{dl_url}&format=json");
+    let json_dl = if dl_url.contains('?') {
+        format!("{dl_url}&format=json")
+    } else {
+        format!("{dl_url}?format=json")
+    };
     let dval = http_request_json("GET", &json_dl, &[], None)?;
     if let (Some(host), Some(path), Some(ts), Some(s)) = (
         dval.get("host").and_then(|v| v.as_str()),
@@ -901,7 +817,7 @@ pub fn resolve_yandex_audio_url(
         dval.get("ts").and_then(|v| v.as_str()),
         dval.get("s").and_then(|v| v.as_str()),
     ) {
-        let direct = sign_yandex_download_url(host, path, ts, s);
+        let direct = sign_yandex_download_url_for_codec(host, path, ts, s, best_codec);
         put_cached_stream_url(&cache_key, &direct);
         return Ok(direct);
     }
@@ -957,7 +873,7 @@ pub fn parse_tidal_track_obj(obj: &serde_json::Value) -> Option<ProviderTrack> {
         .and_then(|c| c.as_str())
         .map(|uuid| {
             format!(
-                "https://resources.tidal.com/images/{}/640x640.jpg",
+                "https://resources.tidal.com/images/{}/1280x1280.jpg",
                 uuid.replace('-', "/")
             )
         });
@@ -1018,7 +934,7 @@ pub fn run_tidal_device_oauth(
     if cid.is_empty() {
         return Err("Tidal Client ID is required".to_string());
     }
-    let dev_body = format!("client_id={}&scope=r_usr+w_usr", url_encode_q(cid));
+    let dev_body = format!("client_id={}&scope=r_usr+w_usr", crate::http::url_encode(cid));
     let dev = http_request_json(
         "POST",
         "https://auth.tidal.com/v1/oauth2/device_authorization",
@@ -1037,7 +953,7 @@ pub fn run_tidal_device_oauth(
         .or_else(|| {
             let base = dev.get("verificationUri").and_then(|v| v.as_str())?;
             if let Some(uc) = dev.get("userCode").and_then(|v| v.as_str()) {
-                Some(format!("{base}?user_code={}", url_encode_q(uc)))
+                Some(format!("{base}?user_code={}", crate::http::url_encode(uc)))
             } else {
                 Some(base.to_string())
             }
@@ -1056,11 +972,11 @@ pub fn run_tidal_device_oauth(
         std::thread::sleep(Duration::from_secs(interval));
         let mut tok_body = format!(
             "client_id={}&device_code={}&grant_type=urn:ietf:params:oauth:grant-type:device_code&scope=r_usr+w_usr",
-            url_encode_q(cid),
-            url_encode_q(&device_code),
+            crate::http::url_encode(cid),
+            crate::http::url_encode(&device_code),
         );
         if !csec.is_empty() {
-            tok_body.push_str(&format!("&client_secret={}", url_encode_q(csec)));
+            tok_body.push_str(&format!("&client_secret={}", crate::http::url_encode(csec)));
         }
         match http_request_json(
             "POST",
@@ -1097,10 +1013,14 @@ pub fn fetch_tidal_liked_page(
 ) -> Result<(Vec<ProviderTrack>, bool), String> {
     let uid = cfg.user_id.ok_or_else(|| "Tidal not connected".to_string())?;
     let lim = limit.clamp(1, 50);
-    let auth_hdr = format!("Bearer {}", cfg.access_token.trim());
+    let clean_tok = clean_auth_token(&cfg.access_token);
+    if clean_tok.is_empty() {
+        return Err("Tidal not connected".to_string());
+    }
+    let auth_hdr = format!("Bearer {clean_tok}");
     let url = format!(
         "https://api.tidal.com/v1/users/{uid}/favorites/tracks?limit={lim}&offset={offset}&countryCode={}",
-        url_encode_q(&cfg.country_code),
+        crate::http::url_encode(&cfg.country_code),
     );
     let val = http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None)?;
     let total = val
@@ -1140,8 +1060,8 @@ pub fn search_tidal_page(
     let auth_hdr = format!("Bearer {}", clean_auth_token(&cfg.access_token));
     let url = format!(
         "https://api.tidal.com/v1/search/tracks?query={}&limit={lim}&offset={offset}&countryCode={}",
-        url_encode_q(q),
-        url_encode_q(&cfg.country_code),
+        crate::http::url_encode(q),
+        crate::http::url_encode(&cfg.country_code),
     );
     let val = http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None)
         .map_err(|e| format!("Tidal search failed: {e}"))?;
@@ -1160,22 +1080,72 @@ pub fn search_tidal_page(
 
 pub fn decode_tidal_bts_manifest_url(manifest_b64: &str) -> Result<String, String> {
     let decoded = base64_decode(manifest_b64)?;
-    let val: serde_json::Value =
-        serde_json::from_slice(&decoded).map_err(|e| format!("Tidal manifest JSON error: {e}"))?;
-    val.get("urls")
-        .and_then(|u| u.as_array())
-        .and_then(|a| a.first())
-        .and_then(|s| s.as_str())
-        .filter(|u| u.starts_with("http"))
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded) {
+        if let Some(u) = val
+            .get("urls")
+            .and_then(|u| u.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .filter(|u| u.starts_with("http"))
+        {
+            return Ok(u.to_string());
+        }
+    }
+    // MPEG-DASH XML manifest support (used by HI_RES_LOSSLESS / some LOSSLESS tracks)
+    let text = String::from_utf8_lossy(&decoded);
+    if let Some(after_tag) = text.split("<BaseURL>").nth(1) {
+        if let Some(url) = after_tag.split("</BaseURL>").next() {
+            let clean = url.trim().replace("&amp;", "&");
+            if clean.starts_with("http") {
+                return Ok(clean);
+            }
+        }
+    }
+    if let Some(after_init) = text.split("initialization=\"").nth(1) {
+        if let Some(url) = after_init.split('"').next() {
+            let clean = url.trim().replace("&amp;", "&");
+            if clean.starts_with("http") {
+                return Ok(clean);
+            }
+        }
+    }
+    Err("Tidal manifest urls missing".to_string())
+}
+
+fn refresh_tidal_access_token(cfg: &TidalConfig) -> Option<String> {
+    let rt = cfg.refresh_token.as_deref()?.trim();
+    let cid = cfg.client_id.trim();
+    if rt.is_empty() || cid.is_empty() {
+        return None;
+    }
+    let mut form = format!(
+        "client_id={}&refresh_token={}&grant_type=refresh_token&scope=r_usr+w_usr+w_sub",
+        crate::http::url_encode(cid),
+        crate::http::url_encode(rt),
+    );
+    if !cfg.client_secret.trim().is_empty() {
+        form.push_str("&client_secret=");
+        form.push_str(&crate::http::url_encode(cfg.client_secret.trim()));
+    }
+    let val = http_request_json(
+        "POST",
+        "https://auth.tidal.com/v1/oauth2/token",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(&form),
+    )
+    .ok()?;
+    val.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(clean_auth_token)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| "Tidal manifest urls missing".to_string())
 }
 
 pub fn resolve_tidal_audio_url(
     cfg: &TidalConfig,
     track_id: &str,
-    _title: &str,
-    _artist: &str,
+    title: &str,
+    artist: &str,
     _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
     let cache_key = format!("tidal:{track_id}");
@@ -1183,26 +1153,48 @@ pub fn resolve_tidal_audio_url(
         return Ok(cached);
     }
 
-    if !cfg.is_connected() || track_id.starts_with("it_") {
+    if !cfg.is_connected() {
         return Err("Tidal playback requires signing in (Bearer Token / OAuth).".to_string());
     }
 
-    let auth_hdr = format!("Bearer {}", clean_auth_token(&cfg.access_token));
+    let real_id = if track_id.starts_with("it_") {
+        let q = format!("{} {}", artist.trim(), title.trim());
+        let (found, _) = search_tidal_page(cfg, &q, 0, 5)?;
+        found
+            .into_iter()
+            .find(|t| !t.id.starts_with("it_"))
+            .map(|t| t.id)
+            .ok_or_else(|| format!("Track not found on Tidal: {q}"))?
+    } else {
+        track_id.to_string()
+    };
+
     let quality = if cfg.quality.trim().is_empty() {
         "LOSSLESS"
     } else {
         cfg.quality.trim()
     };
     let url = format!(
-        "https://api.tidal.com/v1/tracks/{track_id}/playbackinfopostpaywall?audioquality={quality}&playbackmode=STREAM&assetpresentation=FULL"
+        "https://api.tidal.com/v1/tracks/{real_id}/playbackinfopostpaywall?audioquality={quality}&playbackmode=STREAM&assetpresentation=FULL"
     );
-    let val = http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None)?;
+    let auth_hdr = format!("Bearer {}", clean_auth_token(&cfg.access_token));
+    let val = match http_request_json("GET", &url, &[("Authorization", &auth_hdr)], None) {
+        Ok(v) => v,
+        Err(first_err) => {
+            if let Some(fresh_tok) = refresh_tidal_access_token(cfg) {
+                let fresh_hdr = format!("Bearer {fresh_tok}");
+                http_request_json("GET", &url, &[("Authorization", &fresh_hdr)], None)?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
     let manifest = val
         .get("manifest")
         .and_then(|m| m.as_str())
         .ok_or_else(|| "Tidal manifest missing in response.".to_string())?;
     let direct = decode_tidal_bts_manifest_url(manifest).map_err(|_| {
-        "Tidal stream manifest could not be decoded (active subscription or non-DRM BTS stream required)."
+        "Tidal stream manifest could not be decoded (active subscription or non-DRM stream required)."
             .to_string()
     })?;
     put_cached_stream_url(&cache_key, &direct);
@@ -1276,12 +1268,20 @@ pub fn login_qobuz_credentials(
         return Err("Qobuz App ID, email, and password are required".to_string());
     }
     let pw_md5 = md5_hex(password.as_bytes());
-    let url = format!(
-        "https://www.qobuz.com/api.json/0.2/user/login?email={}&password={pw_md5}&app_id={}",
-        url_encode_q(email.trim()),
-        url_encode_q(aid),
+    let form = format!(
+        "email={}&password={pw_md5}&app_id={}",
+        crate::http::url_encode(email.trim()),
+        crate::http::url_encode(aid),
     );
-    let val = http_request_json("GET", &url, &[("X-App-Id", aid)], None)?;
+    let val = http_request_json(
+        "POST",
+        "https://www.qobuz.com/api.json/0.2/user/login",
+        &[
+            ("X-App-Id", aid),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        Some(&form),
+    )?;
     let tok = val
         .get("user_auth_token")
         .and_then(|v| v.as_str())
@@ -1365,7 +1365,7 @@ pub fn search_qobuz_page(
     let lim = limit.clamp(1, 50);
     let url = format!(
         "https://www.qobuz.com/api.json/0.2/track/search?query={}&limit={lim}&offset={offset}",
-        url_encode_q(q),
+        crate::http::url_encode(q),
     );
     let val = http_request_json(
         "GET",
@@ -1406,8 +1406,8 @@ pub fn sign_qobuz_get_file_url(
 pub fn resolve_qobuz_audio_url(
     cfg: &QobuzConfig,
     track_id: &str,
-    _title: &str,
-    _artist: &str,
+    title: &str,
+    artist: &str,
     _ytm_auth: &YtMusicAuthMode,
 ) -> Result<String, String> {
     let cache_key = format!("qobuz:{track_id}");
@@ -1415,20 +1415,32 @@ pub fn resolve_qobuz_audio_url(
         return Ok(cached);
     }
 
-    if !cfg.is_connected() || track_id.starts_with("it_") {
+    if !cfg.is_connected() {
         return Err("Qobuz playback requires signing in (App ID + User Auth Token).".to_string());
     }
     if cfg.app_secret.trim().is_empty() {
         return Err("Qobuz playback requires an App Secret to sign stream requests.".to_string());
     }
 
+    let real_id = if track_id.starts_with("it_") {
+        let q = format!("{} {}", artist.trim(), title.trim());
+        let (found, _) = search_qobuz_page(cfg, &q, 0, 5)?;
+        found
+            .into_iter()
+            .find(|t| !t.id.starts_with("it_"))
+            .map(|t| t.id)
+            .ok_or_else(|| format!("Track not found on Qobuz: {q}"))?
+    } else {
+        track_id.to_string()
+    };
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let sig = sign_qobuz_get_file_url(track_id, cfg.format_id, ts, cfg.app_secret.trim());
+    let sig = sign_qobuz_get_file_url(&real_id, cfg.format_id, ts, cfg.app_secret.trim());
     let url = format!(
-        "https://www.qobuz.com/api.json/0.2/track/getFileUrl?track_id={track_id}&format_id={}&intent=stream&request_ts={ts}&request_sig={sig}",
+        "https://www.qobuz.com/api.json/0.2/track/getFileUrl?track_id={real_id}&format_id={}&intent=stream&request_ts={ts}&request_sig={sig}",
         cfg.format_id
     );
     let val = http_request_json(

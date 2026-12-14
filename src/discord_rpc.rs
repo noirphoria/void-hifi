@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,8 +8,6 @@ pub const VOID_REPO_URL: &str = "https://github.com/noirphoria/void-hifi";
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
-#[allow(dead_code)]
-const OP_CLOSE: u32 = 2;
 const OP_PING: u32 = 3;
 const OP_PONG: u32 = 4;
 
@@ -45,6 +42,7 @@ enum RpcCommand {
 
 pub struct DiscordRpcClient {
     tx: mpsc::Sender<RpcCommand>,
+    #[allow(dead_code)]
     status: Arc<Mutex<DiscordRpcStatus>>,
 }
 
@@ -65,6 +63,7 @@ impl DiscordRpcClient {
         Self { tx, status }
     }
 
+    #[allow(dead_code)]
     pub fn reconfigure(&self, enabled: bool, client_id: String) {
         let _ = self.tx.send(RpcCommand::Reconfigure { enabled, client_id });
     }
@@ -108,7 +107,6 @@ pub fn encode_ipc_frame(opcode: u32, payload: &str) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)]
 pub fn decode_ipc_header(hdr: [u8; 8]) -> (u32, u32) {
     let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
@@ -232,20 +230,6 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn url_encode_q(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 fn fetch_itunes_cover_url_cached(
     cache: &mut HashMap<String, Option<String>>,
     artist: &str,
@@ -266,29 +250,12 @@ fn fetch_itunes_cover_url_cached(
 
     let url = format!(
         "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=1",
-        url_encode_q(&query),
+        crate::http::url_encode(&query),
     );
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args(["-sS", "--max-time", "3", &url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let res = cmd
-        .output()
+    let res = crate::http::get(&url, &[], 3)
         .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .filter(|r| r.is_success())
+        .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
         .and_then(|v| {
             v.get("results")?
                 .as_array()?
@@ -320,25 +287,49 @@ fn connect_discord_ipc() -> Option<Box<dyn IpcTransport>> {
     None
 }
 
+#[cfg(any(unix, test))]
+fn unix_ipc_candidate_paths(
+    xdg_runtime_dir: Option<&str>,
+    tmpdir: Option<&str>,
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(d) = xdg_runtime_dir {
+        let base = d.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            dirs.push(base.to_string());
+            // Linux Flatpak and Snap Discord IPC socket directories
+            dirs.push(format!("{base}/app/com.discordapp.Discord"));
+            dirs.push(format!("{base}/snap.discord"));
+        }
+    }
+    if let Some(d) = tmpdir {
+        let base = d.trim().trim_end_matches('/');
+        if !base.is_empty() && !dirs.iter().any(|existing| existing == base) {
+            dirs.push(base.to_string());
+        }
+    }
+    if !dirs.iter().any(|existing| existing == "/tmp") {
+        dirs.push("/tmp".to_string());
+    }
+
+    let mut paths = Vec::with_capacity(dirs.len() * 10);
+    for dir in dirs {
+        for idx in 0..10 {
+            paths.push(format!("{dir}/discord-ipc-{idx}"));
+        }
+    }
+    paths
+}
+
 #[cfg(unix)]
 fn connect_discord_ipc() -> Option<Box<dyn IpcTransport>> {
     use std::os::unix::net::UnixStream;
-    let mut dirs = Vec::new();
-    if let Ok(d) = std::env::var("XDG_RUNTIME_DIR") {
-        dirs.push(d);
-    }
-    if let Ok(d) = std::env::var("TMPDIR") {
-        dirs.push(d);
-    }
-    dirs.push("/tmp".to_string());
-
-    for dir in dirs {
-        for idx in 0..10 {
-            let path = format!("{}/discord-ipc-{idx}", dir.trim_end_matches('/'));
-            if let Ok(stream) = UnixStream::connect(&path) {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                return Some(Box::new(stream));
-            }
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    let tmp = std::env::var("TMPDIR").ok();
+    for path in unix_ipc_candidate_paths(xdg.as_deref(), tmp.as_deref()) {
+        if let Ok(stream) = UnixStream::connect(&path) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            return Some(Box::new(stream));
         }
     }
     None
@@ -576,5 +567,17 @@ mod tests {
         );
         assert_eq!(val["args"]["activity"]["assets"]["small_image"], "void_logo");
         assert_eq!(val["args"]["activity"]["buttons"][0]["label"], "Listen");
+    }
+
+    #[test]
+    fn unix_ipc_candidates_include_flatpak_and_snap_sockets() {
+        let paths = unix_ipc_candidate_paths(Some("/run/user/1000/"), Some("/var/tmp"));
+        assert!(paths.contains(&"/run/user/1000/discord-ipc-0".to_string()));
+        assert!(paths.contains(&"/run/user/1000/app/com.discordapp.Discord/discord-ipc-0".to_string()));
+        assert!(paths.contains(&"/run/user/1000/app/com.discordapp.Discord/discord-ipc-9".to_string()));
+        assert!(paths.contains(&"/run/user/1000/snap.discord/discord-ipc-0".to_string()));
+        assert!(paths.contains(&"/run/user/1000/snap.discord/discord-ipc-9".to_string()));
+        assert!(paths.contains(&"/var/tmp/discord-ipc-0".to_string()));
+        assert!(paths.contains(&"/tmp/discord-ipc-0".to_string()));
     }
 }

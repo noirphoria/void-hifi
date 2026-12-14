@@ -103,17 +103,56 @@ impl Default for SpectrumSnapshot {
     }
 }
 
-/// Shared onset-aware beat envelope + underdamped bounce physics for Live Beats.
-#[derive(Clone, Copy, Debug, Default)]
+/// Shared onset-aware beat envelope + BPM tempo tracker + underdamped bounce physics for Live Beats.
+/// Adapts sensitivity when beats hit rapidly (high BPM / dense kicks): dampens sustained glow and
+/// tightens decay so Diffuse breathes instead of staying lit, while accelerating fluid flow with BPM.
+#[derive(Clone, Copy, Debug)]
 pub struct BeatReactiveState {
     pub bass_floor: f32,
+    pub prev_bass: f32,
     pub smooth_bass: f32,
     pub smooth_rms: f32,
     pub bounce_offset: f32,
     pub bounce_vel: f32,
+    pub beat_density: f32,
+    pub tempo_drive: f32,
+    pub time_since_onset: f32,
+    pub bpm_est: f32,
+}
+
+impl Default for BeatReactiveState {
+    fn default() -> Self {
+        Self {
+            bass_floor: 0.0,
+            prev_bass: 0.0,
+            smooth_bass: 0.0,
+            smooth_rms: 0.0,
+            bounce_offset: 0.0,
+            bounce_vel: 0.0,
+            beat_density: 0.0,
+            tempo_drive: 0.0,
+            time_since_onset: 1.0,
+            bpm_est: 0.0,
+        }
+    }
 }
 
 impl BeatReactiveState {
+    /// Computes Diffuse animation speed in `[speed_min, speed_max * 1.65]`, accelerating
+    /// smoothly with detected BPM / beat tempo rather than pinning brightness on rapid beats.
+    pub fn diffuse_speed(&self, speed_min: f32, speed_max: f32) -> f32 {
+        let s_min = speed_min.clamp(0.02, 1.5);
+        let s_max = speed_max.clamp(s_min, 2.5);
+        let base_drive = (self.tempo_drive * 0.72
+            + self.smooth_bass * 0.42
+            + self.smooth_rms * 0.22)
+            .clamp(0.0, 1.0);
+        let base_speed = s_min + (s_max - s_min) * base_drive;
+        // High-BPM tempo boost accelerates fluid motion smoothly when beats fire rapidly
+        let bpm_boost = 1.0 + self.tempo_drive * 0.62;
+        base_speed * bpm_boost
+    }
+
     pub fn step(
         &mut self,
         dt: f32,
@@ -140,31 +179,79 @@ impl BeatReactiveState {
             0.0
         };
 
-        // Slow floor tracker isolates kick/snare transients from steady sub-bass sustain
+        // Adaptive floor tracker rises faster on dense/sustained bass so constant sub-bass
+        // never keeps Diffuse pinned bright.
+        let floor_rise = 3.2 + self.beat_density * 2.4;
         if raw_bass > self.bass_floor {
-            self.bass_floor += (raw_bass - self.bass_floor) * (1.0 - (-2.4 * dt).exp());
+            self.bass_floor += (raw_bass - self.bass_floor) * (1.0 - (-floor_rise * dt).exp());
         } else {
-            self.bass_floor += (raw_bass - self.bass_floor) * (1.0 - (-1.3 * dt).exp());
+            self.bass_floor += (raw_bass - self.bass_floor) * (1.0 - (-1.8 * dt).exp());
         }
 
-        let transient = (raw_bass - self.bass_floor * 0.72).max(0.0);
-        let driven_bass = ((raw_bass * 0.42 + transient * 1.65) * react_mul).clamp(0.0, 1.45);
-        let driven_rms = (raw_rms * react_mul).clamp(0.0, 1.25);
+        // Dynamic sensitivity threshold: tighter as beat density climbs
+        let floor_scale = 0.86 + self.beat_density * 0.12;
+        let transient = (raw_bass - self.bass_floor * floor_scale).max(0.0);
+        let rising = (raw_bass - self.prev_bass).max(0.0);
+        self.prev_bass = raw_bass;
 
-        if driven_bass > self.smooth_bass {
-            self.smooth_bass += (driven_bass - self.smooth_bass) * (1.0 - (-24.0 * dt).exp());
+        // Onset + BPM tempo cadence estimator (debounced at 160ms = max ~375 hits/min)
+        self.time_since_onset = (self.time_since_onset + dt).min(4.0);
+        let onset_thresh = 0.08 + self.beat_density * 0.05;
+        if react_mul > 0.0 && transient > onset_thresh && rising > 0.015 && self.time_since_onset >= 0.16 {
+            let interval = self.time_since_onset;
+            self.time_since_onset = 0.0;
+            if interval <= 1.25 {
+                let inst_bpm = (60.0 / interval).clamp(55.0, 220.0);
+                if self.bpm_est < 1.0 {
+                    self.bpm_est = inst_bpm;
+                } else {
+                    self.bpm_est = self.bpm_est * 0.72 + inst_bpm * 0.28;
+                }
+            }
+            self.beat_density = (self.beat_density + 0.24).clamp(0.0, 1.0);
         } else {
-            self.smooth_bass += (driven_bass - self.smooth_bass) * (1.0 - (-6.5 * dt).exp());
+            // Smooth density decay between beats (faster when silent/paused)
+            let dens_decay = if react_mul > 0.0 { 0.52 } else { 2.4 };
+            self.beat_density *= (-dens_decay * dt).exp();
+            if self.time_since_onset > 1.6 || react_mul == 0.0 {
+                self.bpm_est *= (-(if react_mul > 0.0 { 0.8 } else { 3.0 }) * dt).exp();
+            }
+        }
+
+        let target_tempo = if react_mul > 0.0 && self.bpm_est > 40.0 {
+            let bpm_norm = ((self.bpm_est - 65.0) / 115.0).clamp(0.0, 1.0);
+            (bpm_norm * 0.70 + self.beat_density * 0.45).clamp(0.0, 1.0)
+        } else if react_mul > 0.0 {
+            (self.beat_density * 0.55).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tempo_rate = if target_tempo > self.tempo_drive { 3.2 } else { 1.4 };
+        self.tempo_drive += (target_tempo - self.tempo_drive) * (1.0 - (-tempo_rate * dt).exp());
+
+        // Adaptive glow sensitivity: when beats fire very fast, dampen sustained brightness
+        // and snap decay faster so Diffuse pulses crisply instead of staying permanently lit.
+        let glow_damp = 1.0 - self.beat_density * 0.52;
+        let driven_bass =
+            ((raw_bass * 0.10 + transient * 1.55) * glow_damp * react_mul).clamp(0.0, 1.35);
+        let driven_rms = (raw_rms * (0.65 + 0.35 * glow_damp) * react_mul).clamp(0.0, 1.15);
+
+        let decay_rate = 9.0 + self.beat_density * 14.0;
+        if driven_bass > self.smooth_bass {
+            self.smooth_bass += (driven_bass - self.smooth_bass) * (1.0 - (-28.0 * dt).exp());
+        } else {
+            self.smooth_bass += (driven_bass - self.smooth_bass) * (1.0 - (-decay_rate * dt).exp());
         }
         self.smooth_rms += (driven_rms - self.smooth_rms) * (1.0 - (-10.0 * dt).exp());
 
-        let bounce_target = ((transient * 1.85 + raw_bass * 0.18) * react_mul).clamp(0.0, 1.35);
+        let bounce_target =
+            ((transient * 1.75 + raw_bass * 0.08) * glow_damp * react_mul).clamp(0.0, 1.30);
         let steps = if dt > 0.025 { 2 } else { 1 };
         let sub_dt = dt / (steps as f32);
         for _ in 0..steps {
-            let force = (bounce_target - self.bounce_offset) * 210.0 - self.bounce_vel * 14.0;
+            let force = (bounce_target - self.bounce_offset) * 220.0 - self.bounce_vel * 15.0;
             self.bounce_vel += force * sub_dt;
-            self.bounce_offset = (self.bounce_offset + self.bounce_vel * sub_dt).clamp(-0.10, 1.35);
+            self.bounce_offset = (self.bounce_offset + self.bounce_vel * sub_dt).clamp(-0.10, 1.30);
         }
 
         if react_mul == 0.0 {
@@ -173,6 +260,12 @@ impl BeatReactiveState {
             }
             if self.smooth_rms < 1e-4 {
                 self.smooth_rms = 0.0;
+            }
+            if self.beat_density < 1e-4 {
+                self.beat_density = 0.0;
+            }
+            if self.tempo_drive < 1e-4 {
+                self.tempo_drive = 0.0;
             }
             if self.bounce_offset.abs() < 1e-4 && self.bounce_vel.abs() < 1e-4 {
                 self.bounce_offset = 0.0;
@@ -649,5 +742,46 @@ mod tests {
             st.step(0.025, 0.90, 0.75, false, true, 1.0);
         }
         assert!(st.smooth_bass < 0.01 && st.bounce_offset.abs() < 0.01);
+    }
+
+    #[test]
+    fn rapid_high_bpm_beats_accelerate_tempo_without_pinning_glow() {
+        let simulate_bpm = |bpm: f32| -> (BeatReactiveState, f32, f32) {
+            let mut st = BeatReactiveState::default();
+            let dt = 0.016_f32;
+            let period = 60.0 / bpm;
+            let mut trough_min = 1.0_f32;
+            let mut peak_max = 0.0_f32;
+            let mut t = 0.0_f32;
+            while t < 4.5 {
+                let phase = t % period;
+                let is_kick = phase < 0.065;
+                let bass = if is_kick { 0.88 } else { 0.24 };
+                let rms = if is_kick { 0.62 } else { 0.30 };
+                st.step(dt, bass, rms, true, true, 1.0);
+                if t > 2.5 {
+                    trough_min = trough_min.min(st.smooth_bass);
+                    peak_max = peak_max.max(st.smooth_bass);
+                }
+                t += dt;
+            }
+            (st, trough_min, peak_max)
+        };
+
+        let (slow_st, _, _) = simulate_bpm(78.0);
+        let (fast_st, fast_trough, fast_peak) = simulate_bpm(172.0);
+
+        let slow_spd = slow_st.diffuse_speed(0.15, 0.85);
+        let fast_spd = fast_st.diffuse_speed(0.15, 0.85);
+        assert!(
+            fast_st.tempo_drive > slow_st.tempo_drive + 0.15 && fast_spd > slow_spd * 1.15,
+            "High BPM should accelerate Diffuse speed: slow_spd={slow_spd:.3} (tempo={:.3}), fast_spd={fast_spd:.3} (tempo={:.3})",
+            slow_st.tempo_drive,
+            fast_st.tempo_drive
+        );
+        assert!(
+            fast_trough < 0.18 && fast_peak > fast_trough + 0.12 && fast_peak < 0.95,
+            "Rapid beats must breathe instead of staying pinned lit: trough={fast_trough:.3}, peak={fast_peak:.3}"
+        );
     }
 }

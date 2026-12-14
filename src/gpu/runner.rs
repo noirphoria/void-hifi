@@ -34,6 +34,7 @@ struct AppRunnerState {
     startup_frames: u8,
     focused: bool,
     occluded: bool,
+    was_minimized_or_tray: bool,
     last_maximized_or_fs: Option<bool>,
     last_scene: GpuSceneFrame,
 
@@ -140,6 +141,7 @@ impl VoidRunner {
             startup_frames: 0,
             focused: true,
             occluded: false,
+            was_minimized_or_tray: false,
             last_maximized_or_fs: Some(false),
             last_scene: GpuSceneFrame::default(),
             last_frame_at: now,
@@ -202,6 +204,11 @@ impl VoidRunner {
 
         // Low-power background heartbeat when hidden / minimized / occluded
         if (is_minimized || !is_visible || is_hidden_tray) && !is_screenshot_mode {
+            if !state.was_minimized_or_tray {
+                state.was_minimized_or_tray = true;
+                state.compositor.release_transient_targets();
+                crate::reclaim_allocator_memory(true);
+            }
             if state.ui_dirty {
                 state.ui_dirty = false;
                 state.last_ui_run_at = now;
@@ -226,6 +233,7 @@ impl VoidRunner {
                 let full_output = state.egui_ctx.run(raw_input, |ctx| {
                     scene_out = Some(app.update(ctx, win.as_ref(), true, is_occluded));
                 });
+                state.compositor.apply_textures_delta(&full_output.textures_delta);
                 state.viewport_info.events.clear();
                 let mut cancel_close = false;
                 let mut actions_requested = Default::default();
@@ -267,6 +275,8 @@ impl VoidRunner {
             state.next_redraw_at = Some(now + Duration::from_millis(500));
             return;
         }
+
+        state.was_minimized_or_tray = false;
 
         let mut want_capture = !state.pending_screenshots.is_empty();
         let mut capture_user_data = state.pending_screenshots.drain(..).collect::<Vec<_>>();
@@ -383,6 +393,9 @@ impl VoidRunner {
             if let Some(scene) = scene_out {
                 state.last_scene = scene.clone();
                 state.compositor.sync_scene_from_app(scene);
+                if state.app.take_pending_gpu_reclaim() {
+                    state.compositor.poll_reclaim();
+                }
             }
         }
 
@@ -439,9 +452,16 @@ impl VoidRunner {
 
         // Adaptive FPS scheduler
         let is_playing = state.app.audio_telemetry().is_playing();
+        let has_live_gpu_bg = matches!(
+            state.last_scene.bg_mode,
+            crate::gpu::scene::BackgroundGpuMode::DiffuseFluid
+                | crate::gpu::scene::BackgroundGpuMode::DiffuseSpicy
+        );
+        let has_live_cover_border = !state.last_scene.cover_borders.is_empty();
         let active_anim = is_playing
             || state.last_scene.wants_fast_ui_repaint
-            || state.last_scene.starfield.enabled;
+            || state.last_scene.starfield.enabled
+            || (state.focused && (has_live_cover_border || has_live_gpu_bg));
 
         let target_interval = if is_screenshot_mode {
             Some(Duration::from_millis(1))
@@ -458,8 +478,10 @@ impl VoidRunner {
                     1.0 / monitor_refresh_hz(&state.window),
                 ))
             }
-        } else {
+        } else if is_playing {
             Some(Duration::from_millis(25)) // 40 FPS calm GPU visualizer / Diffuse
+        } else {
+            Some(Duration::from_millis(33)) // 30 FPS idle live cover / cover border shimmer
         };
 
         state.next_redraw_at = target_interval.map(|iv| now + iv);
@@ -506,6 +528,7 @@ impl ApplicationHandler<UserEvent> for VoidRunner {
                         st.next_redraw_at = None;
                         st.window.request_redraw();
                     } else {
+                        st.ui_dirty = true;
                         let target = Instant::now() + delay;
                         if st
                             .next_redraw_at

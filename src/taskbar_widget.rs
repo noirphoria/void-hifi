@@ -1065,6 +1065,13 @@ mod win_widget {
     }
 }
 
+static WIDGET_ENABLED_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_taskbar_widget_enabled() -> bool {
+    WIDGET_ENABLED_FLAG.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn sync_taskbar_widget(
     enabled: bool,
     has_track: bool,
@@ -1072,6 +1079,7 @@ pub fn sync_taskbar_widget(
     title: &str,
     artist: &str,
 ) {
+    WIDGET_ENABLED_FLAG.store(enabled, std::sync::atomic::Ordering::Release);
     #[cfg(target_os = "windows")]
     win_widget::sync(enabled, has_track, is_playing, title, artist);
     #[cfg(not(target_os = "windows"))]

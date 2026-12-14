@@ -1,6 +1,6 @@
 use egui::{
-    Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
-    Vec2,
+    Color32, ColorImage, Context, CornerRadius, Painter, Pos2, Rect, TextureHandle, TextureId,
+    TextureOptions, Vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -362,64 +362,136 @@ pub struct DiffuseUpdateParams {
     pub bloom_enabled: bool,
 }
 
-fn downsample_and_blur_cover(src_w: usize, src_h: usize, rgba: &[u8], dst_sz: usize) -> Vec<u8> {
+#[inline]
+fn mirror_idx(i: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let period = 2 * (len as isize - 1);
+    let m = i.rem_euclid(period);
+    if m >= len as isize {
+        (period - m) as usize
+    } else {
+        m as usize
+    }
+}
+
+pub(crate) fn downsample_and_blur_cover(
+    src_w: usize,
+    src_h: usize,
+    rgba: &[u8],
+    dst_sz: usize,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_sz == 0 {
+        return vec![0_u8; dst_sz * dst_sz * 4];
+    }
+
     let mut buf = vec![0.0_f32; dst_sz * dst_sz * 4];
-    for dy in 0..dst_sz {
-        let sy = ((dy * src_h) / dst_sz).min(src_h.saturating_sub(1));
-        for dx in 0..dst_sz {
-            let sx = ((dx * src_w) / dst_sz).min(src_w.saturating_sub(1));
-            let s_idx = (sy * src_w + sx) * 4;
-            let d_idx = (dy * dst_sz + dx) * 4;
-            if s_idx + 3 < rgba.len() {
-                buf[d_idx] = rgba[s_idx] as f32;
-                buf[d_idx + 1] = rgba[s_idx + 1] as f32;
-                buf[d_idx + 2] = rgba[s_idx + 2] as f32;
-                buf[d_idx + 3] = 255.0;
+    if let Some(src_img) = image::RgbaImage::from_raw(
+        src_w as u32,
+        src_h as u32,
+        rgba[..(src_w * src_h * 4).min(rgba.len())].to_vec(),
+    ) {
+        // Crop inward to [0.04..0.96] so thin vinyl/album borders never pollute the color cloud.
+        let cx0 = ((src_w as f32) * 0.04).round() as usize;
+        let cy0 = ((src_h as f32) * 0.04).round() as usize;
+        let (x0, y0, w_crop, h_crop) = if src_w > cx0 * 2 + 1 && src_h > cy0 * 2 + 1 {
+            (
+                cx0 as u32,
+                cy0 as u32,
+                (src_w - cx0 * 2) as u32,
+                (src_h - cy0 * 2) as u32,
+            )
+        } else {
+            (0_u32, 0_u32, src_w as u32, src_h as u32)
+        };
+        let cropped = image::imageops::crop_imm(&src_img, x0, y0, w_crop, h_crop);
+        let down = image::imageops::resize(
+            &*cropped,
+            dst_sz as u32,
+            dst_sz as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        let raw = down.as_raw();
+        for (dst_px, &src_px) in buf.iter_mut().zip(raw.iter()) {
+            *dst_px = src_px as f32;
+        }
+    } else {
+        for dy in 0..dst_sz {
+            let fy = 0.04 + ((dy as f32 + 0.5) / dst_sz as f32) * 0.92;
+            let sy = ((fy * src_h as f32) as usize).min(src_h.saturating_sub(1));
+            for dx in 0..dst_sz {
+                let fx = 0.04 + ((dx as f32 + 0.5) / dst_sz as f32) * 0.92;
+                let sx = ((fx * src_w as f32) as usize).min(src_w.saturating_sub(1));
+                let s_idx = (sy * src_w + sx) * 4;
+                let d_idx = (dy * dst_sz + dx) * 4;
+                if s_idx + 3 < rgba.len() {
+                    buf[d_idx] = rgba[s_idx] as f32;
+                    buf[d_idx + 1] = rgba[s_idx + 1] as f32;
+                    buf[d_idx + 2] = rgba[s_idx + 2] as f32;
+                    buf[d_idx + 3] = 255.0;
+                }
             }
         }
     }
 
+    // 3-pass separable box blur with mirrored boundaries approximates a smooth Gaussian kernel.
+    // On 64x64, radius = 9 gives sigma ~= 9.5 texels, removing sharp edges and seams upfront.
     let mut tmp = vec![0.0_f32; dst_sz * dst_sz * 4];
-    let radius = 6_isize;
-    for _pass in 0..2 {
+    let radius = ((dst_sz as isize * 9 + 32) / 64).clamp(1, 16);
+    let inv_w = 1.0_f32 / (2 * radius + 1) as f32;
+    for _pass in 0..3 {
         // Horizontal blur
         for y in 0..dst_sz {
+            let row = y * dst_sz;
+            let mut acc = [0.0_f32; 3];
+            for k in -radius..=radius {
+                let sx = mirror_idx(k, dst_sz);
+                let idx = (row + sx) * 4;
+                acc[0] += buf[idx];
+                acc[1] += buf[idx + 1];
+                acc[2] += buf[idx + 2];
+            }
             for x in 0..dst_sz {
-                let mut acc = [0.0_f32; 3];
-                let mut cnt = 0.0_f32;
-                for k in -radius..=radius {
-                    let sx = (x as isize + k).clamp(0, dst_sz as isize - 1) as usize;
-                    let idx = (y * dst_sz + sx) * 4;
-                    acc[0] += buf[idx];
-                    acc[1] += buf[idx + 1];
-                    acc[2] += buf[idx + 2];
-                    cnt += 1.0;
-                }
-                let out_idx = (y * dst_sz + x) * 4;
-                tmp[out_idx] = acc[0] / cnt;
-                tmp[out_idx + 1] = acc[1] / cnt;
-                tmp[out_idx + 2] = acc[2] / cnt;
+                let out_idx = (row + x) * 4;
+                tmp[out_idx] = acc[0] * inv_w;
+                tmp[out_idx + 1] = acc[1] * inv_w;
+                tmp[out_idx + 2] = acc[2] * inv_w;
                 tmp[out_idx + 3] = 255.0;
+
+                let rem_x = mirror_idx(x as isize - radius, dst_sz);
+                let add_x = mirror_idx(x as isize + radius + 1, dst_sz);
+                let r_idx = (row + rem_x) * 4;
+                let a_idx = (row + add_x) * 4;
+                acc[0] += buf[a_idx] - buf[r_idx];
+                acc[1] += buf[a_idx + 1] - buf[r_idx + 1];
+                acc[2] += buf[a_idx + 2] - buf[r_idx + 2];
             }
         }
         // Vertical blur
-        for y in 0..dst_sz {
-            for x in 0..dst_sz {
-                let mut acc = [0.0_f32; 3];
-                let mut cnt = 0.0_f32;
-                for k in -radius..=radius {
-                    let sy = (y as isize + k).clamp(0, dst_sz as isize - 1) as usize;
-                    let idx = (sy * dst_sz + x) * 4;
-                    acc[0] += tmp[idx];
-                    acc[1] += tmp[idx + 1];
-                    acc[2] += tmp[idx + 2];
-                    cnt += 1.0;
-                }
+        for x in 0..dst_sz {
+            let mut acc = [0.0_f32; 3];
+            for k in -radius..=radius {
+                let sy = mirror_idx(k, dst_sz);
+                let idx = (sy * dst_sz + x) * 4;
+                acc[0] += tmp[idx];
+                acc[1] += tmp[idx + 1];
+                acc[2] += tmp[idx + 2];
+            }
+            for y in 0..dst_sz {
                 let out_idx = (y * dst_sz + x) * 4;
-                buf[out_idx] = acc[0] / cnt;
-                buf[out_idx + 1] = acc[1] / cnt;
-                buf[out_idx + 2] = acc[2] / cnt;
+                buf[out_idx] = acc[0] * inv_w;
+                buf[out_idx + 1] = acc[1] * inv_w;
+                buf[out_idx + 2] = acc[2] * inv_w;
                 buf[out_idx + 3] = 255.0;
+
+                let rem_y = mirror_idx(y as isize - radius, dst_sz);
+                let add_y = mirror_idx(y as isize + radius + 1, dst_sz);
+                let r_idx = (rem_y * dst_sz + x) * 4;
+                let a_idx = (add_y * dst_sz + x) * 4;
+                acc[0] += tmp[a_idx] - tmp[r_idx];
+                acc[1] += tmp[a_idx + 1] - tmp[r_idx + 1];
+                acc[2] += tmp[a_idx + 2] - tmp[r_idx + 2];
             }
         }
     }
@@ -488,7 +560,7 @@ impl DiffuseEngine {
             self.spicy_cover_rgba = None;
             return;
         }
-        let dst = 48_usize;
+        let dst = 64_usize;
         let blurred = downsample_and_blur_cover(w, h, rgba, dst);
         self.spicy_cover_gen = self.spicy_cover_gen.wrapping_add(1).max(1);
         self.spicy_cover_rgba = Some((dst, dst, Arc::new(blurred), self.spicy_cover_gen));
@@ -624,12 +696,9 @@ impl DiffuseEngine {
             params.live_beats_strength,
         );
 
-        // Diffuse SPEED (MIN - MAX): smoothly interpolates between `speed_min` at rest and `speed_max` on beats!
-        let s_min = params.speed_min.clamp(0.02, 1.5);
-        let s_max = params.speed_max.clamp(s_min, 2.5);
-        let beat_drive =
-            (self.beat.smooth_bass * 0.70 + self.beat.smooth_rms * 0.45).clamp(0.0, 1.0);
-        let cur_speed = s_min + (s_max - s_min) * beat_drive;
+        // Diffuse SPEED (MIN - MAX): accelerates smoothly with detected BPM / beat tempo
+        // while keeping brightness pulses crisp on rapid beats.
+        let cur_speed = self.beat.diffuse_speed(params.speed_min, params.speed_max);
         self.time_accum += dt * cur_speed * 0.65;
 
         if params.fluid_enabled {
@@ -655,6 +724,8 @@ impl DiffuseEngine {
             };
         } else {
             self.live_bg_luminance = 0.06;
+            self.last_uniforms.mode = params.graphics_mode;
+            self.last_uniforms.fluted = params.graphics_mode == DiffuseGraphicsMode::FlutedGlass;
         }
 
         let pal_settling = (self.current_palette.primary[0] - eff_target.primary[0]).abs() > 0.004
@@ -691,10 +762,6 @@ impl DiffuseEngine {
 
     pub fn live_bounce(&self) -> f32 {
         self.beat.bounce_offset
-    }
-
-    pub fn graphics_mode(&self) -> DiffuseGraphicsMode {
-        self.last_uniforms.mode
     }
 
     pub fn has_custom_bg(&self) -> bool {
@@ -828,6 +895,37 @@ pub fn paint_rounded_uv_image(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Soft 4-layer feathered ambient shadow for album covers over Diffuse / Mini DAP backgrounds.
+#[allow(dead_code)]
+pub fn paint_cover_ambient_shadow(
+    painter: &Painter,
+    rect: Rect,
+    corner_radius: u8,
+    opacity_scale: f32,
+) {
+    let s = opacity_scale.clamp(0.0, 1.0);
+    let ease = s * s;
+    if ease < 0.005 {
+        return;
+    }
+    const LAYERS: [(f32, f32, u8, f32); 4] = [
+        (14.0, 12.0, 10, 4.0),
+        (9.5, 8.5, 7, 7.0),
+        (5.5, 5.5, 4, 11.0),
+        (2.0, 2.5, 2, 14.0),
+    ];
+    for &(expand_px, dy_px, r_add, base_a) in &LAYERS {
+        let a = (base_a * ease).round().clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            painter.rect_filled(
+                rect.expand(expand_px).translate(Vec2::new(0.0, dy_px)),
+                CornerRadius::same(corner_radius.saturating_add(r_add)),
+                Color32::from_rgba_unmultiplied(0, 0, 0, a),
+            );
+        }
+    }
+}
+
 pub fn paint_gaussian_bloom(
     painter: &Painter,
     bloom_tex_opt: Option<TextureId>,
@@ -916,5 +1014,54 @@ mod tests {
         let gpu = eng.export_gpu_state(&params, 0.99);
         assert!((gpu.custom_bg_dim - 0.92).abs() < 1e-5);
         assert!(!gpu.has_cover);
+    }
+
+    #[test]
+    fn downsample_and_blur_cover_crops_borders_and_smooths_64x64() {
+        let src_sz = 128_usize;
+        let mut raw = vec![0_u8; src_sz * src_sz * 4];
+        for y in 0..src_sz {
+            for x in 0..src_sz {
+                let i = (y * src_sz + x) * 4;
+                let border = x < 4 || x >= src_sz - 4 || y < 4 || y >= src_sz - 4;
+                let rgb = if border {
+                    [255, 255, 255]
+                } else if x < src_sz / 2 {
+                    [240, 20, 110]
+                } else {
+                    [20, 190, 240]
+                };
+                raw[i] = rgb[0];
+                raw[i + 1] = rgb[1];
+                raw[i + 2] = rgb[2];
+                raw[i + 3] = 255;
+            }
+        }
+
+        let dst = 64_usize;
+        let out = downsample_and_blur_cover(src_sz, src_sz, &raw, dst);
+        assert_eq!(out.len(), dst * dst * 4);
+
+        // Top-left corner should reflect interior magenta, not the cropped 4px white border.
+        assert!(
+            out[0] > 200 && out[1] < 45,
+            "border leaked into top-left: {:?}",
+            &out[0..3]
+        );
+
+        let mut max_step = 0_i32;
+        for y in 0..dst {
+            for x in 0..dst - 1 {
+                let a = (y * dst + x) * 4;
+                let b = (y * dst + x + 1) * 4;
+                for c in 0..3 {
+                    max_step = max_step.max((out[a + c] as i32 - out[b + c] as i32).abs());
+                }
+            }
+        }
+        assert!(
+            max_step <= 12,
+            "64x64 pre-blurred cover has overly sharp gradient: max_step={max_step}"
+        );
     }
 }

@@ -3,16 +3,49 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// Forces `mimalloc` to return unused heap segments to the OS (Windows/Linux/macOS),
+/// preventing RAM from climbing monotonically over long listening sessions.
+/// When `trim_working_set` is true on Windows (e.g. minimized to tray or periodic track GC),
+/// also asks the OS to trim cold working-set pages.
+pub fn reclaim_allocator_memory(trim_working_set: bool) {
+    unsafe {
+        mi_collect(true);
+    }
+    #[cfg(target_os = "windows")]
+    if trim_working_set {
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessWorkingSetSize(
+                h_process: isize,
+                dw_minimum_working_set_size: usize,
+                dw_maximum_working_set_size: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let proc = GetCurrentProcess();
+            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = trim_working_set;
+}
+
 mod app;
 mod audio;
 mod config;
 mod discord_rpc;
 mod error_log;
 mod gpu;
+mod http;
 mod i18n;
 mod lyrics;
 mod models;
 mod scanner;
+mod scrobble;
 mod stats;
 mod streaming;
 mod taskbar;
@@ -64,5 +97,16 @@ fn main() {
     }
     if let Err(err) = gpu::runner::run_void_app(screenshot_dir) {
         error_log::record("main.runner", &err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reclaim_allocator_memory_executes_safely_after_large_drop() {
+        let mut buf: Vec<u8> = vec![0xA5; 8 * 1024 * 1024];
+        buf[0] = 0x5A;
+        drop(buf);
+        super::reclaim_allocator_memory(false);
     }
 }

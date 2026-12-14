@@ -1,4 +1,5 @@
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -106,51 +107,19 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateChe
 }
 
 pub fn fetch_latest_github_release() -> UpdateCheckOutcome {
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-time",
-        "8",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        &format!("User-Agent: VOID-HiFi-Player/{CURRENT_VERSION}"),
-        "-w",
-        "\n__VOID_UPD_STATUS:%{http_code}",
-        GITHUB_LATEST_RELEASE_API,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let Ok(out) = cmd.output() else {
+    let ua = format!("VOID-HiFi-Player/{CURRENT_VERSION}");
+    let headers = [
+        ("Accept", "application/vnd.github+json"),
+        ("User-Agent", ua.as_str()),
+    ];
+    let Ok(resp) = crate::http::get(GITHUB_LATEST_RELEASE_API, &headers, 8) else {
         return UpdateCheckOutcome::Failed;
     };
-    let Ok(full) = String::from_utf8(out.stdout) else {
-        return UpdateCheckOutcome::Failed;
-    };
-    let Some((body, code_str)) = full.rsplit_once("\n__VOID_UPD_STATUS:") else {
-        return UpdateCheckOutcome::Failed;
-    };
-    let status: u16 = code_str.trim().parse().unwrap_or(0);
-    if status != 200 {
+    if resp.status != 200 {
         return UpdateCheckOutcome::Failed;
     }
-
-    parse_github_release_json(body, CURRENT_VERSION)
+    let body = resp.text();
+    parse_github_release_json(&body, CURRENT_VERSION)
 }
 
 pub fn open_external_url(url: &str) {

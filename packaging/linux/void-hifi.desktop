@@ -2,7 +2,7 @@
 Name=VOID
 Comment=Minimalist Cosmic Black Hi-Fi Lossless Audio Player
 Exec=void_hifi
-Icon=void_hifi
+Icon=void_logo
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;

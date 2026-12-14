@@ -1,19 +1,20 @@
 use egui::{Color32, ColorImage, Context, Pos2, Rect, TextureHandle, TextureId, TextureOptions};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const ATLAS_DIM: usize = 1024;
-pub const SLOT_DIM: usize = 128;
+pub const ATLAS_DIM: usize = 2048;
+pub const SLOT_DIM: usize = 256;
 pub const GRID_SIDE: usize = ATLAS_DIM / SLOT_DIM; // 8
 pub const MAX_ATLAS_SLOTS: usize = GRID_SIDE * GRID_SIDE; // 64
 const MAX_MISSING_CACHE: usize = 512;
 
-/// Single-texture GPU thumbnail atlas (`1024x1024`, up to 64 covers at `128x128`)
+/// Single-texture GPU thumbnail atlas (`2048x2048`, up to 64 crisp covers at `256x256`)
 /// so all cover tiles and list rows render in 1 draw call without per-cover GPU texture churn.
 pub struct ThumbAtlas {
     tex: Option<TextureHandle>,
-    slots: HashMap<PathBuf, u16>,
-    lru: VecDeque<PathBuf>,
+    slots: HashMap<PathBuf, (u16, Cell<u64>)>,
+    access_clock: Cell<u64>,
     free_slots: Vec<u16>,
     missing: HashSet<PathBuf>,
     next_alloc_slot: u16,
@@ -25,12 +26,19 @@ impl ThumbAtlas {
         Self {
             tex: None,
             slots: HashMap::new(),
-            lru: VecDeque::new(),
+            access_clock: Cell::new(0),
             free_slots: Vec::new(),
             missing: HashSet::new(),
             next_alloc_slot: 0,
             generation: 0,
         }
+    }
+
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        let t = self.access_clock.get().wrapping_add(1);
+        self.access_clock.set(t);
+        t
     }
 
     pub fn generation(&self) -> u64 {
@@ -47,28 +55,20 @@ impl ThumbAtlas {
 
     pub fn get(&self, path: &Path) -> Option<(TextureId, Rect)> {
         let tex = self.tex.as_ref()?;
-        let &slot = self.slots.get(path)?;
-        Some((tex.id(), slot_uv_rect(slot)))
+        let (slot, last_used) = self.slots.get(path)?;
+        last_used.set(self.next_tick());
+        Some((tex.id(), slot_uv_rect(*slot)))
     }
 
     #[allow(dead_code)]
     pub fn get_mut_touch(&mut self, path: &Path) -> Option<(TextureId, Rect)> {
-        let slot = *self.slots.get(path)?;
-        if self.lru.back().is_none_or(|p| p.as_path() != path) {
-            if let Some(pos) = self.lru.iter().position(|p| p.as_path() == path) {
-                if let Some(p) = self.lru.remove(pos) {
-                    self.lru.push_back(p);
-                }
-            }
-        }
-        let tex = self.tex.as_ref()?;
-        Some((tex.id(), slot_uv_rect(slot)))
+        self.get(path)
     }
 
     pub fn clear(&mut self) {
         self.tex = None;
         self.slots.clear();
-        self.lru.clear();
+        self.access_clock.set(0);
         self.free_slots.clear();
         self.missing.clear();
         self.next_alloc_slot = 0;
@@ -118,18 +118,17 @@ impl ThumbAtlas {
     }
 
     fn remove_slot(&mut self, path: &Path) {
-        if let Some(slot_id) = self.slots.remove(path) {
-            self.lru.retain(|p| p.as_path() != path);
+        if let Some((slot_id, _)) = self.slots.remove(path) {
             self.free_slots.push(slot_id);
             self.generation = self.generation.wrapping_add(1);
         }
     }
 
     fn allocate_or_evict_slot(&mut self, path: &Path) -> u16 {
-        if let Some(&existing) = self.slots.get(path) {
-            self.lru.retain(|p| p.as_path() != path);
-            self.lru.push_back(path.to_path_buf());
-            return existing;
+        let tick = self.next_tick();
+        if let Some((existing, last_used)) = self.slots.get(path) {
+            last_used.set(tick);
+            return *existing;
         }
         let slot_id = if let Some(recycled) = self.free_slots.pop() {
             recycled
@@ -137,13 +136,17 @@ impl ThumbAtlas {
             let id = self.next_alloc_slot;
             self.next_alloc_slot += 1;
             id
-        } else if let Some(evict_path) = self.lru.pop_front() {
-            self.slots.remove(&evict_path).unwrap_or(0)
+        } else if let Some(evict_path) = self
+            .slots
+            .iter()
+            .min_by_key(|(_, (_, ts))| ts.get())
+            .map(|(p, _)| p.clone())
+        {
+            self.slots.remove(&evict_path).map(|(id, _)| id).unwrap_or(0)
         } else {
             0
         };
-        self.slots.insert(path.to_path_buf(), slot_id);
-        self.lru.push_back(path.to_path_buf());
+        self.slots.insert(path.to_path_buf(), (slot_id, Cell::new(tick)));
         slot_id
     }
 }
@@ -165,33 +168,29 @@ fn fit_rgba_to_slot(src_w: usize, src_h: usize, rgba: &[u8]) -> ColorImage {
     if src_w == SLOT_DIM && src_h == SLOT_DIM && rgba.len() == SLOT_DIM * SLOT_DIM * 4 {
         return ColorImage::from_rgba_unmultiplied([SLOT_DIM, SLOT_DIM], rgba);
     }
-    let mut dst = vec![0_u8; SLOT_DIM * SLOT_DIM * 4];
-    let sx_scale = src_w as f32 / SLOT_DIM as f32;
-    let sy_scale = src_h as f32 / SLOT_DIM as f32;
-    for y in 0..SLOT_DIM {
-        let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = fy - y0 as f32;
-        for x in 0..SLOT_DIM {
-            let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = fx - x0 as f32;
-
-            let i00 = (y0 * src_w + x0) * 4;
-            let i10 = (y0 * src_w + x1) * 4;
-            let i01 = (y1 * src_w + x0) * 4;
-            let i11 = (y1 * src_w + x1) * 4;
-            let out_i = (y * SLOT_DIM + x) * 4;
-            for c in 0..4 {
-                let top = rgba[i00 + c] as f32 * (1.0 - wx) + rgba[i10 + c] as f32 * wx;
-                let bot = rgba[i01 + c] as f32 * (1.0 - wx) + rgba[i11 + c] as f32 * wx;
-                dst[out_i + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+    if let Some(src_img) = image::RgbaImage::from_raw(src_w as u32, src_h as u32, rgba[..(src_w * src_h * 4)].to_vec()) {
+        // Center-crop non-square artwork first so covers stay crisp and undistorted
+        let square = if src_w != src_h {
+            let side = src_w.min(src_h) as u32;
+            let x = (src_w as u32 - side) / 2;
+            let y = (src_h as u32 - side) / 2;
+            image::imageops::crop_imm(&src_img, x, y, side, side).to_image()
+        } else {
+            src_img
+        };
+        let resized = if square.width() == SLOT_DIM as u32 && square.height() == SLOT_DIM as u32 {
+            square
+        } else {
+            image::imageops::resize(
+                &square,
+                SLOT_DIM as u32,
+                SLOT_DIM as u32,
+                image::imageops::FilterType::Lanczos3,
+            )
+        };
+        return ColorImage::from_rgba_unmultiplied([SLOT_DIM, SLOT_DIM], resized.as_raw());
     }
-    ColorImage::from_rgba_unmultiplied([SLOT_DIM, SLOT_DIM], &dst)
+    ColorImage::new([SLOT_DIM, SLOT_DIM], Color32::TRANSPARENT)
 }
 
 #[cfg(test)]

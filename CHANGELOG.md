@@ -2,6 +2,33 @@
 
 All notable changes to **VOID** are documented in this file.
 
+## [v1.4.0] - 2026-12-14
+
+### Added
+- **Spicy Lyrics Bloom Per-Letter Karaoke (`src/ui/spicy_karaoke.rs`)**:
+  - Continuous `0.882em` line-level gradient sweep (`RefreshedSweep`) with smooth `Reach` spillover and `500ms` finish rush.
+  - One-way analytic damped spring lift (`Omega = 5.0`, `Damping = 0.93`) with `.Settling` grace tail, true GPU vertex-scaled letter emphasis (`scale_char_galley` with zero atlas churn or glyph overlap), word-local symmetric breathing, and smooth blur-to-crisp crossfade.
+  - Centered `[Lyrics | Up next | Details]` top-bar switcher, floating `Aa` translation/romanization popover in the bottom-right corner, and improved vertical layout clearance.
+- **Global Multi-Source Search & Dedicated Search Tab (`src/streaming/global_search.rs`)**:
+  - Instant `0ms` local matches + `220ms` debounced parallel streaming search across Qobuz, Tidal, OpenSubsonic/Navidrome, Yandex Music, YouTube Music (Guest), and Spotify, deduplicated to the highest-quality variant (`+N` badge) and sorted best-quality-first.
+  - Top-bar scrollable dropdown completely decoupled from Library tabs; pressing `Enter` opens the new dedicated **Search** tab (`SidebarTabId::Search`) with `All / Local / Lossless / Streaming` filter chips and one-click queue actions.
+- **78-Model AutoEQ Database, Honest Signal Path & DSP Upgrades (`src/audio/autoeq.rs`, `src/audio/eq.rs`)**:
+  - Built-in database of 78 headphone models (*Over-Ear*, *IEM*, *TWS*, *Gaming*) with category filters, live search, 10-band sparklines, per-output-device binding, **Auto-Preamp** headroom guard, and instant **A/B Bypass**.
+  - Interactive **Signal Path** popover with real source/resampler/DSP/output telemetry and automatic `cpal` hot-plug output device reconnect.
+- **Pure-Rust Networking, Scrobbling & OpenSubsonic (`src/http.rs`, `src/scrobble.rs`, `src/streaming/subsonic.rs`)**:
+  - Migrated API networking from `curl` subprocesses to native Rust `ureq` + `rustls` + `webpki-roots` (zero OpenSSL/NASM/CMake build requirements, no CLI Bearer token leaks, `0o600` Unix config permissions).
+  - Added **Last.fm** and **ListenBrainz** scrobbling with a 200-item offline retry queue, **OpenSubsonic / Navidrome** server integration, and **Spotify `sp_dc` / `cookies.txt` / PKCE** support.
+- **Command Palette (`Ctrl+K`), Shortcuts Overlay (`?`), Queue Undo & Hi-Fi Statistics**:
+  - Added fast Command Palette, Keyboard Shortcuts overlay, Queue Undo, and Statistics time ranges (`7D`/`30D`/`Year`/`All`) with color-coded Hi-Fi Format Breakdown.
+
+### Fixed & Improved
+- **Seamless 3-Fetch Diffuse (`64x64` Pre-Blur + `640x360` FBO)**: Eliminated diagonal texture-edge seams in `DIFFUSE_SPICY_WGSL` using C-infinity smooth UV folding (`smooth_cover_uv`), liquid domain warping, and one-shot `64x64` mirrored cover pre-blurring on track change (3 fetches/px normal, 2 in perf mode) plus BPM-adaptive Live Beats speed scaling.
+- **Rapid-Skip CPU Spike Elimination & Memory Reclamation**: Added `165ms` rapid-skip coalescing, atomic ticket cancellation, `O(1)` device rate cap caching, and per-track `mi_collect(true)` RAM reclamation.
+- **4-Voice Polyphonic UI SFX**: Replaced monophonic hard-reset click synth with a 4-voice polyphonic mixer with `1.5ms` de-click fade, LPF-filtered air texture, and calmer long-scroll cadence.
+- **Base Design & Cross-Platform Parity**: Fixed inverted Back/Forward nav buttons, Command Palette click-to-open race, Streaming card clip bleed and hover bar drop, WCAG contrast on accent pills, Arch/Fedora/NixOS Linux font fallbacks, Linux OpenGL fallback, Flatpak/Snap Discord RPC sockets, and macOS left-sidebar traffic-light spacing.
+
+---
+
 ## [v1.3.0] - 2026-12-07
 
 ### Added

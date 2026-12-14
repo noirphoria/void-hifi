@@ -24,14 +24,19 @@ pub const BG_ELEVATED: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 21
 pub const BG_HOVER_SOFT: Color32 = Color32::from_rgb(28, 28, 33);
 pub const BG_ACTIVE_SOFT: Color32 = Color32::from_rgb(38, 38, 44);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
-pub const BORDER_SOFT: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
+pub const BORDER_SOFT: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);
 
 pub const PURE_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
 pub const PEARL_WHITE: Color32 = Color32::from_rgb(236, 236, 240);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(230, 230, 235);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 154, 162);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(96, 96, 104);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(138, 140, 152);
+
+pub const RADIUS_SM: u8 = 6;
+pub const RADIUS_MD: u8 = 10;
+pub const RADIUS_LG: u8 = 14;
+pub const RADIUS_XL: u8 = 18;
 
 const PANEL_OPACITY_MEM_KEY: &str = "void_panel_opacity";
 
@@ -111,8 +116,8 @@ pub fn configure_soft_monochrome_theme(ctx: &Context, font_choice: FontChoice) {
     visuals.faint_bg_color = Color32::from_rgb(16, 16, 20);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.window_corner_radius = CornerRadius::same(16);
-    visuals.menu_corner_radius = CornerRadius::same(12);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_XL);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
 
     visuals.selection.bg_fill = Color32::from_rgb(48, 48, 56);
     visuals.selection.stroke = Stroke::new(1.0_f32, PEARL_WHITE);
@@ -165,17 +170,161 @@ pub fn ui_semibold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("ui_semibold".into()))
 }
 
+struct CachedIntlFonts {
+    regular: Vec<(String, Arc<FontData>)>,
+    bold: Vec<(String, Arc<FontData>)>,
+}
+
+fn load_cached_intl_fonts() -> &'static CachedIntlFonts {
+    static CACHE: std::sync::OnceLock<CachedIntlFonts> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let try_load = |paths: &[&str]| -> Option<Arc<FontData>> {
+            for p in paths {
+                if let Ok(bytes) = fs::read(p) {
+                    if !bytes.is_empty() {
+                        return Some(Arc::new(FontData::from_owned(bytes)));
+                    }
+                }
+            }
+            None
+        };
+
+        // International fallback chains covering JP (Hiragana/Katakana/Kanji), KR (Hangul),
+        // ZH (Simplified/Traditional Han), Arabic/Hebrew/Thai/Indic, and Unicode symbols.
+        let regular_specs: &[(&str, &[&str])] = &[
+            (
+                "intl_jp",
+                &[
+                    r"C:\Windows\Fonts\YuGothM.ttc",
+                    r"C:\Windows\Fonts\YuGothR.ttc",
+                    r"C:\Windows\Fonts\meiryo.ttc",
+                    r"C:\Windows\Fonts\msgothic.ttc",
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+                    "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
+                    "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+                ],
+            ),
+            (
+                "intl_kr",
+                &[
+                    r"C:\Windows\Fonts\malgun.ttf",
+                    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+                    "/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf",
+                ],
+            ),
+            (
+                "intl_zh",
+                &[
+                    r"C:\Windows\Fonts\msyh.ttc",
+                    r"C:\Windows\Fonts\msjh.ttc",
+                    r"C:\Windows\Fonts\simhei.ttf",
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/System/Library/Fonts/STHeiti Medium.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+                    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                ],
+            ),
+            (
+                "intl_arabic",
+                &[
+                    r"C:\Windows\Fonts\tahoma.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+                ],
+            ),
+            (
+                "intl_scripts",
+                &[
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+                ],
+            ),
+            (
+                "intl_indic",
+                &[
+                    r"C:\Windows\Fonts\Nirmala.ttc",
+                    "/System/Library/Fonts/Kohinoor.ttc",
+                    "/System/Library/Fonts/Supplemental/DevanagariMT.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+                ],
+            ),
+            (
+                "intl_symbols",
+                &[
+                    r"C:\Windows\Fonts\seguisym.ttf",
+                    "/System/Library/Fonts/Apple Symbols.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+                ],
+            ),
+        ];
+
+        let bold_specs: &[(&str, &[&str])] = &[
+            (
+                "intl_jp_bold",
+                &[
+                    r"C:\Windows\Fonts\YuGothB.ttc",
+                    r"C:\Windows\Fonts\meiryob.ttc",
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansJP-Bold.ttf",
+                ],
+            ),
+            (
+                "intl_kr_bold",
+                &[
+                    r"C:\Windows\Fonts\malgunbd.ttf",
+                    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansKR-Bold.ttf",
+                ],
+            ),
+            (
+                "intl_zh_bold",
+                &[
+                    r"C:\Windows\Fonts\msyhbd.ttc",
+                    r"C:\Windows\Fonts\msjhbd.ttc",
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansSC-Bold.ttf",
+                ],
+            ),
+        ];
+
+        let mut regular = Vec::new();
+        for (name, paths) in regular_specs {
+            if let Some(fd) = try_load(paths) {
+                regular.push(((*name).to_owned(), fd));
+            }
+        }
+        let mut bold = Vec::new();
+        for (name, paths) in bold_specs {
+            if let Some(fd) = try_load(paths) {
+                bold.push(((*name).to_owned(), fd));
+            }
+        }
+        CachedIntlFonts { regular, bold }
+    })
+}
+
 pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.remove("Hack");
-    fonts.font_data.remove("Ubuntu-Light");
-    for chain in fonts.families.values_mut() {
-        chain.retain(|name| name != "Hack" && name != "Ubuntu-Light");
-    }
     fonts.font_data.insert(
         "ndot_nothing".to_owned(),
         Arc::new(FontData::from_static(NDOT_FONT_BYTES)),
     );
+
+    let intl = load_cached_intl_fonts();
+    for (name, data) in &intl.regular {
+        fonts.font_data.insert(name.clone(), Arc::clone(data));
+    }
+    for (name, data) in &intl.bold {
+        fonts.font_data.insert(name.clone(), Arc::clone(data));
+    }
 
     let try_load_first = |paths: &[&str]| -> Option<Vec<u8>> {
         for p in paths {
@@ -194,6 +343,12 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     ]) {
         fonts.font_data.insert(
             "fallback_segoe".to_owned(),
@@ -211,11 +366,33 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
         "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
     ]) {
         fonts.font_data.insert(
             "soft_mono".to_owned(),
             Arc::new(FontData::from_owned(mono_bytes)),
         );
+    }
+
+    // Only drop egui's bundled fonts when a system fallback was actually loaded
+    // (prevents missing-glyph boxes on minimal Linux distros like Arch/Fedora/NixOS).
+    let keep_ubuntu_fallback = !fonts.font_data.contains_key("fallback_segoe");
+    let keep_hack_fallback = !fonts.font_data.contains_key("soft_mono");
+    if !keep_hack_fallback {
+        fonts.font_data.remove("Hack");
+    }
+    if !keep_ubuntu_fallback {
+        fonts.font_data.remove("Ubuntu-Light");
+    }
+    for chain in fonts.families.values_mut() {
+        if !keep_hack_fallback {
+            chain.retain(|name| name != "Hack");
+        }
+        if !keep_ubuntu_fallback {
+            chain.retain(|name| name != "Ubuntu-Light");
+        }
     }
 
     let primary_bytes_opt: Option<Vec<u8>> = match choice {
@@ -293,6 +470,11 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         }
         if fonts.font_data.contains_key("fallback_segoe") {
             prop.push("fallback_segoe".to_owned());
+        } else if keep_ubuntu_fallback {
+            prop.push("Ubuntu-Light".to_owned());
+        }
+        for (name, _) in &intl.regular {
+            prop.push(name.clone());
         }
         prop.push("emoji-icon-font".to_owned());
         prop.push("NotoEmoji-Regular".to_owned());
@@ -306,6 +488,11 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
     ]) {
         fonts.font_data.insert(
             "spicy_bold_primary".to_owned(),
@@ -318,6 +505,14 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
     }
     if fonts.font_data.contains_key("fallback_segoe") {
         spicy_bold_chain.push("fallback_segoe".to_owned());
+    } else if keep_ubuntu_fallback {
+        spicy_bold_chain.push("Ubuntu-Light".to_owned());
+    }
+    for (name, _) in &intl.bold {
+        spicy_bold_chain.push(name.clone());
+    }
+    for (name, _) in &intl.regular {
+        spicy_bold_chain.push(name.clone());
     }
     spicy_bold_chain.push("emoji-icon-font".to_owned());
     spicy_bold_chain.push("NotoEmoji-Regular".to_owned());
@@ -345,6 +540,14 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
     }
     if fonts.font_data.contains_key("fallback_segoe") {
         semibold_chain.push("fallback_segoe".to_owned());
+    } else if keep_ubuntu_fallback {
+        semibold_chain.push("Ubuntu-Light".to_owned());
+    }
+    for (name, _) in &intl.bold {
+        semibold_chain.push(name.clone());
+    }
+    for (name, _) in &intl.regular {
+        semibold_chain.push(name.clone());
     }
     semibold_chain.push("emoji-icon-font".to_owned());
     semibold_chain.push("NotoEmoji-Regular".to_owned());
@@ -359,6 +562,9 @@ pub fn apply_font_choice(ctx: &Context, choice: FontChoice) {
         }
         if fonts.font_data.contains_key("fallback_segoe") {
             mono.push("fallback_segoe".to_owned());
+        }
+        for (name, _) in &intl.regular {
+            mono.push(name.clone());
         }
         mono.push("emoji-icon-font".to_owned());
         mono.push("NotoEmoji-Regular".to_owned());
@@ -491,9 +697,9 @@ pub fn draw_motion_blurred_rect(
 }
 
 pub fn contrast_fg(bg: Color32) -> Color32 {
-    let lum = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
-    if lum > 135.0 {
-        Color32::from_rgb(10, 10, 13)
+    // WCAG 2.1 sRGB relative luminance cutoff (~0.179 guarantees >= 4.5:1 contrast for both choices)
+    if rel_luminance(bg) > 0.179 {
+        Color32::from_rgb(10, 10, 14)
     } else {
         PURE_WHITE
     }
@@ -527,32 +733,66 @@ pub fn emit_slider_tick(ctx: &Context, norm: f32) {
 }
 
 pub fn emit_scroll_tick(ctx: &Context, scroll_delta_y: f32) {
-    if scroll_delta_y.abs() < 2.2 {
+    if scroll_delta_y.abs() < 3.0 {
         return;
     }
     let now = ctx.input(|i| i.time);
+    let scrolling_up = scroll_delta_y > 0.0;
     let kind_opt = ctx.data_mut(|d| {
         let ts_id = egui::Id::new("void_sfx_scroll_ts");
         let streak_id = egui::Id::new("void_sfx_scroll_streak");
+        let dist_id = egui::Id::new("void_sfx_scroll_dist");
         let prev = d.get_temp::<f64>(ts_id).unwrap_or(0.0);
         let mut streak = d.get_temp::<u32>(streak_id).unwrap_or(0);
-        if now - prev > 0.24 {
+        let mut dist = d.get_temp::<f32>(dist_id).unwrap_or(0.0);
+        if now - prev > 0.28 {
             streak = 0;
+            dist = 0.0;
+            d.insert_temp(streak_id, 0_u32);
         }
-        let min_gap = if streak >= 3 { 0.048 } else { 0.062 };
+        dist = (dist + scroll_delta_y.abs()).min(4000.0);
+        d.insert_temp(dist_id, dist);
+
+        let is_long_scroll = streak >= 8 || dist >= 420.0;
+        let min_gap = if is_long_scroll {
+            0.105
+        } else if streak >= 3 {
+            0.072
+        } else {
+            0.068
+        };
         if now - prev > min_gap {
             streak = streak.saturating_add(1);
             d.insert_temp(ts_id, now);
             d.insert_temp(streak_id, streak);
             let kind = if scroll_delta_y.abs() >= 68.0 && streak <= 2 {
                 UiSoundKind::ScrollFlick
-            } else if streak >= 3 {
-                match (streak - 3) % 4 {
-                    0 => UiSoundKind::ScrollGlideLow,
-                    1 => UiSoundKind::ScrollGlideMid,
-                    2 => UiSoundKind::ScrollGlideHigh,
-                    _ => UiSoundKind::ScrollGlideMid,
+            } else if is_long_scroll {
+                // Smooth low-fatigue alternating velvet pulse + air whisper on sustained long scrolls
+                if (streak % 3) == 0 {
+                    UiSoundKind::ScrollLongAir
+                } else {
+                    UiSoundKind::ScrollLongSoft
                 }
+            } else if streak >= 3 {
+                let step = (streak - 3) % 4;
+                if scrolling_up {
+                    match step {
+                        0 => UiSoundKind::ScrollGlideLow,
+                        1 => UiSoundKind::ScrollGlideMid,
+                        2 => UiSoundKind::ScrollGlideHigh,
+                        _ => UiSoundKind::ScrollGlideMid,
+                    }
+                } else {
+                    match step {
+                        0 => UiSoundKind::ScrollGlideHigh,
+                        1 => UiSoundKind::ScrollGlideMid,
+                        2 => UiSoundKind::ScrollGlideLow,
+                        _ => UiSoundKind::ScrollGlideMid,
+                    }
+                }
+            } else if scrolling_up {
+                UiSoundKind::ScrollTickUp
             } else {
                 UiSoundKind::ScrollTick
             };
@@ -691,25 +931,25 @@ pub fn soft_pill_button_accent(
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
+    let anim_id = ui.id().with(id_salt);
     let hover_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("hov"),
+        anim_id.with("hov"),
         resp.hovered(),
         0.16,
         egui::emath::easing::cubic_out,
     );
     let press_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("prs"),
+        anim_id.with("prs"),
         resp.is_pointer_button_down_on(),
         0.09,
         egui::emath::easing::cubic_out,
     );
     let active_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("act"),
+        anim_id.with("act"),
         active,
         0.18,
         egui::emath::easing::cubic_out,
     );
-    let _ = id_salt;
     let draw_rect = rect.expand(hover_t * 1.1).shrink(press_t * 1.1);
     let r_f32 = (draw_rect.height() * 0.48).clamp(8.0, 16.0);
     let rounding = CornerRadius::same(r_f32 as u8);
@@ -717,31 +957,48 @@ pub fn soft_pill_button_accent(
 
     let op = current_panel_opacity(ui.ctx());
     let (fill, border_col, text_col) = if filled_accent {
-        let _ = accent;
+        let lift = hover_t * 0.12;
+        let dim = press_t * 0.10;
+        let r = ((accent.r() as f32 * (1.0 - dim)) + (255.0 - accent.r() as f32) * lift)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let g = ((accent.g() as f32 * (1.0 - dim)) + (255.0 - accent.g() as f32) * lift)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let b = ((accent.b() as f32 * (1.0 - dim)) + (255.0 - accent.b() as f32) * lift)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let fill_a = (236.0 + hover_t * 19.0 - press_t * 20.0)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let solid_rgb = Color32::from_rgb(r, g, b);
         (
-            Color32::from_rgba_unmultiplied(
-                255,
-                255,
-                255,
-                (238.0 + hover_t * 17.0 - press_t * 22.0).round() as u8,
-            ),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-            Color32::from_rgb(12, 12, 20),
+            Color32::from_rgba_unmultiplied(r, g, b, fill_a),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + hover_t * 26.0).round() as u8),
+            contrast_fg(solid_rgb),
         )
     } else {
         let fill_a =
-            ((3.0 + op * 14.0) + active_t * (10.0 + op * 14.0) + hover_t * 15.0 - press_t * 6.0)
+            ((4.0 + op * 14.0) + active_t * (14.0 + op * 16.0) + hover_t * 15.0 - press_t * 6.0)
                 .clamp(0.0, 255.0)
                 .round() as u8;
-        let brd_a = (12.0 + op * 8.0 + active_t * 20.0 + hover_t * 20.0)
+        let brd_a = (16.0 + op * 10.0 + active_t * 48.0 + hover_t * 22.0)
             .clamp(0.0, 255.0)
             .round() as u8;
-        let txt_a = (206.0 + active_t * 36.0 + hover_t * 49.0)
+        let txt_a = (212.0 + active_t * 43.0 + hover_t * 43.0)
             .clamp(0.0, 255.0)
             .round() as u8;
+        let tint_t = active_t * 0.45;
+        let fr = (255.0 + (accent.r() as f32 - 255.0) * tint_t).round() as u8;
+        let fg = (255.0 + (accent.g() as f32 - 255.0) * tint_t).round() as u8;
+        let fb = (255.0 + (accent.b() as f32 - 255.0) * tint_t).round() as u8;
+        let brd_t = active_t * 0.65;
+        let br = (255.0 + (accent.r() as f32 - 255.0) * brd_t).round() as u8;
+        let bg = (255.0 + (accent.g() as f32 - 255.0) * brd_t).round() as u8;
+        let bb = (255.0 + (accent.b() as f32 - 255.0) * brd_t).round() as u8;
         (
-            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-            Color32::from_rgba_unmultiplied(255, 255, 255, brd_a),
+            Color32::from_rgba_unmultiplied(fr, fg, fb, fill_a),
+            Color32::from_rgba_unmultiplied(br, bg, bb, brd_a),
             Color32::from_rgba_unmultiplied(255, 255, 255, txt_a),
         )
     };
@@ -813,25 +1070,25 @@ pub fn soft_icon_pill_button_accent(
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
+    let anim_id = ui.id().with(id_salt);
     let hover_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("hov"),
+        anim_id.with("hov"),
         resp.hovered(),
         0.16,
         egui::emath::easing::cubic_out,
     );
     let press_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("prs"),
+        anim_id.with("prs"),
         resp.is_pointer_button_down_on(),
         0.09,
         egui::emath::easing::cubic_out,
     );
     let active_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("act"),
+        anim_id.with("act"),
         active,
         0.18,
         egui::emath::easing::cubic_out,
     );
-    let _ = id_salt;
     let draw_rect = rect.expand(hover_t * 1.1).shrink(press_t * 1.1);
     let r_f32 = (draw_rect.height() * 0.48).clamp(8.0, 16.0);
     let rounding = CornerRadius::same(r_f32 as u8);
@@ -839,31 +1096,48 @@ pub fn soft_icon_pill_button_accent(
 
     let op = current_panel_opacity(ui.ctx());
     let (fill, border_col, text_col) = if filled_accent {
-        let _ = accent;
+        let lift = hover_t * 0.12;
+        let dim = press_t * 0.10;
+        let r = ((accent.r() as f32 * (1.0 - dim)) + (255.0 - accent.r() as f32) * lift)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let g = ((accent.g() as f32 * (1.0 - dim)) + (255.0 - accent.g() as f32) * lift)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let b = ((accent.b() as f32 * (1.0 - dim)) + (255.0 - accent.b() as f32) * lift)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let fill_a = (236.0 + hover_t * 19.0 - press_t * 20.0)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let solid_rgb = Color32::from_rgb(r, g, b);
         (
-            Color32::from_rgba_unmultiplied(
-                255,
-                255,
-                255,
-                (238.0 + hover_t * 17.0 - press_t * 22.0).round() as u8,
-            ),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-            Color32::from_rgb(12, 12, 20),
+            Color32::from_rgba_unmultiplied(r, g, b, fill_a),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + hover_t * 26.0).round() as u8),
+            contrast_fg(solid_rgb),
         )
     } else {
         let fill_a =
-            ((3.0 + op * 14.0) + active_t * (10.0 + op * 14.0) + hover_t * 15.0 - press_t * 6.0)
+            ((4.0 + op * 14.0) + active_t * (14.0 + op * 16.0) + hover_t * 15.0 - press_t * 6.0)
                 .clamp(0.0, 255.0)
                 .round() as u8;
-        let brd_a = (12.0 + op * 8.0 + active_t * 20.0 + hover_t * 20.0)
+        let brd_a = (16.0 + op * 10.0 + active_t * 48.0 + hover_t * 22.0)
             .clamp(0.0, 255.0)
             .round() as u8;
-        let txt_a = (206.0 + active_t * 36.0 + hover_t * 49.0)
+        let txt_a = (212.0 + active_t * 43.0 + hover_t * 43.0)
             .clamp(0.0, 255.0)
             .round() as u8;
+        let tint_t = active_t * 0.45;
+        let fr = (255.0 + (accent.r() as f32 - 255.0) * tint_t).round() as u8;
+        let fg = (255.0 + (accent.g() as f32 - 255.0) * tint_t).round() as u8;
+        let fb = (255.0 + (accent.b() as f32 - 255.0) * tint_t).round() as u8;
+        let brd_t = active_t * 0.65;
+        let br = (255.0 + (accent.r() as f32 - 255.0) * brd_t).round() as u8;
+        let bg = (255.0 + (accent.g() as f32 - 255.0) * brd_t).round() as u8;
+        let bb = (255.0 + (accent.b() as f32 - 255.0) * brd_t).round() as u8;
         (
-            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-            Color32::from_rgba_unmultiplied(255, 255, 255, brd_a),
+            Color32::from_rgba_unmultiplied(fr, fg, fb, fill_a),
+            Color32::from_rgba_unmultiplied(br, bg, bb, brd_a),
             Color32::from_rgba_unmultiplied(255, 255, 255, txt_a),
         )
     };
@@ -927,28 +1201,67 @@ pub fn soft_icon_button_accent(
     accent: Color32,
     bloom: BloomCtx,
 ) -> Response {
+    soft_icon_button_accent_enabled(
+        ui,
+        id_salt,
+        icon,
+        box_size,
+        icon_size,
+        active,
+        primary_circle,
+        true,
+        accent,
+        bloom,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn soft_icon_button_accent_enabled(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    icon: Icon,
+    box_size: f32,
+    icon_size: f32,
+    active: bool,
+    primary_circle: bool,
+    enabled: bool,
+    accent: Color32,
+    bloom: BloomCtx,
+) -> Response {
+    if !enabled {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
+        paint_icon(
+            ui.painter(),
+            rect.center(),
+            icon_size,
+            icon,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 62),
+        );
+        return resp;
+    }
+
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
+    let anim_id = ui.id().with(id_salt);
     let hover_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("hov"),
+        anim_id.with("hov"),
         resp.hovered(),
         0.16,
         egui::emath::easing::cubic_out,
     );
     let press_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("prs"),
+        anim_id.with("prs"),
         resp.is_pointer_button_down_on(),
         0.09,
         egui::emath::easing::cubic_out,
     );
     let active_t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("act"),
+        anim_id.with("act"),
         active,
         0.18,
         egui::emath::easing::cubic_out,
     );
-    let _ = id_salt;
     let scale = 1.0 + hover_t * 0.065 - press_t * 0.09;
     let center = rect.center();
     let painter = ui.painter();
@@ -986,36 +1299,36 @@ pub fn soft_icon_button_accent(
         );
         paint_icon(painter, center, icon_size * scale, icon, contrast_fg(accent));
     } else {
-        let cr = CornerRadius::same((box_size * 0.36) as u8);
-        let draw_rect = rect.expand(hover_t * 0.9).shrink(press_t * 1.1);
+        // Unified circular silhouette across hover, press, and active states (no shape snapping)
+        let rad = (box_size * 0.48) * (1.0 + hover_t * 0.04 - press_t * 0.07);
         if active_t > 0.01 {
             if bloom.is_on() {
                 paint_gaussian_bloom(
                     painter,
                     bloom.tex,
-                    draw_rect,
+                    Rect::from_center_size(center, Vec2::splat(rad * 2.0)),
                     accent,
                     bloom.strength * (0.30 + hover_t * 0.18) * active_t,
                 );
             }
-            painter.rect_filled(
-                draw_rect,
-                cr,
+            painter.circle_filled(
+                center,
+                rad,
                 Color32::from_rgba_unmultiplied(12, 12, 16, (176.0 * active_t).round() as u8),
             );
-            painter.rect_filled(
-                draw_rect,
-                cr,
+            painter.circle_filled(
+                center,
+                rad,
                 Color32::from_rgba_unmultiplied(
                     accent.r(),
                     accent.g(),
                     accent.b(),
-                    ((34.0 + hover_t * 22.0) * active_t).round() as u8,
+                    ((36.0 + hover_t * 22.0) * active_t).round() as u8,
                 ),
             );
-            painter.rect_stroke(
-                draw_rect,
-                cr,
+            painter.circle_stroke(
+                center,
+                rad,
                 Stroke::new(
                     1.0_f32,
                     Color32::from_rgba_unmultiplied(
@@ -1025,12 +1338,10 @@ pub fn soft_icon_button_accent(
                         (135.0 * active_t).round() as u8,
                     ),
                 ),
-                egui::StrokeKind::Inside,
             );
         }
         if active_t < 0.99 && (hover_t > 0.01 || press_t > 0.01) {
             let idle_fade = 1.0 - active_t;
-            let rad = (box_size * 0.48) * (1.0 - press_t * 0.06);
             painter.circle_filled(
                 center,
                 rad,
@@ -1431,16 +1742,16 @@ pub fn soft_param_row_deferred(
 
     let pct = (*pending_val * 100.0).round() as u32;
     painter.text(
-        Pos2::new(sw_rect.left() - 6.0, sl_cy),
+        Pos2::new(sw_rect.left() - 8.0, sl_cy),
         Align2::RIGHT_CENTER,
         format!("{pct}%"),
-        FontId::monospace(10.0),
+        FontId::monospace(10.5),
         if sl_resp.dragged() {
             PURE_WHITE
         } else if *enabled {
-            TEXT_SECONDARY
+            PEARL_WHITE
         } else {
-            TEXT_DIM
+            TEXT_SECONDARY
         },
     );
 
@@ -1877,5 +2188,42 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn cjk_and_intl_glyphs_render_without_missing_boxes() {
+        let ctx = Context::default();
+        apply_font_choice(&ctx, FontChoice::SoftSans);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("Привет こんにちは 안녕하세요 你好世界");
+            });
+        });
+        let intl = load_cached_intl_fonts();
+        let has_font = |name: &str| intl.regular.iter().any(|(n, _)| n == name);
+        let mut samples: Vec<char> = vec!['Я'];
+        if has_font("intl_jp") {
+            samples.extend(['あ', 'カ', '漢']);
+        }
+        if has_font("intl_kr") {
+            samples.push('한');
+        }
+        if has_font("intl_zh") {
+            samples.push('好');
+        }
+        let prop_id = FontId::proportional(16.0);
+        let bold_id = spicy_bold_font(24.0);
+        ctx.fonts(|f| {
+            for fid in [&prop_id, &bold_id] {
+                let replacement_w = f.glyph_width(fid, '\u{FFFD}');
+                for &sample in &samples {
+                    let w = f.glyph_width(fid, sample);
+                    assert!(
+                        w > 0.5 && (w - replacement_w).abs() > 0.01 || w > 6.0,
+                        "Missing glyph for '{sample}' in {fid:?}: width={w}"
+                    );
+                }
+            }
+        });
     }
 }

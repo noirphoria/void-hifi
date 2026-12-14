@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SPOTIFY_ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
@@ -21,7 +20,6 @@ pub const REQUIRED_SCOPES: &[&str] = &[
     "playlist-read-collaborative",
     "user-read-playback-state",
     "user-modify-playback-state",
-    "streaming",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +31,7 @@ pub struct SpotifyConfig {
     pub connected_user: Option<String>,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
+    pub sp_dc: Option<String>,
     pub expires_at_unix: u64,
 }
 
@@ -45,20 +44,10 @@ impl Default for SpotifyConfig {
             connected_user: None,
             access_token: None,
             refresh_token: None,
+            sp_dc: None,
             expires_at_unix: 0,
         }
     }
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpotifyAuthState {
-    Disconnected,
-    Configured,
-    Connected {
-        display_name: String,
-        is_premium: bool,
-    },
 }
 
 impl SpotifyConfig {
@@ -74,32 +63,15 @@ impl SpotifyConfig {
                 .refresh_token
                 .as_ref()
                 .is_some_and(|t| !t.trim().is_empty())
+            || self.sp_dc.as_ref().is_some_and(|t| !t.trim().is_empty())
     }
 
     pub fn clear_session(&mut self) {
         self.access_token = None;
         self.refresh_token = None;
+        self.sp_dc = None;
         self.expires_at_unix = 0;
         self.connected_user = None;
-    }
-
-    #[allow(dead_code)]
-    pub fn auth_state(&self) -> SpotifyAuthState {
-        if self.is_connected() {
-            return SpotifyAuthState::Connected {
-                display_name: self
-                    .connected_user
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Spotify".to_string()),
-                is_premium: false,
-            };
-        }
-        if self.is_configured() {
-            SpotifyAuthState::Configured
-        } else {
-            SpotifyAuthState::Disconnected
-        }
     }
 }
 
@@ -107,6 +79,7 @@ impl SpotifyConfig {
 pub struct SpotifyAuthTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
+    pub sp_dc: Option<String>,
     pub expires_at_unix: u64,
     pub display_name: Option<String>,
 }
@@ -161,8 +134,9 @@ pub fn is_spotify_virtual_path(path: &Path) -> Option<&str> {
     path.to_str().and_then(|s| s.strip_prefix("spotify://"))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct SpotifyPlaylistSummary {
     pub id: String,
     pub name: String,
@@ -171,8 +145,9 @@ pub struct SpotifyPlaylistSummary {
     pub cover_url: Option<String>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct SpotifyDevice {
     pub id: String,
     pub name: String,
@@ -297,20 +272,6 @@ pub fn pkce_code_challenge(verifier: &str) -> String {
     base64url_encode(&sha256(verifier.as_bytes()))
 }
 
-fn url_encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 fn url_decode_query(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -335,6 +296,25 @@ fn url_decode_query(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Normalizes Spotify OAuth Redirect URI: fills default when empty and replaces
+/// `http://localhost` with `http://127.0.0.1` (Spotify deprecated `localhost` redirect URIs).
+pub fn normalize_redirect_uri(redirect_uri: &str) -> String {
+    let trimmed = redirect_uri.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_REDIRECT_URI.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://localhost:") {
+        return format!("http://127.0.0.1:{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://localhost/") {
+        return format!("http://127.0.0.1/{rest}");
+    }
+    if trimmed == "http://localhost" {
+        return "http://127.0.0.1".to_string();
+    }
+    trimmed.to_string()
+}
+
 pub fn build_pkce_session(client_id: &str, redirect_uri: &str) -> SpotifyPkceSession {
     use rand::RngCore;
     let mut rng = rand::thread_rng();
@@ -346,13 +326,14 @@ pub fn build_pkce_session(client_id: &str, redirect_uri: &str) -> SpotifyPkceSes
     let state = base64url_encode(&s_bytes);
     let challenge = pkce_code_challenge(&verifier);
     let scopes = REQUIRED_SCOPES.join(" ");
+    let norm_redir = normalize_redirect_uri(redirect_uri);
     let authorize_url = format!(
         "{SPOTIFY_ACCOUNTS_BASE}/authorize?response_type=code&client_id={}&scope={}&redirect_uri={}&state={}&code_challenge_method=S256&code_challenge={}",
-        url_encode_query(client_id.trim()),
-        url_encode_query(&scopes),
-        url_encode_query(redirect_uri.trim()),
-        url_encode_query(&state),
-        url_encode_query(&challenge),
+        crate::http::url_encode(client_id.trim()),
+        crate::http::url_encode(&scopes),
+        crate::http::url_encode(&norm_redir),
+        crate::http::url_encode(&state),
+        crate::http::url_encode(&challenge),
     );
     SpotifyPkceSession {
         verifier,
@@ -369,65 +350,281 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn curl_bin() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
+/// Cleans pasted `sp_dc` input (raw token, `sp_dc=...`, or full Cookie header line).
+pub fn clean_sp_dc_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
     }
+    if let Some(idx) = trimmed.find("sp_dc=") {
+        let after = &trimmed[idx + 6..];
+        let val = after
+            .split([';', '\r', '\n', ' ', '\t'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains(' ') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Extracts Spotify `sp_dc` value from Netscape `cookies.txt` content.
+pub fn extract_sp_dc_from_cookies_text(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = trimmed.strip_prefix("#HttpOnly_").unwrap_or(trimmed);
+        if body.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = body.split('\t').collect();
+        if cols.len() >= 7 {
+            let domain = cols[0].to_ascii_lowercase();
+            let name = cols[5].trim();
+            let val = cols[6].trim();
+            if domain.contains("spotify.com") && name == "sp_dc" && !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_sp_dc_from_cookies_file(path: &Path) -> Result<String, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read cookies file: {e}"))?;
+    extract_sp_dc_from_cookies_text(&content)
+        .ok_or_else(|| "Cookie 'sp_dc' for spotify.com not found in this file".to_string())
+}
+
+fn spotify_web_get_with_sp_dc(url: &str, sp_dc: &str) -> Result<String, String> {
+    let cookie = format!("sp_dc={}", sp_dc.trim());
+    let headers = [
+        (
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ),
+        ("App-Platform", "WebPlayer"),
+        ("Cookie", cookie.as_str()),
+    ];
+    let resp = crate::http::get(url, &headers, 12)
+        .map_err(|e| format!("Spotify web network error: {e}"))?;
+    if !resp.is_success() {
+        return Err(format!("Spotify web HTTP {}", resp.status));
+    }
+    Ok(resp.text())
+}
+
+fn parse_session_token_from_web_html(html: &str) -> Option<(String, u64)> {
+    let marker = "id=\"session\"";
+    let after = html.split(marker).nth(1)?;
+    let gt = after.find('>')?;
+    let rest = &after[gt + 1..];
+    let end = rest.find("</script>")?;
+    let val: serde_json::Value = serde_json::from_str(rest[..end].trim()).ok()?;
+    if val.get("isAnonymous").and_then(|b| b.as_bool()) == Some(true) {
+        return None;
+    }
+    let tok = val.get("accessToken").and_then(|v| v.as_str())?.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let exp_ms = val
+        .get("accessTokenExpirationTimestampMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let exp_unix = if exp_ms > 10_000 {
+        (exp_ms / 1000).saturating_sub(30)
+    } else {
+        now_unix_secs() + 3000
+    };
+    Some((tok.to_string(), exp_unix))
+}
+
+/// Exchanges a Spotify web-player `sp_dc` cookie for a live Bearer access token without
+/// needing a Spotify Developer Dashboard app or Client ID.
+pub fn exchange_sp_dc_for_token(raw_sp_dc: &str) -> Result<SpotifyAuthTokens, String> {
+    let sp_dc = clean_sp_dc_input(raw_sp_dc)
+        .ok_or_else(|| "Invalid sp_dc cookie value".to_string())?;
+
+    let mut token_pair: Option<(String, u64)> = None;
+    let mut last_err = String::new();
+
+    match spotify_web_get_with_sp_dc(
+        "https://open.spotify.com/get_access_token?reason=transport&productType=web_player",
+        &sp_dc,
+    ) {
+        Ok(body) => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                let is_anon = val
+                    .get("isAnonymous")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true);
+                if !is_anon {
+                    if let Some(tok) = val
+                        .get("accessToken")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let exp_ms = val
+                            .get("accessTokenExpirationTimestampMs")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let exp_unix = if exp_ms > 10_000 {
+                            (exp_ms / 1000).saturating_sub(30)
+                        } else {
+                            now_unix_secs() + 3000
+                        };
+                        token_pair = Some((tok.to_string(), exp_unix));
+                    }
+                } else {
+                    last_err = "Spotify sp_dc cookie is expired or logged out".to_string();
+                }
+            }
+        }
+        Err(e) => {
+            last_err = e;
+        }
+    }
+
+    // Fallback: parse `<script id="session">` directly from open.spotify.com HTML
+    if token_pair.is_none() {
+        if let Ok(html) = spotify_web_get_with_sp_dc("https://open.spotify.com/", &sp_dc) {
+            if let Some(pair) = parse_session_token_from_web_html(&html) {
+                token_pair = Some(pair);
+            }
+        }
+    }
+
+    let (access_token, expires_at_unix) = token_pair.ok_or_else(|| {
+        if last_err.is_empty() {
+            "Spotify rejected sp_dc cookie. Sign in on open.spotify.com and copy a fresh sp_dc cookie.".to_string()
+        } else {
+            last_err
+        }
+    })?;
+
+    let display_name = spotify_http_get(&format!("{SPOTIFY_API_BASE}/me"), Some(&access_token))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|me| {
+            me.get("display_name")
+                .or_else(|| me.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+
+    Ok(SpotifyAuthTokens {
+        access_token,
+        refresh_token: None,
+        sp_dc: Some(sp_dc),
+        expires_at_unix,
+        display_name,
+    })
+}
+
+/// Guest catalog search when user has not connected a Spotify account yet:
+/// queries open iTunes metadata so the Spotify tab still lets guests search tracks/artists.
+pub fn search_spotify_guest_catalog(query: &str, limit: usize) -> Result<Vec<SpotifyTrack>, String> {
+    let lim = limit.clamp(1, 50);
+    let url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit={lim}",
+        crate::http::url_encode(query.trim()),
+    );
+    let body = spotify_http_get(&url, None)?;
+    let val: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Catalog JSON error: {e}"))?;
+    let Some(items) = val.get("results").and_then(|r| r.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(track_id) = item.get("trackId").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let title = item
+            .get("trackName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = item
+            .get("artistName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown Artist")
+            .trim()
+            .to_string();
+        let album = item
+            .get("collectionName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let duration_secs = item
+            .get("trackTimeMillis")
+            .and_then(|v| v.as_f64())
+            .map(|ms| ms / 1000.0)
+            .unwrap_or(0.0);
+        let cover_url = item
+            .get("artworkUrl100")
+            .and_then(|v| v.as_str())
+            .map(|u| u.replace("100x100bb", "600x600bb"));
+        let explicit = item
+            .get("trackExplicitness")
+            .and_then(|v| v.as_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("explicit"));
+        let id = format!("guest_{track_id}");
+        out.push(SpotifyTrack {
+            uri: format!("spotify:track:{id}"),
+            id,
+            title,
+            artist,
+            album,
+            duration_secs,
+            isrc: None,
+            cover_url,
+            explicit,
+        });
+    }
+    Ok(out)
 }
 
 fn spotify_http_get(url: &str, bearer_token: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new(curl_bin());
-    cmd.args(["-sS", "-L", "--max-time", "10", "-w", "\n__SP_CODE:%{http_code}"])
-        .arg("-H")
-        .arg("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .arg("-H")
-        .arg("Accept: application/json");
-    if bearer_token.is_some() {
-        cmd.arg("-K").arg("-");
+    let auth_hdr = bearer_token.map(|tok| {
+        let clean = tok
+            .trim()
+            .strip_prefix("Bearer ")
+            .or_else(|| tok.trim().strip_prefix("bearer "))
+            .unwrap_or(tok.trim());
+        format!("Bearer {clean}")
+    });
+    let mut headers: Vec<(&str, &str)> = vec![
+        (
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        ),
+        ("Accept", "application/json"),
+    ];
+    if let Some(ref auth) = auth_hdr {
+        headers.push(("Authorization", auth.as_str()));
     }
-    cmd.arg(url)
-        .stdin(if bearer_token.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let mut child = cmd.spawn().map_err(|e| format!("Spotify curl error: {e}"))?;
-    if let Some(tok) = bearer_token {
-        if let Some(mut stdin) = child.stdin.take() {
-            let clean = tok
-                .trim()
-                .strip_prefix("Bearer ")
-                .or_else(|| tok.trim().strip_prefix("bearer "))
-                .unwrap_or(tok.trim());
-            let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Spotify wait error: {e}"))?;
-    let full = String::from_utf8(out.stdout).map_err(|_| "Spotify UTF-8 error".to_string())?;
-    let (body, code_str) = full.rsplit_once("\n__SP_CODE:").ok_or_else(|| {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if err_txt.is_empty() {
-            "Spotify HTTP response truncated".to_string()
-        } else {
-            format!("Spotify network error: {err_txt}")
-        }
-    })?;
-    let status: u16 = code_str.trim().parse().unwrap_or(0);
-    if !(200..300).contains(&status) {
-        let api_msg = serde_json::from_str::<serde_json::Value>(body)
+    let resp = crate::http::get(url, &headers, 10)
+        .map_err(|e| format!("Spotify network error: {e}"))?;
+    let body = resp.text();
+    if !resp.is_success() {
+        let api_msg = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| {
                 v.get("error")
@@ -435,52 +632,23 @@ fn spotify_http_get(url: &str, bearer_token: Option<&str>) -> Result<String, Str
                     .and_then(|m| m.as_str())
                     .map(str::to_string)
             })
-            .unwrap_or_else(|| format!("Spotify HTTP {status}"));
+            .unwrap_or_else(|| format!("Spotify HTTP {}", resp.status));
         return Err(api_msg);
     }
-    Ok(body.to_string())
+    Ok(body)
 }
 
 fn spotify_token_post(form_body: &str) -> Result<serde_json::Value, String> {
-    let mut cmd = Command::new(curl_bin());
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "10",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/x-www-form-urlencoded",
-        "--data-binary",
-        "@-",
-        &format!("{SPOTIFY_ACCOUNTS_BASE}/api/token"),
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Spotify token curl error: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(form_body.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Spotify token wait error: {e}"))?;
-    let text = String::from_utf8(out.stdout).map_err(|_| "Spotify token UTF-8 error".to_string())?;
+    let url = format!("{SPOTIFY_ACCOUNTS_BASE}/api/token");
+    let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+    let resp = crate::http::post_bytes(&url, &headers, form_body.as_bytes(), 10)
+        .map_err(|e| format!("Spotify token network error: {e}"))?;
+    let text = resp.text();
     if text.trim().is_empty() {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err_txt.is_empty() {
-            "Spotify token endpoint returned empty response".to_string()
-        } else {
-            format!("Spotify token network error: {err_txt}")
-        });
+        return Err(format!(
+            "Spotify token endpoint returned empty response (HTTP {})",
+            resp.status
+        ));
     }
     let val: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Spotify token JSON error: {e}"))?;
@@ -513,11 +681,8 @@ pub fn run_pkce_oauth_login(client_id: &str, redirect_uri: &str) -> Result<Spoti
     if cid.is_empty() {
         return Err("Spotify Client ID is required".to_string());
     }
-    let redir = if redirect_uri.trim().is_empty() {
-        DEFAULT_REDIRECT_URI
-    } else {
-        redirect_uri.trim()
-    };
+    let norm_redir = normalize_redirect_uri(redirect_uri);
+    let redir = norm_redir.as_str();
     let bind_addr = extract_bind_addr_from_redirect(redir);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| format!("Cannot bind OAuth callback {bind_addr}: {e}"))?;
@@ -596,10 +761,10 @@ pub fn run_pkce_oauth_login(client_id: &str, redirect_uri: &str) -> Result<Spoti
 
     let form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
-        url_encode_query(&code),
-        url_encode_query(redir),
-        url_encode_query(cid),
-        url_encode_query(&session.verifier),
+        crate::http::url_encode(&code),
+        crate::http::url_encode(redir),
+        crate::http::url_encode(cid),
+        crate::http::url_encode(&session.verifier),
     );
     let val = spotify_token_post(&form)?;
     let access_token = val
@@ -630,6 +795,7 @@ pub fn run_pkce_oauth_login(client_id: &str, redirect_uri: &str) -> Result<Spoti
     Ok(SpotifyAuthTokens {
         access_token,
         refresh_token,
+        sp_dc: None,
         expires_at_unix,
         display_name,
     })
@@ -646,8 +812,8 @@ pub fn refresh_access_token(
     }
     let form = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
-        url_encode_query(rt),
-        url_encode_query(cid),
+        crate::http::url_encode(rt),
+        crate::http::url_encode(cid),
     );
     let val = spotify_token_post(&form)?;
     let access_token = val
@@ -667,6 +833,7 @@ pub fn refresh_access_token(
     Ok(SpotifyAuthTokens {
         access_token,
         refresh_token: new_rt,
+        sp_dc: None,
         expires_at_unix: now_unix_secs() + expires_in.saturating_sub(30),
         display_name: None,
     })
@@ -679,12 +846,29 @@ pub fn ensure_valid_token(cfg: &SpotifyConfig) -> Result<(String, Option<Spotify
             return Ok((tok.clone(), None));
         }
     }
+    let mut sp_dc_err: Option<String> = None;
+    if let Some(ref sp_dc) = cfg.sp_dc {
+        if !sp_dc.trim().is_empty() {
+            match exchange_sp_dc_for_token(sp_dc) {
+                Ok(refreshed) => {
+                    let tok = refreshed.access_token.clone();
+                    return Ok((tok, Some(refreshed)));
+                }
+                Err(e) => {
+                    sp_dc_err = Some(e);
+                }
+            }
+        }
+    }
     if let Some(ref rt) = cfg.refresh_token {
         if !rt.trim().is_empty() && cfg.is_configured() {
             let refreshed = refresh_access_token(&cfg.client_id, rt)?;
             let tok = refreshed.access_token.clone();
             return Ok((tok, Some(refreshed)));
         }
+    }
+    if let Some(err) = sp_dc_err {
+        return Err(err);
     }
     Err("Spotify session expired or not connected".to_string())
 }
@@ -709,7 +893,7 @@ pub fn search_spotify_api_page(
     let lim = limit.clamp(1, 50);
     let url = format!(
         "{SPOTIFY_API_BASE}/search?q={}&type=track&limit={lim}&offset={offset}",
-        url_encode_query(query.trim()),
+        crate::http::url_encode(query.trim()),
     );
     let body = spotify_http_get(&url, Some(access_token))?;
     let val: serde_json::Value =
@@ -732,7 +916,7 @@ pub fn fetch_spotify_playlist_api_page(
     let lim = limit.clamp(1, 50);
     let url = format!(
         "{SPOTIFY_API_BASE}/playlists/{}/tracks?limit={lim}&offset={offset}",
-        url_encode_query(playlist_id),
+        crate::http::url_encode(playlist_id),
     );
     let body = spotify_http_get(&url, Some(access_token))?;
     parse_spotify_saved_tracks_json(&body)
@@ -1027,7 +1211,7 @@ pub fn parse_spotify_saved_tracks_json(json: &str) -> Result<(Vec<SpotifyTrack>,
     Ok((tracks, has_next))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_spotify_playlists_json(json: &str) -> Result<Vec<SpotifyPlaylistSummary>, String> {
     let val: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("Spotify playlists JSON error: {e}"))?;
@@ -1074,7 +1258,7 @@ pub fn parse_spotify_playlists_json(json: &str) -> Result<Vec<SpotifyPlaylistSum
     Ok(out)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_spotify_devices_json(json: &str) -> Result<Vec<SpotifyDevice>, String> {
     let val: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("Spotify devices JSON error: {e}"))?;
@@ -1252,5 +1436,30 @@ mod tests {
         assert_eq!(tracks[0].title, "Babydoll");
         assert_eq!(tracks[0].artist, "Jamie Miller");
         assert_eq!(tracks[0].cover_url.as_deref(), Some("https://i.scdn.co/image/cov"));
+    }
+
+    #[test]
+    fn normalizes_localhost_redirect_and_parses_sp_dc_cookie() {
+        assert!(!REQUIRED_SCOPES.contains(&"streaming"));
+        assert_eq!(
+            normalize_redirect_uri("http://localhost:43821/callback"),
+            "http://127.0.0.1:43821/callback"
+        );
+        assert_eq!(normalize_redirect_uri(""), DEFAULT_REDIRECT_URI);
+
+        assert_eq!(
+            clean_sp_dc_input("Cookie: foo=1; sp_dc=AQB_token_123; sp_key=xyz"),
+            Some("AQB_token_123".to_string())
+        );
+        assert_eq!(
+            clean_sp_dc_input("AQB_raw_token"),
+            Some("AQB_raw_token".to_string())
+        );
+
+        let cookies = "# Netscape HTTP Cookie File\n#HttpOnly_.spotify.com\tTRUE\t/\tTRUE\t1999999999\tsp_dc\tAQD_cookie_val_77\n";
+        assert_eq!(
+            extract_sp_dc_from_cookies_text(cookies),
+            Some("AQD_cookie_val_77".to_string())
+        );
     }
 }

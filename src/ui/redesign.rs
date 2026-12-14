@@ -180,21 +180,23 @@ pub fn paint_floating_shadow_alpha(
     if ease < 0.005 {
         return;
     }
-    let outer_a = (52.0 * ease).round().clamp(0.0, 255.0) as u8;
-    let inner_a = (84.0 * ease).round().clamp(0.0, 255.0) as u8;
-    if outer_a > 0 {
-        painter.rect_filled(
-            rect.expand(8.0).translate(Vec2::new(0.0, 7.0)),
-            CornerRadius::same(radius.saturating_add(6)),
-            Color32::from_rgba_unmultiplied(0, 0, 0, outer_a),
-        );
-    }
-    if inner_a > 0 {
-        painter.rect_filled(
-            rect.expand(3.0).translate(Vec2::new(0.0, 3.0)),
-            CornerRadius::same(radius.saturating_add(2)),
-            Color32::from_rgba_unmultiplied(0, 0, 0, inner_a),
-        );
+    // 5-layer progressive feathered ambient shadow (very low alpha per pass so no hard dark edge peeks out)
+    const LAYERS: [(f32, f32, u8, f32); 5] = [
+        (14.0, 11.0, 11, 4.0),
+        (10.0, 8.0, 8, 7.0),
+        (6.5, 5.5, 5, 10.0),
+        (3.5, 3.5, 3, 13.0),
+        (1.0, 1.5, 1, 15.0),
+    ];
+    for &(expand_px, dy_px, r_add, base_a) in &LAYERS {
+        let a = (base_a * ease).round().clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            painter.rect_filled(
+                rect.expand(expand_px).translate(Vec2::new(0.0, dy_px)),
+                CornerRadius::same(radius.saturating_add(r_add)),
+                Color32::from_rgba_unmultiplied(0, 0, 0, a),
+            );
+        }
     }
 }
 
@@ -221,8 +223,10 @@ pub fn paint_glass_card(
             Color32::from_rgba_unmultiplied(15, 16, 22, eff_fill),
         );
     }
-    let eff_brd = crate::ui::panel_border_alpha(op, 0.0);
     if border_alpha > 0 {
+        let base_brd = crate::ui::panel_border_alpha(op, 0.0) as f32;
+        let scale = (border_alpha as f32 / 24.0).clamp(0.45, 2.2);
+        let eff_brd = (base_brd * scale).round().clamp(8.0, 180.0) as u8;
         painter.rect_stroke(
             rect,
             CornerRadius::same(radius),

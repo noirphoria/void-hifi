@@ -3,15 +3,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const GITHUB_ISSUES_NEW_URL: &str = "https://github.com/noirphoria/void-hifi/issues/new";
 const MAX_MEMORY_ENTRIES: usize = 200;
@@ -250,11 +243,11 @@ fn redact_user_paths(input: &str) -> String {
     let mut i = 0usize;
     while i < input.len() {
         // Windows: C:\Users\<name>\ or C:/Users/<name>/
-        if i + 9 <= input.len()
+        if i + 9 <= bytes.len()
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-            && input[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
             && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
         {
             let sep = bytes[i + 8] as char;
@@ -342,6 +335,9 @@ fn load_tail_from_disk_locked(st: &mut ErrorLogState) {
 }
 
 fn append_line_to_disk(line: &str) {
+    if crate::config::disk_writes_disabled() {
+        return;
+    }
     let path = log_file_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -349,7 +345,10 @@ fn append_line_to_disk(line: &str) {
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() > MAX_LOG_FILE_BYTES {
             if let Ok(existing) = fs::read_to_string(&path) {
-                let keep_from = existing.len().saturating_sub(256 * 1024);
+                let mut keep_from = existing.len().saturating_sub(256 * 1024);
+                while keep_from < existing.len() && !existing.is_char_boundary(keep_from) {
+                    keep_from += 1;
+                }
                 let aligned = existing[keep_from..]
                     .find('\n')
                     .map(|off| keep_from + off + 1)
@@ -394,53 +393,18 @@ fn post_webhook_blocking(webhook_url: &str, payload: &str, timeout_secs: u32) ->
         return Err("Webhook URL must start with http:// or https://".to_string());
     }
 
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
+    let resp = crate::http::post_json(trimmed, &[], payload, timeout_secs as u64)
+        .map_err(|e| sanitize_error_text(&e))?;
 
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "-f",
-        "--max-time",
-        &timeout_secs.to_string(),
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-        trimmed,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn curl: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.as_bytes());
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Webhook request error: {e}"))?;
-
-    if output.status.success() {
+    if resp.is_success() {
         Ok(())
     } else {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let body = resp.text();
+        let err = body.trim();
         if err.is_empty() {
-            Err(format!("Webhook HTTP error ({})", output.status))
+            Err(format!("Webhook HTTP error ({})", resp.status))
         } else {
-            Err(sanitize_error_text(&err))
+            Err(sanitize_error_text(&format!("HTTP {}: {err}", resp.status)))
         }
     }
 }
@@ -657,8 +621,8 @@ pub fn build_github_issue_url(app_version: &str) -> String {
 
     format!(
         "{GITHUB_ISSUES_NEW_URL}?title={}&body={}",
-        percent_encode_query(&title),
-        percent_encode_query(&body)
+        crate::http::url_encode(&title),
+        crate::http::url_encode(&body)
     )
 }
 
@@ -670,20 +634,6 @@ pub fn send_report_now(app_version: &str, webhook_url: &str) -> Result<(), Strin
     let md = format!("**VOID Diagnostic Report**\n```\n{}\n```", report.trim());
     let payload = format_webhook_payload(&url, app_version, &md);
     post_webhook_blocking(&url, &payload, 10)
-}
-
-fn percent_encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -705,6 +655,11 @@ mod tests {
         assert!(clean.contains("refresh_token=[REDACTED]"));
         assert!(clean.contains("<USER>\\Music\\song.flac"));
         assert!(clean.contains("<USER>/audio.mp3"));
+
+        // Must not panic on Cyrillic/non-ASCII root folders on Windows drives
+        let cyr = "Failed to open C:\\Музыка\\Трек.flac and D:\\Пользователи\\тест.mp3";
+        let cyr_clean = sanitize_error_text(cyr);
+        assert!(cyr_clean.contains("Музыка"));
     }
 
     #[test]
